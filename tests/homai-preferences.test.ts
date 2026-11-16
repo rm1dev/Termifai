@@ -1,0 +1,44 @@
+import { expect, test } from "bun:test";
+import { readHomaiPreferences, saveHomaiPreferences } from "../src/features/homai/use-homai-preferences";
+
+function storage(initial: string | null = null) {
+  let value = initial;
+  return { getItem: (_key: string) => value, setItem: (_key: string, next: string) => { value = next; } };
+}
+
+test("legacy chat defaults retain provider and start in Supervised", () => {
+  const saved = storage(JSON.stringify({ provider: "codex", disabledSkills: [] }));
+  expect(readHomaiPreferences(saved)).toEqual({ provider: "codex", model: "", mode: "supervised", disabledSkills: [] });
+});
+
+test("a new preference reader restores the selected model and permission mode", () => {
+  const saved = storage();
+  saveHomaiPreferences({ provider: "claude", model: "selected-model", mode: "fullAccess" }, saved);
+  expect(readHomaiPreferences(saved)).toMatchObject({ provider: "claude", model: "selected-model", mode: "fullAccess" });
+  saveHomaiPreferences({ mode: "chatOnly" }, saved);
+  expect(readHomaiPreferences(saved)).toMatchObject({ provider: "claude", model: "selected-model", mode: "chatOnly" });
+  saveHomaiPreferences({ disabledSkills: [] }, saved);
+  expect(readHomaiPreferences(saved)).toMatchObject({ provider: "claude", model: "selected-model", mode: "chatOnly" });
+});
+
+test("provider/model pairs survive switching providers and selecting in an older chat", () => {
+  const saved = storage();
+  saveHomaiPreferences({ provider: "codex", model: "codex-model" }, saved);
+  saveHomaiPreferences({ provider: "claude", model: "" }, saved);
+  expect(readHomaiPreferences(saved)).toMatchObject({ provider: "claude", model: "" });
+  saveHomaiPreferences({ provider: "codex", model: "another-codex-model" }, saved);
+  expect(readHomaiPreferences(saved)).toMatchObject({ provider: "codex", model: "another-codex-model" });
+});
+
+test("invalid saved selections fall back without restoring a terminal binding", () => {
+  for (const model of ["-invalid", "bad\nmodel", "x".repeat(257)]) {
+    expect(readHomaiPreferences(storage(JSON.stringify({ provider: "codex", model, mode: "auto" })))).toMatchObject({ model: "", mode: "supervised" });
+  }
+  expect(readHomaiPreferences(storage(JSON.stringify({ provider: "removed-provider", model: "orphan-model" })))).toMatchObject({ provider: "openAiCompatible", model: "" });
+  expect(readHomaiPreferences(storage("{broken"))).toMatchObject({ model: "", mode: "supervised" });
+  const saved = storage(JSON.stringify({ provider: "codex", model: "saved-model", sessionId: "old-session", inputRevision: 9 }));
+  saveHomaiPreferences({ mode: "supervised" }, saved);
+  const raw = JSON.parse(saved.getItem("")!);
+  expect(raw).not.toHaveProperty("sessionId");
+  expect(raw).not.toHaveProperty("inputRevision");
+});

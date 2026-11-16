@@ -1,8 +1,12 @@
-import { Palette, Keyboard, Minus, Plus, Check, Shield, RefreshCw, PanelTop, Settings } from "lucide-react";
+import { Sparkles, Palette, Keyboard, Minus, Plus, Check, Shield, RefreshCw, PanelTop, Settings } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask as askDialog, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
-import { publish } from "@/lib/api/transport";
+import { HomaiSkillsSettings } from "@/features/homai/HomaiSkillsSettings";
+import { HomaiProviderSettings } from "@/features/homai/HomaiProviderSettings";
+import { HomaiMemorySettings } from "@/features/homai/HomaiMemorySettings";
+import { TypographySettings } from "./TypographySettings";
+import { subscribe, publish } from "@/lib/api/transport";
 import { platform } from "@/lib/platform";
 import { Button } from "@/components/ui/button";
 import {
@@ -38,7 +42,6 @@ import {
   loadTerminalAppearance,
   saveTerminalAppearance,
   terminalAppearanceStorageKey,
-  terminalFonts,
   type TerminalAppearance,
   type TerminalFont,
 } from "@/lib/terminal-appearance";
@@ -112,6 +115,13 @@ import {
 } from "@/lib/api/terminal";
 
 export function SettingsWindow() {
+  const [settingsTab, setSettingsTab] = useState(() => localStorage.getItem("termifai:settings-target-tab") === "ai" ? "ai" : "general");
+  useEffect(() => {
+    let disposed = false; let stop: (() => void) | undefined;
+    void subscribe<string>("settings:tab", event => { if (event.payload === "ai") { setSettingsTab("ai"); localStorage.removeItem("termifai:settings-target-tab"); } }).then(fn => { if (disposed) fn(); else stop = fn; });
+    return () => { disposed = true; stop?.(); };
+  }, []);
+
   const isMac = platform === "macos";
   const [terminalAppearance, setTerminalAppearance] = useState(loadTerminalAppearance);
   const [selectedThemeId, setSelectedThemeId] = useState(loadAppTheme().id);
@@ -798,8 +808,8 @@ export function SettingsWindow() {
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
       <main className="min-h-0 flex-1 overflow-auto p-5">
-        <Tabs defaultValue="general" className="mx-auto max-w-3xl">
-          <TabsList className="grid w-full grid-cols-6">
+        <Tabs value={settingsTab} onValueChange={setSettingsTab} className="mx-auto max-w-3xl">
+          <TabsList className="flex w-full justify-start overflow-x-auto">
             <TabsTrigger value="general" className="gap-2">
               <Settings className="h-4 w-4" />
               General
@@ -820,12 +830,14 @@ export function SettingsWindow() {
               <Shield className="h-4 w-4" />
               Security
             </TabsTrigger>
+            <TabsTrigger value="ai" className="gap-2"><Sparkles className="h-4 w-4" />AI</TabsTrigger>
             <TabsTrigger value="sync" className="gap-2">
               <RefreshCw className="h-4 w-4" />
               Sync
             </TabsTrigger>
           </TabsList>
 
+          <TabsContent value="ai" className="mt-4 space-y-6 pb-10"><HomaiProviderSettings /><HomaiSkillsSettings /><HomaiMemorySettings /></TabsContent>
           <TabsContent value="general" className="mt-4 space-y-4">
             <Card>
               <CardHeader>
@@ -892,74 +904,7 @@ export function SettingsWindow() {
           </TabsContent>
 
           <TabsContent value="theme" className="mt-4 space-y-6 pb-10">
-            {/* Font and Size Settings */}
-            <div className="rounded-xl bg-[var(--color-card)] p-5">
-              <div className="relative mb-6">
-                <Select
-                  value={terminalAppearance.fontFamily}
-                  onValueChange={(value) => updateFontFamily(value as TerminalFont)}
-                >
-                  <SelectTrigger className="h-11 border-border bg-transparent text-base text-foreground shadow-none focus:ring-1">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {terminalFonts.map((font) => (
-                      <SelectItem key={font} value={font}>
-                        {font}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-base font-medium text-foreground">Text Size</span>
-                <div className="flex items-center gap-3">
-                  <Button
-                    variant="secondary"
-                    size="icon"
-                    className="h-9 w-9 rounded-md border-0 bg-[var(--color-surface-2)] text-foreground hover:bg-accent"
-                    onClick={() => updateFontSize(terminalAppearance.fontSize - 1)}
-                  >
-                    <Minus className="h-4 w-4" />
-                  </Button>
-                  <div className="flex h-9 w-12 items-center justify-center rounded-md border border-border bg-transparent text-sm font-medium text-foreground">
-                    {terminalAppearance.fontSize}
-                  </div>
-                  <Button
-                    variant="secondary"
-                    size="icon"
-                    className="h-9 w-9 rounded-md border-0 bg-[var(--color-surface-2)] text-foreground hover:bg-accent"
-                    onClick={() => updateFontSize(terminalAppearance.fontSize + 1)}
-                  >
-                    <Plus className="h-4 w-4" />
-                  </Button>
-                </div>
-              </div>
-              <div className="mt-4 flex items-center justify-between">
-                <span className="text-base font-medium text-foreground">Line Height</span>
-                <div className="flex items-center gap-3">
-                  <Button
-                    variant="secondary"
-                    size="icon"
-                    className="h-9 w-9 rounded-md border-0 bg-[var(--color-surface-2)] text-foreground hover:bg-accent"
-                    onClick={() => updateLineHeight(terminalAppearance.lineHeight - 0.1)}
-                  >
-                    <Minus className="h-4 w-4" />
-                  </Button>
-                  <div className="flex h-9 w-12 items-center justify-center rounded-md border border-border bg-transparent text-sm font-medium text-foreground">
-                    {terminalAppearance.lineHeight.toFixed(1)}
-                  </div>
-                  <Button
-                    variant="secondary"
-                    size="icon"
-                    className="h-9 w-9 rounded-md border-0 bg-[var(--color-surface-2)] text-foreground hover:bg-accent"
-                    onClick={() => updateLineHeight(terminalAppearance.lineHeight + 0.1)}
-                  >
-                    <Plus className="h-4 w-4" />
-                  </Button>
-                </div>
-              </div>
-            </div>
+            <TypographySettings appearance={terminalAppearance} onFontFamily={updateFontFamily} onFontSize={updateFontSize} onLineHeight={updateLineHeight} onText={patch => { const next = { ...terminalAppearance, ...patch }; setTerminalAppearance(next); saveTerminalAppearance(next); }} />
 
             {/* Terminal Theme */}
             <div className="rounded-xl bg-[var(--color-card)] p-5">

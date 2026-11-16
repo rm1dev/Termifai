@@ -1,4 +1,4 @@
-import { readText } from "@tauri-apps/plugin-clipboard-manager";
+import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 
 /**
  * خوندن کلیپ‌بورد از مسیر native (پلاگین Tauri) به‌جای navigator.clipboard:
@@ -17,4 +17,9 @@ export async function readClipboardText(): Promise<string> {
       return "";
     }
   }
+}
+
+export async function writeClipboardText(text: string): Promise<void> {
+  try { await writeText(text); }
+  catch { await navigator.clipboard.writeText(text); }
 }

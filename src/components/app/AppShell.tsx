@@ -1,3 +1,5 @@
+import { HomaiIcon } from "@/features/homai/HomaiIcon";
+import { HomaiMemoryPanel } from "@/features/homai/HomaiMemoryPanel";
 import { useState, useRef, useEffect, useCallback, forwardRef } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { platform } from "@/lib/platform";
@@ -107,6 +109,10 @@ export function AppShell({
     { id: "t-vaults", kind: "vaults", title: "Hosts", closable: false },
     { id: "t-term", kind: "terminal", title: "Local Terminal", closable: true },
   ]);
+  const [homaiSelections, setHomaiSelections] = useState<Record<string, string>>({});
+  const [homaiMemoryOpen, setHomaiMemoryOpen] = useState(false);
+  const [terminalFocusRequest, setTerminalFocusRequest] = useState(0);
+  const closeHomai = () => { setHomaiMemoryOpen(false); setTerminalFocusRequest(value => value + 1); };
   const [activeTab, setActiveTab] = useState("t-term");
   const [activeSidebar, setActiveSidebar] = useState<SidebarKey>("hosts");
   // Cached vault status; the Hosts view is gated by VaultGate until the vault
@@ -512,6 +518,8 @@ export function AppShell({
       <TitleBar
         tabs={tabs}
         activeTab={activeTab}
+        onToggleAi={() => { if (homaiMemoryOpen && tab?.kind === "terminal") closeHomai(); else { if (tab?.kind !== "terminal") { const terminal = tabs.find(item => item.kind === "terminal"); if (terminal) setActiveTab(terminal.id); else newTab("terminal"); } setHomaiMemoryOpen(true); } }}
+        aiOpen={homaiMemoryOpen}
         onSelect={setActiveTab}
         onClose={closeTab}
         onNew={newTab}
@@ -524,6 +532,7 @@ export function AppShell({
         transparentBg={variant === "quick-terminal" || (variant === "main" && mainWindowOpacity < 1.0)}
       />
 
+
       <div className="flex min-h-0 flex-1">
         {/* Render all terminal tabs (keep them mounted) */}
         {tabs.map((t) => 
@@ -534,6 +543,9 @@ export function AppShell({
               className="min-w-0 flex-1"
             >
               <XTerminal
+                suppressAutoFocus={homaiMemoryOpen}
+                focusRequest={terminalFocusRequest}
+                onAskHomai={text => { setHomaiSelections(value => ({ ...value, [t.id]: text.length > 16384 ? `${text.slice(0, 16384)}\n[Selection truncated to 16384 characters]` : text })); setHomaiMemoryOpen(true); }}
                 sessionId={t.sessionId}
                 initialCommand={t.initialCommand}
                 cwd={t.cwd}
@@ -547,6 +559,7 @@ export function AppShell({
                 owner={variant}
                 transparentBackground={variant === "quick-terminal" || (variant === "main" && mainWindowOpacity < 1.0)}
               />
+              <HomaiMemoryPanel isVisible={homaiMemoryOpen && t.id === activeTab} sessionId={t.sessionId} selection={homaiSelections[t.id]} onClearSelection={() => setHomaiSelections(value => ({ ...value, [t.id]: value[t.id] === homaiSelections[t.id] ? "" : value[t.id] }))} hostId={t.hostId} />
             </div>
           ) : null
         )}
@@ -595,6 +608,7 @@ export function AppShell({
 /* ---------------- Title bar with tabs ---------------- */
 
 function TitleBar({
+  onToggleAi, aiOpen,
   tabs,
   activeTab,
   onSelect,
@@ -608,6 +622,8 @@ function TitleBar({
   quickTerminalEdge,
   transparentBg,
 }: {
+  onToggleAi: () => void;
+  aiOpen: boolean;
   tabs: AppTab[];
   activeTab: string;
   onSelect: (id: string) => void;
@@ -850,6 +866,8 @@ function TitleBar({
         >
           <Plus className="h-4 w-4" />
         </button>
+
+        <button type="button" onClick={onToggleAi} aria-label="Open DevOps assistant" aria-expanded={aiOpen} className="homai-toggle self-center mr-2 flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--color-brand-yellow)] hover:bg-[var(--color-surface-2)]"><HomaiIcon className="h-4 w-4" /></button>
 
         {tabsOverflow && (
           <TabListMenu tabs={tabs} activeTab={activeTab} onSelect={onSelect} onClose={onClose} />

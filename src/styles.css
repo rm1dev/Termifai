@@ -433,3 +433,47 @@ html:not(.user-is-tabbing) :focus-visible {
   --tw-ring-color: transparent !important;
   --tw-ring-offset-width: 0px !important;
 }
+
+.homai-chat pre, .homai-chat code {
+  direction: ltr;
+  unicode-bidi: isolate;
+  text-align: left;
+  font-family: var(--homai-code-font, monospace);
+  font-size: var(--homai-code-size, 12px);
+}
+.homai-message { overflow-wrap: anywhere; }
+.homai-message p + p { margin-top: .65em; }
+.homai-message ul { list-style: disc; padding-inline-start: 1.5em; }
+.homai-message ol { list-style: decimal; padding-inline-start: 1.5em; }
+.homai-message li { margin-block: .25em; }
+.homai-message h1, .homai-message h2, .homai-message h3 { font-weight: 600; margin-block: 1em .5em; }
+.homai-message a { color: var(--primary); text-decoration: underline; }
+.homai-message blockquote { border-inline-start: 2px solid var(--border); padding-inline-start: .8em; color: var(--muted-foreground); }
+.homai-message table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+.homai-message th, .homai-message td { border: 1px solid var(--border); padding: .4em .6em; }
+.homai-message :not(pre) > code { display: inline-block; max-width: 100%; overflow-wrap: anywhere; border-radius: .25em; background: var(--muted); padding-inline: .25em; }
+
+.homai-message, .homai-message * { user-select: text; -webkit-user-select: text; }
+.homai-message button { user-select: none; -webkit-user-select: none; }
+
+.homai-animated-icon .homai-star { transform-box: fill-box; transform-origin: center; }
+@keyframes homai-twinkle {
+  0%, 100% { transform: scale(1) rotate(0); opacity: 1; }
+  50% { transform: scale(.6) rotate(90deg); opacity: .5; }
+}
+.homai-toggle:hover .homai-star { animation: homai-twinkle 1.2s ease-in-out infinite; }
+.homai-toggle:hover .homai-star-a { animation-delay: -.4s; }
+.homai-toggle:hover .homai-star-b { animation-delay: -.8s; }
+.homai-tabs-viewport { scrollbar-width: none; }
+.homai-tabs-viewport::-webkit-scrollbar { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .homai-toggle:hover .homai-animated-icon * { animation: none !important; }
+}
+
+/* Bash commands in action transcripts follow the active application palette. */
+.homai-bash .token.comment { color: var(--muted-foreground); font-style: italic; }
+.homai-bash .token.function, .homai-bash .token.builtin { color: var(--brand-cyan); }
+.homai-bash .token.keyword, .homai-bash .token.operator { color: var(--brand-yellow); }
+.homai-bash .token.string, .homai-bash .token.char { color: var(--brand-green); }
+.homai-bash .token.variable, .homai-bash .token.constant, .homai-bash .token.parameter, .homai-bash .token.number, .homai-bash .token.boolean { color: var(--primary); }
+.homai-bash .token.punctuation { color: var(--muted-foreground); }

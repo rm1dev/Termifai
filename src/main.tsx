@@ -1,3 +1,4 @@
+import { loadTerminalAppearance, terminalAppearanceChangedEvent, terminalAppearanceStorageKey, type TerminalAppearance } from "@/lib/terminal-appearance";
 import { lazy, StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import { subscribe } from "@/lib/api/transport";
@@ -22,6 +23,15 @@ const QuickTerminalWindow = lazy(() =>
     default: m.QuickTerminalWindow,
   }))
 );
+
+function applyTextAppearance(appearance: TerminalAppearance) {
+  const family = appearance.textFontFamily;
+  document.documentElement.style.setProperty("--font-sans", !family || family === "System" ? '"Inter", ui-sans-serif, system-ui, -apple-system, sans-serif' : `"${family}", ui-sans-serif, system-ui, sans-serif`);
+}
+applyTextAppearance(loadTerminalAppearance());
+window.addEventListener(terminalAppearanceChangedEvent, () => applyTextAppearance(loadTerminalAppearance()));
+window.addEventListener("storage", event => { if (event.key === terminalAppearanceStorageKey) applyTextAppearance(loadTerminalAppearance()); });
+void subscribe<TerminalAppearance>(terminalAppearanceChangedEvent, event => applyTextAppearance(event.payload)).catch(() => {});
 
 applyAppTheme(loadAppTheme());
 window.addEventListener("storage", (event) => {

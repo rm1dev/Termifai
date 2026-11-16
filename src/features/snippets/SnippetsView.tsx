@@ -923,9 +923,10 @@ function CodeEditor({
   );
 }
 
-function SnippetModal({
-  snippet, groups, defaultGroupId, onClose, onSubmit,
+export function SnippetModal({
+  snippet, groups, defaultGroupId, onClose, onSubmit, creating = !snippet,
 }: {
+  creating?: boolean;
   snippet: Snippet | null;
   groups: SnippetGroup[];
   defaultGroupId?: string | null;
@@ -984,7 +985,7 @@ function SnippetModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex shrink-0 items-center justify-between border-b border-border px-5 py-3">
-          <h3 className="text-sm font-semibold text-foreground">{snippet ? "Edit snippet" : "New snippet"}</h3>
+          <h3 className="text-sm font-semibold text-foreground">{creating ? "New snippet" : "Edit snippet"}</h3>
           <button onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded text-muted-foreground hover:bg-[var(--color-surface-2)] hover:text-foreground">
             <X className="h-4 w-4" />
           </button>
@@ -1165,7 +1166,7 @@ function SnippetModal({
               name: name.trim(),
               body: kind === "text" ? body.trim() : undefined,
               command: kind === "command" ? command.trim() : undefined,
-              script: kind === "script" ? script.trim() : undefined,
+              script: kind === "script" ? script : undefined,
               variables: variables.filter((v) => v.name.trim()),
               groupId,
               keyword: kind === "text" ? keyword.trim() || undefined : undefined,
@@ -1176,7 +1177,7 @@ function SnippetModal({
             disabled={!valid}
             className="h-8 rounded-md bg-[var(--color-brand-orange)] px-3 text-xs font-semibold text-[var(--color-primary-foreground)] disabled:cursor-not-allowed disabled:opacity-50 hover:enabled:opacity-90"
           >
-            {snippet ? "Save" : "Create snippet"}
+            {creating ? "Create snippet" : "Save"}
           </button>
         </div>
       </div>

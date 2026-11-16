@@ -617,6 +617,15 @@ fn sync_now_inner(app: &AppHandle, request: SyncNowRequest) -> Result<SyncNowRes
     )
     .map_err(|e| e.to_string())?;
 
+    // A Homai edit must not land between the generation check/rebase and apply,
+    // or between the final generation check and clearing the dirty flag. Memory
+    // CRUD holds the same gate through mark_dirty. No network I/O occurs while
+    // this guard is held; this entire function runs on a blocking worker.
+    let memory_state = app.state::<AppState>();
+    let _memory_commit = memory_state
+        .homai_memory_mutations
+        .lock()
+        .map_err(|e| e.to_string())?;
     let dirty_during_sync = crate::sync_auto::dirty_generation() != dirty_gen_at_gather;
 
     let applied = if outcome.local_changed {
@@ -785,6 +794,7 @@ pub fn sync_import_foreign(
         hosts: outcome.hosts.clone(),
         groups: outcome.groups.clone(),
         snippets: outcome.snippets.clone(),
+        homai_memories: outcome.homai_memories.clone(),
         snippet_groups: outcome.snippet_groups.clone(),
         port_forwards: outcome.port_forwards.clone(),
         ssh_keys: outcome.ssh_keys.clone(),
@@ -998,6 +1008,7 @@ fn rebase_outcome_on_current_local(
         hosts: outcome.hosts.clone(),
         groups: outcome.groups.clone(),
         snippets: outcome.snippets.clone(),
+        homai_memories: outcome.homai_memories.clone(),
         snippet_groups: outcome.snippet_groups.clone(),
         port_forwards: outcome.port_forwards.clone(),
         ssh_keys: outcome.ssh_keys.clone(),
@@ -1051,6 +1062,11 @@ fn gather_local_snapshot(
         hosts,
         groups: hosts_vault.groups,
         snippets: snippets_result.snippets,
+        homai_memories: app
+            .state::<crate::AppState>()
+            .homai_memory_store
+            .load()
+            .map_err(|e| e.to_string())?,
         snippet_groups: snippets_result.groups,
         port_forwards: crate::port_forwarding::list_port_forwards(app)?,
         ssh_keys,
@@ -1153,6 +1169,15 @@ fn apply_outcome(
     }
 
     crate::tombstones::replace_and_prune(app, outcome.tombstones.clone())?;
+    // A failed host validation or another collection apply must not overwrite
+    // Homai notes first. Each store remains atomic; this is not a multi-store
+    // transaction or rollback guarantee.
+    state
+        .homai_memory_store
+        .update(|memories| {
+            *memories = outcome.homai_memories.clone();
+        })
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1180,6 +1205,7 @@ fn write_payload_to_local_stores(
         hosts: payload.hosts.clone(),
         groups: payload.groups.clone(),
         snippets: payload.snippets.clone(),
+        homai_memories: payload.homai_memories.clone(),
         snippet_groups: payload.snippet_groups.clone(),
         port_forwards: payload.port_forwards.clone(),
         ssh_keys: payload.ssh_keys.clone(),

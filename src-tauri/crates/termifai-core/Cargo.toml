@@ -7,6 +7,7 @@ rust-version = "1.77.2"
 license = "MIT"
 
 [dependencies]
+shell-words = "1.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 argon2 = "0.5"

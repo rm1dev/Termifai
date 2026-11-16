@@ -1,5 +1,6 @@
 use crate::model::forwards::PortForwardRule;
 use crate::model::hosts::{Host, HostGroup};
+use crate::model::homai::HomaiMemory;
 use crate::model::snippets::{Snippet, SnippetGroup};
 use crate::model::ssh_keys::SshKey;
 use crate::model::tombstones::{EntityKind, Tombstone};
@@ -7,6 +8,16 @@ use crate::sync::payload::{SettingsBlob, SettingsPayload};
 use std::collections::HashMap;
 
 const EPOCH: &str = "1970-01-01T00:00:00Z";
+
+impl Syncable for HomaiMemory {
+    fn sync_id(&self) -> &str {
+        &self.id
+    }
+
+    fn sync_updated_at(&self) -> &str {
+        &self.updated_at
+    }
+}
 
 /// Implemented by every entity type that can be synced/merged, so
 /// `merge_entities` is written once and reused for hosts, groups, snippets,
