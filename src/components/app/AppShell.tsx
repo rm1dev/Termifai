@@ -82,7 +82,8 @@ import { PortForwardingView } from "@/features/port-forwarding/PortForwardingVie
 import { SshKeysView } from "@/features/ssh-keys/SshKeysView";
 import { HostsView } from "@/features/hosts/HostsView";
 import { SftpView } from "@/features/sftp/SftpView";
-import { DashboardView } from "@/features/dashboard/DashboardView";
+import { DashboardView, HostDashboardTabView } from "@/features/dashboard/DashboardView";
+import { openOrFocusDashboardTab } from "@/features/dashboard/dashboard-utils";
 import { SnippetsView } from "@/features/snippets/SnippetsView";
 
 const sidebarItems: { key: SidebarKey; label: string; icon: typeof Server }[] = [
@@ -138,7 +139,13 @@ export function AppShell({
   const newTab = (kind: TabKind) => {
     const id = `t-${kind}-${Date.now()}`;
     const title =
-      kind === "terminal" ? "Local Terminal" : kind === "sftp" ? "SFTP" : "Hosts";
+      kind === "terminal"
+        ? "Local Terminal"
+        : kind === "sftp"
+          ? "SFTP"
+          : kind === "dashboard"
+            ? "Dashboard"
+            : "Hosts";
     setTabs((t) => [...t, { id, kind, title, closable: true }]);
     setActiveTab(id);
   };
@@ -293,6 +300,15 @@ export function AppShell({
       ];
     });
     setActiveTab(id);
+  };
+
+  const openHostDashboardTab = (host: Host) => {
+    const result = openOrFocusDashboardTab(tabsRef.current, host);
+    if (result.tabs !== tabsRef.current) {
+      tabsRef.current = result.tabs;
+      setTabs(result.tabs);
+    }
+    setActiveTab(result.activeTabId);
   };
 
   const closeTab = (id: string) => {
@@ -625,8 +641,8 @@ export function AppShell({
                     <>
                       <Sidebar active={activeSidebar} onChange={setActiveSidebar} variant={variant} />
                       <main className="flex min-w-0 flex-1 flex-col">
-                        {activeSidebar === "dashboard" && <DashboardView />}
-                        {activeSidebar === "hosts" && <HostsView onNewTerminal={() => newTab("terminal")} onNewSftp={(host?) => openSftpSession(host)} onConnectHost={(host) => void openSshTerminal(host)} />}
+                        {activeSidebar === "dashboard" && <DashboardView onOpenHostTab={openHostDashboardTab} />}
+                        {activeSidebar === "hosts" && <HostsView onNewTerminal={() => newTab("terminal")} onNewSftp={(host?) => openSftpSession(host)} onConnectHost={(host) => void openSshTerminal(host)} onOpenDashboard={openHostDashboardTab} />}
                         {activeSidebar === "port-forwarding" && <PortForwardingView />}
                         {activeSidebar === "snippets" && <SnippetsView />}
                         {activeSidebar === "ssh-keys" && <SshKeysView />}
@@ -638,6 +654,13 @@ export function AppShell({
                   )
                 )}
                 {t.kind === "sftp" && <SftpView tab={t} />}
+                {t.kind === "dashboard" && t.dashboardHostId && (
+                  <HostDashboardTabView
+                    hostId={t.dashboardHostId}
+                    initialHost={t.dashboardHost}
+                    onClose={() => closeTab(t.id)}
+                  />
+                )}
               </div>
               {isHomaiTabMounted(homaiPanels, t.id) && (
                 <HomaiMemoryPanel

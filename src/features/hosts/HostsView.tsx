@@ -8,6 +8,7 @@ import {
   Folder,
   FolderPlus,
   Info,
+  LayoutDashboard,
   LayoutGrid,
   List,
   Lock,
@@ -52,10 +53,12 @@ export function HostsView({
   onNewTerminal,
   onNewSftp,
   onConnectHost,
+  onOpenDashboard,
 }: {
   onNewTerminal?: () => void;
   onNewSftp?: (host?: Host) => void;
   onConnectHost: (host: Host) => void;
+  onOpenDashboard?: (host: Host) => void;
 }) {
   const [query, setQuery] = useState("");
   const [viewMode, setViewMode] = useState<"grid" | "list">(() => {
@@ -338,6 +341,7 @@ export function HostsView({
                 onDeleteHost={setRemovingHostId}
                 onConnectHost={onConnectHost}
                 onOpenSftp={onNewSftp}
+                onOpenDashboard={onOpenDashboard}
               />
             ))}
 
@@ -350,6 +354,7 @@ export function HostsView({
               onEditHost={setEditingHost}
               onDeleteHost={setRemovingHostId}
               onOpenSftp={onNewSftp}
+              onOpenDashboard={onOpenDashboard}
             />
           </>
         )}
@@ -393,7 +398,7 @@ export function HostsView({
 
 /* ---- Group rendering (recursive) ---- */
 function GroupNode({
-  group, depth, groups, hosts, viewMode, collapsed, onToggle, onAddSubgroup, onAddHost, onEditGroup, onDeleteGroup, onEditHost, onDeleteHost, onConnectHost, onOpenSftp,
+  group, depth, groups, hosts, viewMode, collapsed, onToggle, onAddSubgroup, onAddHost, onEditGroup, onDeleteGroup, onEditHost, onDeleteHost, onConnectHost, onOpenSftp, onOpenDashboard,
 }: {
   group: HostGroup;
   depth: number;
@@ -410,6 +415,7 @@ function GroupNode({
   onDeleteHost: (id: string) => void;
   onConnectHost: (host: Host) => void;
   onOpenSftp?: (host: Host) => void;
+  onOpenDashboard?: (host: Host) => void;
 }) {
   const isOpen = !collapsed[group.id];
   const children = groups.filter((g) => g.parentId === group.id);
@@ -481,6 +487,7 @@ function GroupNode({
               onDeleteHost={onDeleteHost}
               onConnectHost={onConnectHost}
               onOpenSftp={onOpenSftp}
+              onOpenDashboard={onOpenDashboard}
             />
           ))}
           {groupHosts.length > 0 && (
@@ -492,6 +499,7 @@ function GroupNode({
               onEditHost={onEditHost}
               onDeleteHost={onDeleteHost}
               onOpenSftp={onOpenSftp}
+              onOpenDashboard={onOpenDashboard}
             />
           )}
         </div>
@@ -508,6 +516,7 @@ function HostsList({
   onEditHost,
   onDeleteHost,
   onOpenSftp,
+  onOpenDashboard,
 }: {
   hosts: Host[];
   viewMode: "grid" | "list";
@@ -516,6 +525,7 @@ function HostsList({
   onEditHost: (host: Host) => void;
   onDeleteHost: (id: string) => void;
   onOpenSftp?: (host: Host) => void;
+  onOpenDashboard?: (host: Host) => void;
 }) {
   if (hosts.length === 0 && query) {
     return (
@@ -551,6 +561,17 @@ function HostsList({
               <div className="truncate text-xs text-muted-foreground">ssh, {h.user}</div>
             </div>
             <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 border-l border-border/60 bg-[color-mix(in_oklab,var(--color-surface)_82%,transparent)] px-3 opacity-0 shadow-[-12px_0_20px_-16px_color-mix(in_oklab,var(--background)_80%,transparent)] backdrop-blur-md transition-opacity group-hover:pointer-events-auto group-hover:opacity-100">
+              {onOpenDashboard && (
+                <button
+                  type="button"
+                  title="Open Dashboard"
+                  aria-label={`Open ${h.name} dashboard`}
+                  onClick={(e) => { e.stopPropagation(); onOpenDashboard(h); }}
+                  className="flex h-7 w-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-[var(--color-surface)] hover:text-[var(--color-brand-cyan)]"
+                >
+                  <LayoutDashboard className="h-3.5 w-3.5" />
+                </button>
+              )}
               {onOpenSftp && (
                 <button
                   title="Open SFTP"
@@ -604,6 +625,17 @@ function HostsList({
             <div className="truncate text-xs text-muted-foreground">{h.user}@{h.hostname}</div>
           </div>
           <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center gap-2 border-l border-border/60 bg-[color-mix(in_oklab,var(--color-surface)_82%,transparent)] px-3 text-xs text-muted-foreground opacity-0 shadow-[-12px_0_20px_-16px_color-mix(in_oklab,var(--background)_80%,transparent)] backdrop-blur-md transition-opacity group-hover:pointer-events-auto group-hover:opacity-100">
+            {onOpenDashboard && (
+              <button
+                type="button"
+                title="Open Dashboard"
+                aria-label={`Open ${h.name} dashboard`}
+                onClick={(e) => { e.stopPropagation(); onOpenDashboard(h); }}
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded hover:bg-[var(--color-surface)] hover:text-[var(--color-brand-cyan)]"
+              >
+                <LayoutDashboard className="h-3.5 w-3.5" />
+              </button>
+            )}
             {onOpenSftp && (
               <button
                 title="Open SFTP"
