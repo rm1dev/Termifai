@@ -28,6 +28,8 @@ test("provider/model pairs survive switching providers and selecting in an older
   expect(readHomaiPreferences(saved)).toMatchObject({ provider: "claude", model: "" });
   saveHomaiPreferences({ provider: "codex", model: "another-codex-model" }, saved);
   expect(readHomaiPreferences(saved)).toMatchObject({ provider: "codex", model: "another-codex-model" });
+  saveHomaiPreferences({ provider: "openCode", model: "provider/model" }, saved);
+  expect(readHomaiPreferences(saved)).toMatchObject({ provider: "openCode", model: "provider/model" });
 });
 
 test("invalid saved selections fall back without restoring a terminal binding", () => {

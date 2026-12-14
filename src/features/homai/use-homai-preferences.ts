@@ -3,7 +3,7 @@ import { homaiSkills } from "./skills";
 import type { HomaiPermissionMode, HomaiProvider } from "@/lib/api/homai";
 
 const storageKey = "homai-view-preferences-v1";
-const providers: HomaiProvider[] = ["codex", "claude", "kiroCli", "openAiCompatible"];
+const providers: HomaiProvider[] = ["codex", "claude", "kiroCli", "openCode", "openAiCompatible"];
 const modes: HomaiPermissionMode[] = ["chatOnly", "supervised", "fullAccess"];
 const skillIds: string[] = homaiSkills.map(skill => skill.id);
 type Preferences = { provider: HomaiProvider; model: string; mode: HomaiPermissionMode; disabledSkills: string[] };

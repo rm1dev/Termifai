@@ -9,6 +9,7 @@ mod homai_dispatch;
 mod homai_environment;
 mod homai_kiro;
 mod homai_models;
+mod homai_opencode;
 mod homai_process;
 mod homai_requests;
 mod homai_rpc;

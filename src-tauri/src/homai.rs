@@ -132,6 +132,7 @@ impl HomaiRuntimeCache {
                 HomaiProvider::Codex,
                 HomaiProvider::Claude,
                 HomaiProvider::KiroCli,
+                HomaiProvider::OpenCode,
             ] {
                 catalogs.remove(&provider);
             }
@@ -142,7 +143,7 @@ impl HomaiRuntimeCache {
         if let Ok(mut checks) = self.capability_checks.lock() {
             let now = std::time::Instant::now();
             for item in diagnostics {
-                if matches!(item.executable.as_str(), "claude" | "codex") {
+                if matches!(item.executable.as_str(), "claude" | "codex" | "opencode") {
                     if matches!(item.status, CliStatus::Ready) {
                         checks.insert(item.executable.clone(), now);
                     } else {
@@ -228,6 +229,7 @@ async fn probe_cli(executable: &str) -> CliDiagnostic {
         let required: &[&str] = match executable {
             "codex" => crate::homai_codex::REQUIRED_FLAGS,
             "claude" => crate::homai_claude::REQUIRED_FLAGS,
+            "opencode" => crate::homai_opencode::REQUIRED_FLAGS,
             _ => &[],
         };
         if !required.is_empty() {
@@ -265,12 +267,13 @@ async fn probe_cli(executable: &str) -> CliDiagnostic {
 }
 
 pub async fn discover_clis() -> Vec<CliDiagnostic> {
-    let (codex, claude, kiro) = tokio::join!(
+    let (codex, claude, kiro, opencode) = tokio::join!(
         probe_cli("codex"),
         probe_cli("claude"),
-        probe_cli("kiro-cli")
+        probe_cli("kiro-cli"),
+        probe_cli("opencode")
     );
-    vec![codex, claude, kiro]
+    vec![codex, claude, kiro, opencode]
 }
 
 pub async fn discover_clis_cached(app: &AppHandle, force: bool) -> Vec<CliDiagnostic> {
@@ -322,6 +325,7 @@ fn changed_providers(
         HomaiProvider::Claude,
         HomaiProvider::Codex,
         HomaiProvider::KiroCli,
+        HomaiProvider::OpenCode,
     ]
     .into_iter()
     .filter(|provider| {
@@ -466,6 +470,7 @@ fn validate_model_and_provider(
         HomaiProvider::OpenAiCompatible
             | HomaiProvider::Claude
             | HomaiProvider::KiroCli
+            | HomaiProvider::OpenCode
             | HomaiProvider::Codex
     ) {
         return Err("This provider adapter is not implemented yet".into());
@@ -1375,6 +1380,9 @@ async fn stream_provider_completion(
         HomaiProvider::KiroCli => {
             crate::homai_kiro::complete_streaming(messages, tools, model, sink).await
         }
+        HomaiProvider::OpenCode => {
+            crate::homai_opencode::complete_streaming(messages, tools, model, sink).await
+        }
         HomaiProvider::OpenAiCompatible => {
             termifai_core::homai_api::complete_streaming(
                 config,
@@ -2141,6 +2149,14 @@ mod model_cache_invalidation_tests {
         assert_eq!(
             changed_providers(&previous, &cli, false),
             vec![HomaiProvider::Claude]
+        );
+        let mut opencode = previous.clone();
+        opencode
+            .enabled_providers
+            .retain(|id| *id != HomaiProvider::OpenCode);
+        assert_eq!(
+            changed_providers(&previous, &opencode, false),
+            vec![HomaiProvider::OpenCode]
         );
         let mut api = previous.clone();
         api.models = Some(vec!["new-model".into()]);
