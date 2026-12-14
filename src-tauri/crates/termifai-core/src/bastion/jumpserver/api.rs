@@ -2,9 +2,7 @@ use crate::bastion::{
     BastionError, DecryptedSecrets, InteractiveChallenge, InteractiveChallengeHandler,
     InteractiveChallengeKind, SyncHostsOutput, SyncedGroup, SyncedHost,
 };
-use crate::model::bastion::{
-    BastionProviderKind, JumpServerAuthMethod, JumpServerProviderConfig,
-};
+use crate::model::bastion::{BastionProviderKind, JumpServerAuthMethod, JumpServerProviderConfig};
 use crate::model::hosts::OsKind;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -91,21 +89,23 @@ pub struct PagedResponse<T> {
     pub next: Option<String>,
 }
 
-pub fn parse_paginated_or_list<T: DeserializeOwned>(body: &str) -> Result<PagedResponse<T>, BastionError> {
-    let val: serde_json::Value = serde_json::from_str(body)
-        .map_err(|e| BastionError::Api {
-            status: 200,
-            message: format!("Invalid JSON response from JumpServer: {e}"),
-        })?;
+pub fn parse_paginated_or_list<T: DeserializeOwned>(
+    body: &str,
+) -> Result<PagedResponse<T>, BastionError> {
+    let val: serde_json::Value = serde_json::from_str(body).map_err(|e| BastionError::Api {
+        status: 200,
+        message: format!("Invalid JSON response from JumpServer: {e}"),
+    })?;
 
     match val {
         serde_json::Value::Array(arr) => {
-            let items: Vec<T> = serde_json::from_value(serde_json::Value::Array(arr)).map_err(|e| {
-                BastionError::Api {
-                    status: 200,
-                    message: format!("Failed to decode JumpServer list items: {e}"),
-                }
-            })?;
+            let items: Vec<T> =
+                serde_json::from_value(serde_json::Value::Array(arr)).map_err(|e| {
+                    BastionError::Api {
+                        status: 200,
+                        message: format!("Failed to decode JumpServer list items: {e}"),
+                    }
+                })?;
             let total_count = Some(items.len());
             Ok(PagedResponse {
                 items,
@@ -121,10 +121,11 @@ pub fn parse_paginated_or_list<T: DeserializeOwned>(body: &str) -> Result<PagedR
                         message: "JumpServer 'results' field is not an array".into(),
                     });
                 }
-                let items: Vec<T> = serde_json::from_value(results).map_err(|e| BastionError::Api {
-                    status: 200,
-                    message: format!("Failed to decode JumpServer paginated results: {e}"),
-                })?;
+                let items: Vec<T> =
+                    serde_json::from_value(results).map_err(|e| BastionError::Api {
+                        status: 200,
+                        message: format!("Failed to decode JumpServer paginated results: {e}"),
+                    })?;
                 let total_count = obj
                     .get("count")
                     .and_then(|v| v.as_u64())
@@ -143,7 +144,9 @@ pub fn parse_paginated_or_list<T: DeserializeOwned>(body: &str) -> Result<PagedR
             } else {
                 Err(BastionError::Api {
                     status: 200,
-                    message: "Unexpected JumpServer JSON object (expected array or paginated 'results')".into(),
+                    message:
+                        "Unexpected JumpServer JSON object (expected array or paginated 'results')"
+                            .into(),
                 })
             }
         }
@@ -312,7 +315,12 @@ pub fn map_platform_to_os(platform: Option<&str>) -> OsKind {
         OsKind::Ubuntu
     } else if p.contains("debian") {
         OsKind::Debian
-    } else if p.contains("centos") || p.contains("rhel") || p.contains("redhat") || p.contains("rocky") || p.contains("alma") {
+    } else if p.contains("centos")
+        || p.contains("rhel")
+        || p.contains("redhat")
+        || p.contains("rocky")
+        || p.contains("alma")
+    {
         OsKind::Centos
     } else if p.contains("alpine") {
         OsKind::Alpine
@@ -627,10 +635,21 @@ pub struct JumpServerProfile {
 }
 
 enum AuthState {
-    AccessKey { key_id: String, secret: String },
-    PrivateToken { token: String },
-    BearerToken { keyword: String, token: String, cookies: Vec<String> },
-    CookieSession { cookies: Vec<String> },
+    AccessKey {
+        key_id: String,
+        secret: String,
+    },
+    PrivateToken {
+        token: String,
+    },
+    BearerToken {
+        keyword: String,
+        token: String,
+        cookies: Vec<String>,
+    },
+    CookieSession {
+        cookies: Vec<String>,
+    },
 }
 
 pub struct JumpServerApiClient {
@@ -863,8 +882,9 @@ impl JumpServerApiClient {
                 );
                 headers.insert(
                     AUTHORIZATION,
-                    HeaderValue::from_str(&sig)
-                        .map_err(|e| BastionError::Config(format!("Invalid signature header: {e}")))?,
+                    HeaderValue::from_str(&sig).map_err(|e| {
+                        BastionError::Config(format!("Invalid signature header: {e}"))
+                    })?,
                 );
             }
             AuthState::PrivateToken { token } => {
@@ -877,8 +897,9 @@ impl JumpServerApiClient {
                 token,
                 cookies,
             } => {
-                let val = HeaderValue::from_str(&format!("{keyword} {token}"))
-                    .map_err(|_| BastionError::Auth("Invalid auth token returned by server".into()))?;
+                let val = HeaderValue::from_str(&format!("{keyword} {token}")).map_err(|_| {
+                    BastionError::Auth("Invalid auth token returned by server".into())
+                })?;
                 headers.insert(AUTHORIZATION, val);
                 attach_cookies(&mut headers, cookies);
             }
@@ -887,22 +908,23 @@ impl JumpServerApiClient {
             }
         }
 
-        let resp = self
-            .http
-            .get(url)
-            .headers(headers)
-            .send()
-            .map_err(|e| BastionError::Network(format!("JumpServer HTTP request failed: {e}")))?;
+        let resp =
+            self.http.get(url).headers(headers).send().map_err(|e| {
+                BastionError::Network(format!("JumpServer HTTP request failed: {e}"))
+            })?;
 
         let status = resp.status();
-        let text = resp
-            .text()
-            .map_err(|e| BastionError::Network(format!("Failed reading JumpServer response: {e}")))?;
+        let text = resp.text().map_err(|e| {
+            BastionError::Network(format!("Failed reading JumpServer response: {e}"))
+        })?;
 
         if status.is_success() {
             Ok(text)
         } else if status.as_u16() == 401 || status.as_u16() == 403 {
-            Err(BastionError::Auth(extract_api_error_message(&text, status.as_u16())))
+            Err(BastionError::Auth(extract_api_error_message(
+                &text,
+                status.as_u16(),
+            )))
         } else {
             Err(BastionError::Api {
                 status: status.as_u16(),
@@ -915,7 +937,9 @@ impl JumpServerApiClient {
 pub fn validate_base_url(raw: &str) -> Result<reqwest::Url, BastionError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(BastionError::Config("JumpServer Base URL is required".into()));
+        return Err(BastionError::Config(
+            "JumpServer Base URL is required".into(),
+        ));
     }
     let url = reqwest::Url::parse(trimmed)
         .map_err(|_| BastionError::Config("Invalid JumpServer Base URL".into()))?;
@@ -1004,7 +1028,8 @@ fn response_requires_mfa(status: u16, body: &str) -> bool {
         for key in ["code", "error", "msg", "detail"] {
             if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
                 let s_low = s.to_ascii_lowercase();
-                if s_low.contains("mfa") || s_low.contains("otp") || s_low.contains("multi-factor") {
+                if s_low.contains("mfa") || s_low.contains("otp") || s_low.contains("multi-factor")
+                {
                     return true;
                 }
             }
@@ -1024,7 +1049,9 @@ fn authenticate_with_password_and_mfa(
     challenge_handler: Option<&dyn InteractiveChallengeHandler>,
 ) -> Result<AuthState, BastionError> {
     if username.is_empty() {
-        return Err(BastionError::Config("JumpServer username is required".into()));
+        return Err(BastionError::Config(
+            "JumpServer username is required".into(),
+        ));
     }
     let auth_url = build_endpoint_url(base_url, "/api/v1/authentication/auth/")?;
     let mut cookies = Vec::new();

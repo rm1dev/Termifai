@@ -1,7 +1,5 @@
 use crate::bastion::{BastionError, ConnectionProtocol};
-use crate::model::bastion::{
-    HostBastionMeta, JumpServerProviderConfig, KokoUsernameFormat,
-};
+use crate::model::bastion::{HostBastionMeta, JumpServerProviderConfig, KokoUsernameFormat};
 use crate::model::hosts::Host;
 
 pub fn validate_koko_segment(label: &str, value: &str) -> Result<(), BastionError> {
@@ -98,22 +96,28 @@ pub fn format_koko_username(
     }
 }
 
-pub fn select_asset_target(
-    host: &Host,
-    meta: &HostBastionMeta,
-    force_asset_id: bool,
-) -> String {
+pub fn select_asset_target(host: &Host, meta: &HostBastionMeta, force_asset_id: bool) -> String {
     if force_asset_id || meta.disambiguate_by_id || host.hostname.trim().is_empty() {
         return meta.external_asset_id.clone();
     }
-    if let Some(hint) = meta.remote_target_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(hint) = meta
+        .remote_target_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return hint.to_string();
     }
     host.hostname.trim().to_string()
 }
 
 pub fn effective_ssh_host(cfg: &JumpServerProviderConfig) -> Result<String, BastionError> {
-    if let Some(explicit) = cfg.ssh_host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(explicit) = cfg
+        .ssh_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         validate_koko_segment("JumpServer SSH host", explicit)?;
         return Ok(explicit.to_string());
     }
@@ -126,7 +130,10 @@ pub fn effective_ssh_host(cfg: &JumpServerProviderConfig) -> Result<String, Bast
     Ok(host.to_string())
 }
 
-pub fn classify_jumpserver_acl_error(protocol: ConnectionProtocol, raw_err: &str) -> Option<String> {
+pub fn classify_jumpserver_acl_error(
+    protocol: ConnectionProtocol,
+    raw_err: &str,
+) -> Option<String> {
     let lower = raw_err.to_ascii_lowercase();
     match protocol {
         ConnectionProtocol::Sftp => {
@@ -179,7 +186,8 @@ mod tests {
     #[test]
     fn koko_username_at_and_hash_formats() {
         assert_eq!(
-            format_koko_username("alice", Some("root"), "10.0.1.5", KokoUsernameFormat::At).unwrap(),
+            format_koko_username("alice", Some("root"), "10.0.1.5", KokoUsernameFormat::At)
+                .unwrap(),
             "alice@root@10.0.1.5"
         );
         assert_eq!(
@@ -187,7 +195,8 @@ mod tests {
             "alice@10.0.1.5"
         );
         assert_eq!(
-            format_koko_username("alice", Some("root"), "10.0.1.5", KokoUsernameFormat::Hash).unwrap(),
+            format_koko_username("alice", Some("root"), "10.0.1.5", KokoUsernameFormat::Hash)
+                .unwrap(),
             "alice#ssh#root#10.0.1.5"
         );
         assert_eq!(
@@ -219,8 +228,13 @@ mod tests {
             "alice#ssh#admin@ad.local#10.0.1.5"
         );
         assert_eq!(
-            format_koko_username("alice", Some("root"), "2001:db8::1", KokoUsernameFormat::Auto)
-                .unwrap(),
+            format_koko_username(
+                "alice",
+                Some("root"),
+                "2001:db8::1",
+                KokoUsernameFormat::Auto
+            )
+            .unwrap(),
             "alice#ssh#root#2001:db8::1"
         );
         assert_eq!(
@@ -232,13 +246,45 @@ mod tests {
 
     #[test]
     fn koko_rejects_injection_and_invalid_segments() {
-        assert!(format_koko_username("-oProxyCommand=evil", Some("root"), "10.0.0.1", KokoUsernameFormat::Auto).is_err());
-        assert!(format_koko_username("alice", Some("-evil"), "10.0.0.1", KokoUsernameFormat::Auto).is_err());
-        assert!(format_koko_username("alice", Some("root"), "-10.0.0.1", KokoUsernameFormat::Auto).is_err());
-        assert!(format_koko_username("alice bob", Some("root"), "10.0.0.1", KokoUsernameFormat::Auto).is_err());
-        assert!(format_koko_username("", Some("root"), "10.0.0.1", KokoUsernameFormat::Auto).is_err());
-        assert!(format_koko_username("alice@corp.com", Some("root"), "10.0.0.1", KokoUsernameFormat::At).is_err());
-        assert!(format_koko_username("alice#1", Some("root"), "10.0.0.1", KokoUsernameFormat::Hash).is_err());
+        assert!(format_koko_username(
+            "-oProxyCommand=evil",
+            Some("root"),
+            "10.0.0.1",
+            KokoUsernameFormat::Auto
+        )
+        .is_err());
+        assert!(
+            format_koko_username("alice", Some("-evil"), "10.0.0.1", KokoUsernameFormat::Auto)
+                .is_err()
+        );
+        assert!(
+            format_koko_username("alice", Some("root"), "-10.0.0.1", KokoUsernameFormat::Auto)
+                .is_err()
+        );
+        assert!(format_koko_username(
+            "alice bob",
+            Some("root"),
+            "10.0.0.1",
+            KokoUsernameFormat::Auto
+        )
+        .is_err());
+        assert!(
+            format_koko_username("", Some("root"), "10.0.0.1", KokoUsernameFormat::Auto).is_err()
+        );
+        assert!(format_koko_username(
+            "alice@corp.com",
+            Some("root"),
+            "10.0.0.1",
+            KokoUsernameFormat::At
+        )
+        .is_err());
+        assert!(format_koko_username(
+            "alice#1",
+            Some("root"),
+            "10.0.0.1",
+            KokoUsernameFormat::Hash
+        )
+        .is_err());
     }
 
     #[test]

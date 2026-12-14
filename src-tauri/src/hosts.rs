@@ -190,7 +190,12 @@ pub fn save_host(app: &AppHandle, request: SaveHostRequest) -> Result<Host, Stri
         .load_with_migration(migrate_hosts_vault)
         .ok()
         .and_then(|v| v.hosts.into_iter().find(|h| h.id == id));
-    validate_host(&request, existing_host_snapshot.as_ref().is_some_and(|h| h.bastion.is_some()))?;
+    validate_host(
+        &request,
+        existing_host_snapshot
+            .as_ref()
+            .is_some_and(|h| h.bastion.is_some()),
+    )?;
 
     let encrypted_password = encrypt_password_for_save(request.password)?;
 
@@ -641,7 +646,10 @@ fn validate_host(request: &SaveHostRequest, is_bastion_host: bool) -> Result<(),
 /// `jms#ssh#account#ip` and UPN domain accounts) legitimately contain `@` or `#`.
 /// They are always passed via `-l <user> -- <host>` and must still be guarded
 /// against empty values, leading `-`, whitespace, and control characters.
-pub(crate) fn validate_bastion_ssh_identity(login_user: &str, hostname: &str) -> Result<(), String> {
+pub(crate) fn validate_bastion_ssh_identity(
+    login_user: &str,
+    hostname: &str,
+) -> Result<(), String> {
     if login_user.is_empty() {
         return Err("Username is required".to_string());
     }

@@ -15,7 +15,9 @@ use std::time::Duration;
 
 pub struct JumpServerProvider;
 
-fn extract_config<'a>(ctx: &'a ProviderContext<'a>) -> Result<&'a JumpServerProviderConfig, BastionError> {
+fn extract_config<'a>(
+    ctx: &'a ProviderContext<'a>,
+) -> Result<&'a JumpServerProviderConfig, BastionError> {
     match &ctx.record.config {
         ProviderSpecificConfig::Jumpserver(cfg) => Ok(cfg),
         other => Err(BastionError::Config(format!(
@@ -66,7 +68,10 @@ impl BastionProvider for JumpServerProvider {
         }
     }
 
-    fn test_connection(&self, ctx: &ProviderContext<'_>) -> Result<TestConnectionOutput, BastionError> {
+    fn test_connection(
+        &self,
+        ctx: &ProviderContext<'_>,
+    ) -> Result<TestConnectionOutput, BastionError> {
         let cfg = extract_config(ctx)?;
         let client = api::JumpServerApiClient::connect(
             &ctx.record.name,
@@ -93,7 +98,9 @@ impl BastionProvider for JumpServerProvider {
 
         let ssh_gateway_reachable = match check_tcp_reachable(&ssh_host, ssh_port) {
             Ok(()) => {
-                details.push(format!("KoKo SSH gateway reachable at {ssh_host}:{ssh_port}"));
+                details.push(format!(
+                    "KoKo SSH gateway reachable at {ssh_host}:{ssh_port}"
+                ));
                 Some(true)
             }
             Err(err) => {
@@ -168,7 +175,11 @@ impl BastionProvider for JumpServerProvider {
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 let u = host.user.trim();
-                if u.is_empty() { None } else { Some(u) }
+                if u.is_empty() {
+                    None
+                } else {
+                    Some(u)
+                }
             });
         let asset_target = koko::select_asset_target(host, meta, cfg.use_asset_id_for_login);
         let koko_user = koko::format_koko_username(
@@ -192,10 +203,7 @@ impl BastionProvider for JumpServerProvider {
             .or_else(|| ctx.secrets.password.clone().filter(|s| !s.is_empty()));
 
         let account_label = target_account.unwrap_or("asset");
-        let display_target = format!(
-            "{account_label}@{} via {}",
-            host.hostname, ctx.record.name
-        );
+        let display_target = format!("{account_label}@{} via {}", host.hostname, ctx.record.name);
 
         Ok(ResolvedConnection {
             protocol,

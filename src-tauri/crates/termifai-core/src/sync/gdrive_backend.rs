@@ -1,8 +1,8 @@
-use std::sync::Arc;
-use serde::Deserialize;
 use crate::sync::backend::{SyncBackend, SyncError, TokenStore};
 use crate::sync::collections::CollectionKind;
 use crate::sync::payload::{sha256_hex, Manifest};
+use serde::Deserialize;
+use std::sync::Arc;
 
 pub struct GoogleDriveBackend {
     token_store: Arc<dyn TokenStore>,
@@ -15,7 +15,10 @@ impl GoogleDriveBackend {
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .unwrap();
-        Self { token_store, client }
+        Self {
+            token_store,
+            client,
+        }
     }
 
     fn get_token(&self) -> Result<String, SyncError> {
@@ -203,8 +206,8 @@ fn delete_file(
 impl SyncBackend for GoogleDriveBackend {
     fn fetch_manifest(&self) -> Result<Option<Manifest>, SyncError> {
         let token = self.get_token()?;
-        let file_id_opt = find_file_id(&self.client, &token, "manifest.json")
-            .map_err(SyncError::Backend)?;
+        let file_id_opt =
+            find_file_id(&self.client, &token, "manifest.json").map_err(SyncError::Backend)?;
 
         let file_id = match file_id_opt {
             Some(id) => id,
@@ -218,8 +221,8 @@ impl SyncBackend for GoogleDriveBackend {
 
     fn fetch_blob(&self) -> Result<Vec<u8>, SyncError> {
         let token = self.get_token()?;
-        let file_id_opt = find_file_id(&self.client, &token, "vault.blob")
-            .map_err(SyncError::Backend)?;
+        let file_id_opt =
+            find_file_id(&self.client, &token, "vault.blob").map_err(SyncError::Backend)?;
 
         let file_id = match file_id_opt {
             Some(id) => id,
@@ -238,7 +241,8 @@ impl SyncBackend for GoogleDriveBackend {
         let token = self.get_token()?;
         if let Some(sha) = expected_sha256.filter(|s| !s.is_empty()) {
             let addressed = crate::sync::collections::collection_file_name(name, Some(sha));
-            if let Some(id) = find_file_id(&self.client, &token, &addressed).map_err(SyncError::Backend)?
+            if let Some(id) =
+                find_file_id(&self.client, &token, &addressed).map_err(SyncError::Backend)?
             {
                 return download_file(&self.client, &token, &id).map_err(SyncError::Backend);
             }

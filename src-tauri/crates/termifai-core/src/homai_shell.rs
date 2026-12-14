@@ -287,7 +287,12 @@ mod fish_tests {
         let first_result = OutputCapture::new(first_token, 65536)
             .unwrap()
             .feed(&stdout)
-            .unwrap_or_else(|| panic!("First framed Fish result missing: stdout={stdout:?}, stderr={:?}", String::from_utf8_lossy(&output.stderr)));
+            .unwrap_or_else(|| {
+                panic!(
+                    "First framed Fish result missing: stdout={stdout:?}, stderr={:?}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
         assert_eq!(first_result.exit_code, 9);
         assert_eq!(first_result.output, "همای");
         let next_result = OutputCapture::new(next_token, 65536)

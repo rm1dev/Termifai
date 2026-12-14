@@ -92,75 +92,78 @@ pub struct BastionProviderView {
 
 impl From<&BastionProviderRecord> for BastionProviderView {
     fn from(rec: &BastionProviderRecord) -> Self {
-        let (
-            config,
-            has_access_key_secret,
-            has_private_token,
-            has_password,
-            has_ssh_password,
-        ) = match &rec.config {
-            ProviderSpecificConfig::Jumpserver(cfg) => (
-                BastionProviderViewConfig::Jumpserver {
-                    base_url: cfg.base_url.clone(),
-                    ssh_host: cfg.ssh_host.clone(),
-                    ssh_port: cfg.ssh_port,
-                    username: cfg.username.clone(),
-                    auth_method: cfg.auth_method,
-                    access_key_id: cfg.access_key_id.clone(),
-                    ssh_key_id: cfg.ssh_key_id.clone(),
-                    insecure_skip_tls_verify: cfg.insecure_skip_tls_verify,
-                    org_id: cfg.org_id.clone(),
-                    koko_format: cfg.koko_format,
-                    use_asset_id_for_login: cfg.use_asset_id_for_login,
-                },
-                cfg.access_key_secret.as_deref().is_some_and(|s| !s.is_empty()),
-                cfg.private_token.as_deref().is_some_and(|s| !s.is_empty()),
-                cfg.password.as_deref().is_some_and(|s| !s.is_empty()),
-                cfg.ssh_password.as_deref().is_some_and(|s| !s.is_empty()),
-            ),
-            ProviderSpecificConfig::Boundary { addr, auth_method_id } => (
-                BastionProviderViewConfig::Boundary {
-                    addr: addr.clone(),
-                    auth_method_id: auth_method_id.clone(),
-                },
-                false,
-                false,
-                false,
-                false,
-            ),
-            ProviderSpecificConfig::Teleport { proxy_addr, cluster } => (
-                BastionProviderViewConfig::Teleport {
-                    proxy_addr: proxy_addr.clone(),
-                    cluster: cluster.clone(),
-                },
-                false,
-                false,
-                false,
-                false,
-            ),
-            ProviderSpecificConfig::Cyberark {
-                base_url,
-                psm_ssh_host,
-            } => (
-                BastionProviderViewConfig::Cyberark {
-                    base_url: base_url.clone(),
-                    psm_ssh_host: psm_ssh_host.clone(),
-                },
-                false,
-                false,
-                false,
-                false,
-            ),
-            ProviderSpecificConfig::SshJumpHost { jump_host_id } => (
-                BastionProviderViewConfig::SshJumpHost {
-                    jump_host_id: jump_host_id.clone(),
-                },
-                false,
-                false,
-                false,
-                false,
-            ),
-        };
+        let (config, has_access_key_secret, has_private_token, has_password, has_ssh_password) =
+            match &rec.config {
+                ProviderSpecificConfig::Jumpserver(cfg) => (
+                    BastionProviderViewConfig::Jumpserver {
+                        base_url: cfg.base_url.clone(),
+                        ssh_host: cfg.ssh_host.clone(),
+                        ssh_port: cfg.ssh_port,
+                        username: cfg.username.clone(),
+                        auth_method: cfg.auth_method,
+                        access_key_id: cfg.access_key_id.clone(),
+                        ssh_key_id: cfg.ssh_key_id.clone(),
+                        insecure_skip_tls_verify: cfg.insecure_skip_tls_verify,
+                        org_id: cfg.org_id.clone(),
+                        koko_format: cfg.koko_format,
+                        use_asset_id_for_login: cfg.use_asset_id_for_login,
+                    },
+                    cfg.access_key_secret
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty()),
+                    cfg.private_token.as_deref().is_some_and(|s| !s.is_empty()),
+                    cfg.password.as_deref().is_some_and(|s| !s.is_empty()),
+                    cfg.ssh_password.as_deref().is_some_and(|s| !s.is_empty()),
+                ),
+                ProviderSpecificConfig::Boundary {
+                    addr,
+                    auth_method_id,
+                } => (
+                    BastionProviderViewConfig::Boundary {
+                        addr: addr.clone(),
+                        auth_method_id: auth_method_id.clone(),
+                    },
+                    false,
+                    false,
+                    false,
+                    false,
+                ),
+                ProviderSpecificConfig::Teleport {
+                    proxy_addr,
+                    cluster,
+                } => (
+                    BastionProviderViewConfig::Teleport {
+                        proxy_addr: proxy_addr.clone(),
+                        cluster: cluster.clone(),
+                    },
+                    false,
+                    false,
+                    false,
+                    false,
+                ),
+                ProviderSpecificConfig::Cyberark {
+                    base_url,
+                    psm_ssh_host,
+                } => (
+                    BastionProviderViewConfig::Cyberark {
+                        base_url: base_url.clone(),
+                        psm_ssh_host: psm_ssh_host.clone(),
+                    },
+                    false,
+                    false,
+                    false,
+                    false,
+                ),
+                ProviderSpecificConfig::SshJumpHost { jump_host_id } => (
+                    BastionProviderViewConfig::SshJumpHost {
+                        jump_host_id: jump_host_id.clone(),
+                    },
+                    false,
+                    false,
+                    false,
+                    false,
+                ),
+            };
 
         Self {
             id: rec.id.clone(),
@@ -310,10 +313,17 @@ pub fn list_providers(app: &AppHandle) -> Result<Vec<BastionProviderView>, Strin
         .bastion_providers_store
         .load_with_migration(migrate_bastion_providers_vault)
         .map_err(|e| e.to_string())?;
-    Ok(vault.providers.iter().map(BastionProviderView::from).collect())
+    Ok(vault
+        .providers
+        .iter()
+        .map(BastionProviderView::from)
+        .collect())
 }
 
-fn load_provider_record(app: &AppHandle, provider_id: &str) -> Result<BastionProviderRecord, String> {
+fn load_provider_record(
+    app: &AppHandle,
+    provider_id: &str,
+) -> Result<BastionProviderRecord, String> {
     let state = app.state::<AppState>();
     let vault = state
         .bastion_providers_store
@@ -520,7 +530,9 @@ fn build_record_from_request(
             })
         }
         SaveProviderConfigInput::Boundary { .. } => {
-            return Err("HashiCorp Boundary provider support is planned for a future release".into());
+            return Err(
+                "HashiCorp Boundary provider support is planned for a future release".into(),
+            );
         }
         SaveProviderConfigInput::Teleport { .. } => {
             return Err("Teleport provider support is planned for a future release".into());
@@ -632,10 +644,7 @@ pub fn remove_provider(
             .update_with_migration(migrate_hosts_vault, |vault| {
                 let mut next_hosts = Vec::with_capacity(vault.hosts.len());
                 for host in vault.hosts.drain(..) {
-                    let belongs = host
-                        .bastion
-                        .as_ref()
-                        .is_some_and(|m| m.provider_id == id);
+                    let belongs = host.bastion.as_ref().is_some_and(|m| m.provider_id == id);
                     if belongs && host.sync_server != Some(true) {
                         removed_host_ids.push(host.id);
                     } else {
@@ -651,10 +660,7 @@ pub fn remove_provider(
                     .collect();
                 let mut next_groups = Vec::with_capacity(vault.groups.len());
                 for group in vault.groups.drain(..) {
-                    let belongs = group
-                        .bastion
-                        .as_ref()
-                        .is_some_and(|m| m.provider_id == id);
+                    let belongs = group.bastion.as_ref().is_some_and(|m| m.provider_id == id);
                     if belongs && !used_groups.contains(&group.id) {
                         removed_group_ids.push(group.id);
                     } else {
@@ -666,11 +672,7 @@ pub fn remove_provider(
             .map_err(|e| e.to_string())?;
 
         if !removed_host_ids.is_empty() {
-            crate::tombstones::record(
-                app,
-                crate::tombstones::EntityKind::Host,
-                &removed_host_ids,
-            )?;
+            crate::tombstones::record(app, crate::tombstones::EntityKind::Host, &removed_host_ids)?;
         }
         if !removed_group_ids.is_empty() {
             crate::tombstones::record(
@@ -723,7 +725,10 @@ pub fn test_provider_connection(
 pub fn sync_provider(app: &AppHandle, provider_id: String) -> Result<BastionSyncResult, String> {
     let record = load_provider_record(app, &provider_id)?;
     if !record.enabled {
-        return Err(format!("Provider '{}' is disabled — enable it to sync", record.name));
+        return Err(format!(
+            "Provider '{}' is disabled — enable it to sync",
+            record.name
+        ));
     }
     let secrets = build_decrypted_secrets(app, &record)?;
     let state = app.state::<AppState>();
@@ -742,13 +747,14 @@ pub fn sync_provider(app: &AppHandle, provider_id: String) -> Result<BastionSync
         Ok(out) => out,
         Err(err) => {
             let err_msg = err.to_string();
-            let _ = state
-                .bastion_providers_store
-                .update_with_migration(migrate_bastion_providers_vault, |vault| {
+            let _ = state.bastion_providers_store.update_with_migration(
+                migrate_bastion_providers_vault,
+                |vault| {
                     if let Some(p) = vault.providers.iter_mut().find(|p| p.id == provider_id) {
                         p.last_sync_error = Some(err_msg.clone());
                     }
-                });
+                },
+            );
             return Err(err_msg);
         }
     };
@@ -865,9 +871,7 @@ pub fn resolve_host_ssh_password(app: &AppHandle, host: &Host) -> Option<String>
 }
 
 pub fn provider_display_name(app: &AppHandle, provider_id: &str) -> Option<String> {
-    load_provider_record(app, provider_id)
-        .ok()
-        .map(|r| r.name)
+    load_provider_record(app, provider_id).ok().map(|r| r.name)
 }
 
 fn posix_shell_quote(value: &str) -> String {

@@ -68,7 +68,11 @@ pub fn log_line(message: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         use std::io::Write;
         let _ = writeln!(file, "[{timestamp}] {message}");
     }
@@ -115,20 +119,21 @@ fn spawn_app(app_exe: &str, args: &[&str]) -> std::io::Result<std::process::Chil
     #[cfg(target_os = "macos")]
     {
         let exe_path = std::path::Path::new(app_exe);
-        if let Some(app_bundle) = exe_path.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+        if let Some(app_bundle) = exe_path
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
             if app_bundle.extension().map_or(false, |ext| ext == "app") {
-                let mut cmd_args = vec!["-n", "-a", app_bundle.to_str().unwrap_or(app_exe), "--args"];
+                let mut cmd_args =
+                    vec!["-n", "-a", app_bundle.to_str().unwrap_or(app_exe), "--args"];
                 cmd_args.extend(args);
-                return std::process::Command::new("open")
-                    .args(&cmd_args)
-                    .spawn();
+                return std::process::Command::new("open").args(&cmd_args).spawn();
             }
         }
     }
 
-    std::process::Command::new(app_exe)
-        .args(args)
-        .spawn()
+    std::process::Command::new(app_exe).args(args).spawn()
 }
 
 /// Launches (or pokes the running instance of) the app with the action.
@@ -170,7 +175,10 @@ fn notify_running_app(info: &ServiceInfo, action: &str) -> bool {
             if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(uds_path) {
                 let _ = stream.set_read_timeout(Some(timeout));
                 let _ = stream.set_write_timeout(Some(timeout));
-                if stream.write_all(format!("hotkey {action}\n").as_bytes()).is_ok() {
+                if stream
+                    .write_all(format!("hotkey {action}\n").as_bytes())
+                    .is_ok()
+                {
                     let mut buf = [0u8; 4];
                     return matches!(stream.read(&mut buf), Ok(n) if n >= 2 && &buf[..2] == b"ok");
                 }
@@ -183,7 +191,10 @@ fn notify_running_app(info: &ServiceInfo, action: &str) -> bool {
         if let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) {
             let _ = stream.set_read_timeout(Some(timeout));
             let _ = stream.set_write_timeout(Some(timeout));
-            if stream.write_all(format!("hotkey {action}\n").as_bytes()).is_ok() {
+            if stream
+                .write_all(format!("hotkey {action}\n").as_bytes())
+                .is_ok()
+            {
                 let mut buf = [0u8; 4];
                 return matches!(stream.read(&mut buf), Ok(n) if n >= 2 && &buf[..2] == b"ok");
             }

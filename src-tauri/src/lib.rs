@@ -1,5 +1,5 @@
-pub mod dashboard;
 mod bastion;
+pub mod dashboard;
 mod global_hotkey;
 mod homai;
 mod homai_approval;
@@ -588,7 +588,9 @@ fn bastion_list_provider_descriptors() -> Vec<termifai_core::model::bastion::Pro
 }
 
 #[tauri::command]
-fn bastion_list_providers(app: tauri::AppHandle) -> Result<Vec<bastion::BastionProviderView>, String> {
+fn bastion_list_providers(
+    app: tauri::AppHandle,
+) -> Result<Vec<bastion::BastionProviderView>, String> {
     bastion::list_providers(&app)
 }
 
@@ -1090,9 +1092,7 @@ fn build_sftp_request_from_host(
             username: resolved.username,
             password: resolved.password,
             private_key_path: resolved.private_key_path,
-            default_remote_path: resolved
-                .default_remote_path
-                .or(host.default_sftp_path),
+            default_remote_path: resolved.default_remote_path.or(host.default_sftp_path),
             provider_kind: Some(resolved.provider_kind),
             provider_name: Some(provider_name),
         });
@@ -1164,7 +1164,10 @@ async fn sftp_connect_from_host(
                 .clone()
                 .unwrap_or_else(|| "SSH Server".to_string());
             let prompt_counter = std::sync::atomic::AtomicU32::new(0);
-            let prompt_cb = move |instructions: &str, prompt_text: &str, echo: bool| -> Result<String, String> {
+            let prompt_cb = move |instructions: &str,
+                                  prompt_text: &str,
+                                  echo: bool|
+                  -> Result<String, String> {
                 let seq = prompt_counter.fetch_add(1, Ordering::Relaxed) + 1;
                 let prompt_clean = if prompt_text.trim().is_empty() {
                     "Enter verification code".to_string()
@@ -3231,7 +3234,9 @@ pub fn run() {
                 transfer_resume_tx: Mutex::new(std::collections::HashMap::new()),
                 dashboard_manager: Mutex::new(DashboardManager::new()),
                 hosts_store: store::JsonStore::new(vault_dir.join("hosts.json")),
-                bastion_providers_store: store::JsonStore::new(vault_dir.join("bastion_providers.json")),
+                bastion_providers_store: store::JsonStore::new(
+                    vault_dir.join("bastion_providers.json"),
+                ),
                 otp_broker: Arc::new(bastion::otp::OtpBroker::new()),
                 port_forward_store: store::JsonStore::new(vault_dir.join("port_forwards.json")),
                 snippets_store: store::JsonStore::new(vault_dir.join("snippets.json")),

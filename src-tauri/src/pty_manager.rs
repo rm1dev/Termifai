@@ -502,9 +502,8 @@ impl PtyManager {
                                                                         .alive
                                                                         .load(Ordering::Acquire)
                                                                 {
-                                                                    let _ = session
-                                                                        .writer
-                                                                        .write_all(
+                                                                    let _ =
+                                                                        session.writer.write_all(
                                                                             format!("{code}\r")
                                                                                 .as_bytes(),
                                                                         );
@@ -522,8 +521,7 @@ impl PtyManager {
                                                 }
                                             }
                                             if let Ok(mut guard) = active_id.lock() {
-                                                if guard.as_deref()
-                                                    == Some(cid_for_thread.as_str())
+                                                if guard.as_deref() == Some(cid_for_thread.as_str())
                                                 {
                                                     *guard = None;
                                                 }
@@ -1366,9 +1364,7 @@ pub(crate) fn detect_ssh_otp_prompt(text: &str) -> Option<String> {
         return None;
     }
     let lower = candidate.to_ascii_lowercase();
-    if lower.starts_with("debug1:")
-        || lower.starts_with("debug2:")
-        || lower.starts_with("debug3:")
+    if lower.starts_with("debug1:") || lower.starts_with("debug2:") || lower.starts_with("debug3:")
     {
         return None;
     }
@@ -2445,7 +2441,10 @@ mod tests {
     #[test]
     fn detect_ssh_otp_prompt_matches_koko_and_openssh_mfa_only() {
         assert_eq!(
-            detect_ssh_otp_prompt("debug1: Next authentication method: keyboard-interactive\r\n[MFA auth]: ").as_deref(),
+            detect_ssh_otp_prompt(
+                "debug1: Next authentication method: keyboard-interactive\r\n[MFA auth]: "
+            )
+            .as_deref(),
             Some("[MFA auth]:")
         );
         assert_eq!(
@@ -2488,10 +2487,7 @@ mod tests {
         );
 
         // Chunk 2 arrives while modal #1 is open (in_flight = true). Must be ignored.
-        assert_eq!(
-            detector.feed("\r\nOPT> ", true, false),
-            PtyOtpEvent::None
-        );
+        assert_eq!(detector.feed("\r\nOPT> ", true, false), PtyOtpEvent::None);
 
         // User submits OTP #1 (in_flight becomes false); OpenSSH echoes newline / code.
         assert_eq!(detector.feed("\r\n", false, false), PtyOtpEvent::None);

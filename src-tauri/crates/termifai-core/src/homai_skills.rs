@@ -257,11 +257,16 @@ fn keyword_matches(prompt: &str, keyword: &str) -> bool {
     })
 }
 fn normalize_topic_text(text: &str) -> String {
-    text.to_lowercase().chars().filter_map(|character| match character {
-        '\u{064b}'..='\u{065f}' | '\u{0670}' => None,
-        'ي' => Some('ی'), 'ك' => Some('ک'), '\u{200c}' => Some(' '),
-        character => Some(character),
-    }).collect()
+    text.to_lowercase()
+        .chars()
+        .filter_map(|character| match character {
+            '\u{064b}'..='\u{065f}' | '\u{0670}' => None,
+            'ي' => Some('ی'),
+            'ك' => Some('ک'),
+            '\u{200c}' => Some(' '),
+            character => Some(character),
+        })
+        .collect()
 }
 fn score(prompt: &str, keywords: &[&str]) -> usize {
     keywords
@@ -348,13 +353,25 @@ mod tests {
     use super::*;
     #[test]
     fn persian_and_arabic_questions_load_relevant_enabled_skills() {
-        for question in ["۸ نکته دربارهٔ پایش سرور", "مُراقَبَة الخادم وتنبيه المشغل", "مقاييس الخدمات"] {
+        for question in [
+            "۸ نکته دربارهٔ پایش سرور",
+            "مُراقَبَة الخادم وتنبيه المشغل",
+            "مقاييس الخدمات",
+        ] {
             let selected = select_context(question, &[]).unwrap();
             assert!(selected.skills.iter().any(|id| id == "monitoring-expert"));
             assert!(select_context(question, &["monitoring-expert".into()]).is_none());
         }
-        assert!(select_context("قابلیت‌اطمینان سرویس", &[]).unwrap().skills.iter().any(|id| id == "sre-engineer"));
-        assert!(select_context("راجع الحاويات", &[]).unwrap().skills.iter().any(|id| id == "devops-engineer"));
+        assert!(select_context("قابلیت‌اطمینان سرویس", &[])
+            .unwrap()
+            .skills
+            .iter()
+            .any(|id| id == "sre-engineer"));
+        assert!(select_context("راجع الحاويات", &[])
+            .unwrap()
+            .skills
+            .iter()
+            .any(|id| id == "devops-engineer"));
         assert!(select_context("أهلاً وسهلاً", &[]).is_none());
     }
     #[test]

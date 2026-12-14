@@ -3,9 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
-use termifai_core::bastion::{
-    BastionError, InteractiveChallenge, InteractiveChallengeHandler,
-};
+use termifai_core::bastion::{BastionError, InteractiveChallenge, InteractiveChallengeHandler};
 
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -285,7 +283,8 @@ mod tests {
 
         let b = Arc::clone(&broker);
         let handle = std::thread::spawn(move || {
-            b.submit_response("c-1", Some(" 123456 ".into()), false).unwrap();
+            b.submit_response("c-1", Some(" 123456 ".into()), false)
+                .unwrap();
         });
 
         let code = broker
@@ -299,10 +298,14 @@ mod tests {
     fn broker_empty_code_errors_without_dropping_waiter() {
         let broker = OtpBroker::new();
         let rx = broker.register_waiter("c-2");
-        let err = broker.submit_response("c-2", Some("   ".into()), false).unwrap_err();
+        let err = broker
+            .submit_response("c-2", Some("   ".into()), false)
+            .unwrap_err();
         assert!(err.contains("cannot be empty"));
         // Waiter must still be alive to receive valid code or cancel.
-        broker.submit_response("c-2", Some("654321".into()), false).unwrap();
+        broker
+            .submit_response("c-2", Some("654321".into()), false)
+            .unwrap();
         let code = broker
             .await_waiter("c-2", rx, Duration::from_secs(1))
             .unwrap();
@@ -328,7 +331,9 @@ mod tests {
             .await_waiter("c-timeout", rx, Duration::from_millis(20))
             .unwrap_err();
         assert!(matches!(err, BastionError::Auth(_)));
-        assert!(broker.submit_response("c-timeout", Some("111111".into()), false).is_err());
+        assert!(broker
+            .submit_response("c-timeout", Some("111111".into()), false)
+            .is_err());
     }
 
     #[test]
@@ -338,11 +343,15 @@ mod tests {
         let rx2 = broker.register_waiter("c-b");
         broker.cancel_all();
         assert_eq!(
-            broker.await_waiter("c-a", rx1, Duration::from_secs(1)).unwrap_err(),
+            broker
+                .await_waiter("c-a", rx1, Duration::from_secs(1))
+                .unwrap_err(),
             BastionError::OtpCancelled
         );
         assert_eq!(
-            broker.await_waiter("c-b", rx2, Duration::from_secs(1)).unwrap_err(),
+            broker
+                .await_waiter("c-b", rx2, Duration::from_secs(1))
+                .unwrap_err(),
             BastionError::OtpCancelled
         );
     }

@@ -54,8 +54,16 @@ mod tests {
     #[test]
     fn prune_removes_entries_older_than_cutoff() {
         let mut tombstones = vec![
-            Tombstone { entity: EntityKind::Host, id: "a".into(), deleted_at: "2025-01-01T00:00:00Z".into() },
-            Tombstone { entity: EntityKind::Host, id: "b".into(), deleted_at: "2026-06-01T00:00:00Z".into() },
+            Tombstone {
+                entity: EntityKind::Host,
+                id: "a".into(),
+                deleted_at: "2025-01-01T00:00:00Z".into(),
+            },
+            Tombstone {
+                entity: EntityKind::Host,
+                id: "b".into(),
+                deleted_at: "2026-06-01T00:00:00Z".into(),
+            },
         ];
         prune_older_than(&mut tombstones, "2026-01-01T00:00:00Z");
         assert_eq!(tombstones.len(), 1);

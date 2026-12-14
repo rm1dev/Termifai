@@ -14,7 +14,10 @@ use base64::engine::general_purpose::STANDARD_NO_PAD as B64;
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
-use ssh2::{CheckResult, HashType, KeyboardInteractivePrompt, KnownHostFileKind, MethodType, Prompt, Session};
+use ssh2::{
+    CheckResult, HashType, KeyboardInteractivePrompt, KnownHostFileKind, MethodType, Prompt,
+    Session,
+};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -489,7 +492,9 @@ mod tests {
         assert!(!is_password_only_prompt("Verification code:"));
         assert!(!is_password_only_prompt("One-time password (OATH):"));
         assert!(!is_password_only_prompt("Passcode:"));
-        assert!(!is_password_only_prompt("Enter your Google Authenticator code:"));
+        assert!(!is_password_only_prompt(
+            "Enter your Google Authenticator code:"
+        ));
     }
 
     #[test]

@@ -2,9 +2,7 @@ pub mod jumpserver;
 pub mod stubs;
 pub mod sync;
 
-use crate::model::bastion::{
-    BastionProviderKind, BastionProviderRecord, ProviderDescriptor,
-};
+use crate::model::bastion::{BastionProviderKind, BastionProviderRecord, ProviderDescriptor};
 use crate::model::hosts::{Host, OsKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -62,7 +60,11 @@ impl fmt::Display for BastionError {
             Self::Network(msg) => write!(f, "Network error: {msg}"),
             Self::Api { status, message } => write!(f, "API error ({status}): {message}"),
             Self::AclDenied { protocol, reason } => {
-                write!(f, "{} denied by bastion ACL policy: {reason}", protocol.as_str().to_uppercase())
+                write!(
+                    f,
+                    "{} denied by bastion ACL policy: {reason}",
+                    protocol.as_str().to_uppercase()
+                )
             }
             Self::UnsupportedProvider { kind, operation } => write!(
                 f,
@@ -234,7 +236,10 @@ impl fmt::Debug for ResolvedConnection {
             .field("ephemeral_session", &self.ephemeral_session)
             .field("use_login_flag", &self.use_login_flag)
             .field("skip_remote_bootstrap", &self.skip_remote_bootstrap)
-            .field("allow_keyboard_interactive", &self.allow_keyboard_interactive)
+            .field(
+                "allow_keyboard_interactive",
+                &self.allow_keyboard_interactive,
+            )
             .field("display_target", &self.display_target)
             .field("extra_ssh_options", &self.extra_ssh_options)
             .finish()
@@ -257,7 +262,10 @@ pub struct TestConnectionOutput {
 pub trait BastionProvider: Send + Sync {
     fn kind(&self) -> BastionProviderKind;
     fn descriptor(&self) -> ProviderDescriptor;
-    fn test_connection(&self, ctx: &ProviderContext<'_>) -> Result<TestConnectionOutput, BastionError>;
+    fn test_connection(
+        &self,
+        ctx: &ProviderContext<'_>,
+    ) -> Result<TestConnectionOutput, BastionError>;
     fn sync_hosts(&self, ctx: &ProviderContext<'_>) -> Result<SyncHostsOutput, BastionError>;
     fn resolve_connection(
         &self,
@@ -308,7 +316,9 @@ impl BastionProviderRegistry {
         self.providers
             .get(&kind)
             .map(|b| b.as_ref())
-            .ok_or_else(|| BastionError::NotFound(format!("Provider '{}' is not registered", kind.as_str())))
+            .ok_or_else(|| {
+                BastionError::NotFound(format!("Provider '{}' is not registered", kind.as_str()))
+            })
     }
 
     pub fn descriptors(&self) -> Vec<ProviderDescriptor> {
@@ -318,7 +328,10 @@ impl BastionProviderRegistry {
             .collect()
     }
 
-    pub fn test_connection(&self, ctx: &ProviderContext<'_>) -> Result<TestConnectionOutput, BastionError> {
+    pub fn test_connection(
+        &self,
+        ctx: &ProviderContext<'_>,
+    ) -> Result<TestConnectionOutput, BastionError> {
         self.get(ctx.record.kind())?.test_connection(ctx)
     }
 
@@ -332,7 +345,8 @@ impl BastionProviderRegistry {
         host: &Host,
         protocol: ConnectionProtocol,
     ) -> Result<ResolvedConnection, BastionError> {
-        self.get(ctx.record.kind())?.resolve_connection(ctx, host, protocol)
+        self.get(ctx.record.kind())?
+            .resolve_connection(ctx, host, protocol)
     }
 }
 
@@ -369,7 +383,10 @@ mod tests {
             }
         }
 
-        fn test_connection(&self, _ctx: &ProviderContext<'_>) -> Result<TestConnectionOutput, BastionError> {
+        fn test_connection(
+            &self,
+            _ctx: &ProviderContext<'_>,
+        ) -> Result<TestConnectionOutput, BastionError> {
             Ok(TestConnectionOutput {
                 ok: true,
                 message: "mock-ok".into(),
@@ -437,7 +454,10 @@ mod tests {
         let descriptors = reg.descriptors();
         assert_eq!(descriptors.len(), 5);
         assert_eq!(descriptors[0].kind, BastionProviderKind::Jumpserver);
-        assert_eq!(descriptors[0].status, ProviderImplementationStatus::Available);
+        assert_eq!(
+            descriptors[0].status,
+            ProviderImplementationStatus::Available
+        );
 
         for kind in [
             BastionProviderKind::Boundary,

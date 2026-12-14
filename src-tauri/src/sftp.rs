@@ -7,9 +7,6 @@ use crate::sftp_transfer::{
 use crate::ssh;
 use serde::{Deserialize, Serialize};
 use ssh2::{OpenFlags, OpenType, Session};
-use termifai_core::bastion::jumpserver::koko::classify_jumpserver_acl_error;
-use termifai_core::bastion::ConnectionProtocol;
-use termifai_core::model::bastion::BastionProviderKind;
 use std::collections::HashMap;
 use std::io::{Seek, SeekFrom};
 use std::sync::{
@@ -17,6 +14,9 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant, UNIX_EPOCH};
+use termifai_core::bastion::jumpserver::koko::classify_jumpserver_acl_error;
+use termifai_core::bastion::ConnectionProtocol;
+use termifai_core::model::bastion::BastionProviderKind;
 
 /// Buffer size for SFTP read/write loops (Phase 2a).
 const TRANSFER_BUF_SIZE: usize = 256 * 1024;

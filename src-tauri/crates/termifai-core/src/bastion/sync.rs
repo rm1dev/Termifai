@@ -60,7 +60,11 @@ impl HostSyncKey {
     }
 }
 
-fn merge_tags(existing_tags: &[String], prev_synced: &[String], next_synced: &[String]) -> Vec<String> {
+fn merge_tags(
+    existing_tags: &[String],
+    prev_synced: &[String],
+    next_synced: &[String],
+) -> Vec<String> {
     let prev_set: HashSet<&str> = prev_synced.iter().map(String::as_str).collect();
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -73,10 +77,7 @@ fn merge_tags(existing_tags: &[String], prev_synced: &[String], next_synced: &[S
     }
     for t in existing_tags {
         let trimmed = t.trim();
-        if !trimmed.is_empty()
-            && !prev_set.contains(trimmed)
-            && seen.insert(trimmed.to_string())
-        {
+        if !trimmed.is_empty() && !prev_set.contains(trimmed) && seen.insert(trimmed.to_string()) {
             out.push(trimmed.to_string());
         }
     }
@@ -308,8 +309,7 @@ pub fn reconcile_synced_hosts(
     );
     let root_group_id = ext_to_group_id.get(PROVIDER_ROOT_EXTERNAL_ID).cloned();
 
-    let existing_group_ids: HashSet<String> =
-        vault.groups.iter().map(|g| g.id.clone()).collect();
+    let existing_group_ids: HashSet<String> = vault.groups.iter().map(|g| g.id.clone()).collect();
 
     // Index existing synced hosts for this provider by (external_asset_id, account_name).
     let mut existing_indices: HashMap<HostSyncKey, usize> = HashMap::new();
@@ -619,8 +619,22 @@ mod tests {
                 },
             ],
             hosts: vec![
-                sample_synced_host("a-1", "web-01", "10.0.1.10", Some("ops"), Some("n-prod"), vec!["web"]),
-                sample_synced_host("a-2", "db-01", "10.0.1.11", Some("postgres"), Some("n-prod"), vec!["db"]),
+                sample_synced_host(
+                    "a-1",
+                    "web-01",
+                    "10.0.1.10",
+                    Some("ops"),
+                    Some("n-prod"),
+                    vec!["web"],
+                ),
+                sample_synced_host(
+                    "a-2",
+                    "db-01",
+                    "10.0.1.11",
+                    Some("postgres"),
+                    Some("n-prod"),
+                    vec!["db"],
+                ),
             ],
             warnings: vec![],
         };
@@ -814,7 +828,10 @@ mod tests {
         );
         assert_eq!(stale_diff.removed, 0);
         let dropped = vault.hosts.iter().find(|h| h.name == "drop").unwrap();
-        assert_eq!(dropped.bastion.as_ref().unwrap().sync_state, HostSyncState::Stale);
+        assert_eq!(
+            dropped.bastion.as_ref().unwrap().sync_state,
+            HostSyncState::Stale
+        );
 
         // When remove_missing = true, stale host & unused synced group are pruned, manual stays.
         let remove_diff = reconcile_synced_hosts(

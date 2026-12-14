@@ -1,6 +1,6 @@
 use crate::model::forwards::PortForwardRule;
-use crate::model::hosts::{Host, HostGroup};
 use crate::model::homai::HomaiMemory;
+use crate::model::hosts::{Host, HostGroup};
 use crate::model::snippets::{Snippet, SnippetGroup};
 use crate::model::ssh_keys::SshKey;
 use crate::model::tombstones::{EntityKind, Tombstone};
@@ -139,7 +139,12 @@ pub fn merge_entities<T: Syncable + Clone>(
     result
 }
 
-fn pick_winner<T: Syncable>(local: T, remote: T, local_device_id: &str, remote_device_id: &str) -> T {
+fn pick_winner<T: Syncable>(
+    local: T,
+    remote: T,
+    local_device_id: &str,
+    remote_device_id: &str,
+) -> T {
     match local.sync_updated_at().cmp(remote.sync_updated_at()) {
         std::cmp::Ordering::Greater => local,
         std::cmp::Ordering::Less => remote,
@@ -225,14 +230,24 @@ mod tests {
         let remote = vec![group("g1", "2026-02-01T00:00:00Z")];
         let merged = merge_entities(local, remote, &[], EntityKind::Group, "dev-a", "dev-b");
         assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].updated_at.as_deref(), Some("2026-02-01T00:00:00Z"));
+        assert_eq!(
+            merged[0].updated_at.as_deref(),
+            Some("2026-02-01T00:00:00Z")
+        );
     }
 
     #[test]
     fn tie_breaks_on_larger_device_id() {
         let local = vec![group("g1", "2026-01-01T00:00:00Z")];
         let remote = vec![group("g1", "2026-01-01T00:00:00Z")];
-        let merged_a_wins = merge_entities(local.clone(), remote.clone(), &[], EntityKind::Group, "zzz", "aaa");
+        let merged_a_wins = merge_entities(
+            local.clone(),
+            remote.clone(),
+            &[],
+            EntityKind::Group,
+            "zzz",
+            "aaa",
+        );
         assert_eq!(merged_a_wins[0].sync_id(), "g1");
         // local ("zzz") > remote ("aaa") so local's identity should be picked;
         // both have identical content here so just assert determinism holds
@@ -246,7 +261,14 @@ mod tests {
         let local = vec![group("g1", "2026-01-01T00:00:00Z")];
         let remote = vec![]; // deleted on remote
         let tombstones = vec![tombstone("g1", "2026-02-01T00:00:00Z")];
-        let merged = merge_entities(local, remote, &tombstones, EntityKind::Group, "dev-a", "dev-b");
+        let merged = merge_entities(
+            local,
+            remote,
+            &tombstones,
+            EntityKind::Group,
+            "dev-a",
+            "dev-b",
+        );
         assert!(merged.is_empty(), "delete newer than edit must win");
     }
 
@@ -255,7 +277,14 @@ mod tests {
         let local = vec![group("g1", "2026-03-01T00:00:00Z")];
         let remote = vec![];
         let tombstones = vec![tombstone("g1", "2026-02-01T00:00:00Z")];
-        let merged = merge_entities(local, remote, &tombstones, EntityKind::Group, "dev-a", "dev-b");
+        let merged = merge_entities(
+            local,
+            remote,
+            &tombstones,
+            EntityKind::Group,
+            "dev-a",
+            "dev-b",
+        );
         assert_eq!(merged.len(), 1, "edit newer than delete must survive");
     }
 
@@ -270,7 +299,10 @@ mod tests {
     #[test]
     fn union_tombstones_keeps_newest_per_id() {
         let a = vec![tombstone("g1", "2026-01-01T00:00:00Z")];
-        let b = vec![tombstone("g1", "2026-03-01T00:00:00Z"), tombstone("g2", "2026-01-01T00:00:00Z")];
+        let b = vec![
+            tombstone("g1", "2026-03-01T00:00:00Z"),
+            tombstone("g2", "2026-01-01T00:00:00Z"),
+        ];
         let unioned = union_tombstones(&a, &b);
         assert_eq!(unioned.len(), 2);
         let g1 = unioned.iter().find(|t| t.id == "g1").unwrap();
@@ -279,22 +311,40 @@ mod tests {
 
     #[test]
     fn settings_merge_prefers_newer_and_tolerates_missing_timestamp() {
-        let local = SettingsBlob { value: Some(serde_json::json!({"a": 1})), updated_at: Some("2026-01-01T00:00:00Z".into()) };
-        let remote = SettingsBlob { value: Some(serde_json::json!({"a": 2})), updated_at: Some("2026-02-01T00:00:00Z".into()) };
+        let local = SettingsBlob {
+            value: Some(serde_json::json!({"a": 1})),
+            updated_at: Some("2026-01-01T00:00:00Z".into()),
+        };
+        let remote = SettingsBlob {
+            value: Some(serde_json::json!({"a": 2})),
+            updated_at: Some("2026-02-01T00:00:00Z".into()),
+        };
         let merged = merge_blob(&local, &remote);
         assert_eq!(merged.value, remote.value);
 
-        let no_ts = SettingsBlob { value: Some(serde_json::json!({"a": 3})), updated_at: None };
+        let no_ts = SettingsBlob {
+            value: Some(serde_json::json!({"a": 3})),
+            updated_at: None,
+        };
         let merged2 = merge_blob(&no_ts, &remote);
-        assert_eq!(merged2.value, remote.value, "missing local timestamp loses to a timestamped remote");
+        assert_eq!(
+            merged2.value, remote.value,
+            "missing local timestamp loses to a timestamped remote"
+        );
     }
 
     #[test]
     fn rebase_keeps_local_only_entity_added_during_sync() {
         // Simulates apply_outcome rebase: prior merge outcome is treated as
         // "remote", and a host saved while sync was in flight is current local.
-        let prior_outcome = vec![group("g1", "2026-01-01T00:00:00Z"), group("g2", "2026-02-01T00:00:00Z")];
-        let current_local = vec![group("g1", "2026-01-01T00:00:00Z"), group("g3", "2026-03-01T00:00:00Z")];
+        let prior_outcome = vec![
+            group("g1", "2026-01-01T00:00:00Z"),
+            group("g2", "2026-02-01T00:00:00Z"),
+        ];
+        let current_local = vec![
+            group("g1", "2026-01-01T00:00:00Z"),
+            group("g3", "2026-03-01T00:00:00Z"),
+        ];
         let rebased = merge_entities(
             current_local,
             prior_outcome,
@@ -305,7 +355,13 @@ mod tests {
         );
         let ids: Vec<&str> = rebased.iter().map(|g| g.id.as_str()).collect();
         assert!(ids.contains(&"g1"));
-        assert!(ids.contains(&"g2"), "remote-only entity from prior merge must survive");
-        assert!(ids.contains(&"g3"), "local save during sync must not be clobbered");
+        assert!(
+            ids.contains(&"g2"),
+            "remote-only entity from prior merge must survive"
+        );
+        assert!(
+            ids.contains(&"g3"),
+            "local save during sync must not be clobbered"
+        );
     }
 }
