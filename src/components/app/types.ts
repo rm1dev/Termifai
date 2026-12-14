@@ -1,5 +1,185 @@
 export type OsKind = "ubuntu" | "debian" | "centos" | "alpine" | "macos" | "windows" | "other";
 
+export type BastionProviderKind =
+  | "jumpserver"
+  | "boundary"
+  | "teleport"
+  | "cyberark"
+  | "ssh_jump_host";
+
+export type ProviderImplementationStatus = "available" | "planned";
+
+export interface ProviderCapabilities {
+  syncHosts: boolean;
+  ssh: boolean;
+  sftp: boolean;
+  portForward: boolean;
+  interactiveOtp: boolean;
+  proxyJump: boolean;
+  ephemeralSessions: boolean;
+}
+
+export interface ProviderDescriptor {
+  kind: BastionProviderKind;
+  displayName: string;
+  shortBadge: string;
+  description: string;
+  status: ProviderImplementationStatus;
+  capabilities: ProviderCapabilities;
+}
+
+export type HostSyncState = "synced" | "stale" | "error";
+
+export interface HostBastionMeta {
+  providerKind: BastionProviderKind;
+  providerId: string;
+  externalAssetId: string;
+  remoteTargetHint?: string;
+  accountName?: string;
+  orgId?: string;
+  orgName?: string;
+  protocols?: string[];
+  sftpAllowed?: boolean;
+  portForwardAllowed?: boolean;
+  disambiguateById?: boolean;
+  syncState: HostSyncState;
+  lastSyncedAt?: string;
+  localNameOverride?: boolean;
+  localGroupOverride?: boolean;
+  syncedTags?: string[];
+}
+
+export interface GroupBastionMeta {
+  providerKind: BastionProviderKind;
+  providerId: string;
+  externalNodeId: string;
+  externalNodeKey?: string;
+}
+
+export type JumpServerAuthMethod = "access_key" | "private_token" | "password";
+export type KokoUsernameFormat = "auto" | "at" | "hash";
+
+export type BastionProviderViewConfig =
+  | {
+      kind: "jumpserver";
+      baseUrl: string;
+      sshHost?: string | null;
+      sshPort: number;
+      username: string;
+      authMethod: JumpServerAuthMethod;
+      accessKeyId?: string | null;
+      sshKeyId?: string | null;
+      insecureSkipTlsVerify: boolean;
+      orgId?: string | null;
+      kokoFormat: KokoUsernameFormat;
+      useAssetIdForLogin: boolean;
+    }
+  | { kind: "boundary"; addr: string; authMethodId?: string | null }
+  | { kind: "teleport"; proxyAddr: string; cluster?: string | null }
+  | { kind: "cyberark"; baseUrl: string; psmSshHost?: string | null }
+  | { kind: "ssh_jump_host"; jumpHostId: string };
+
+export interface BastionProviderView {
+  id: string;
+  name: string;
+  enabled: boolean;
+  kind: BastionProviderKind;
+  config: BastionProviderViewConfig;
+  hasAccessKeySecret: boolean;
+  hasPrivateToken: boolean;
+  hasPassword: boolean;
+  hasSshPassword: boolean;
+  lastSyncedAt?: string | null;
+  lastSyncError?: string | null;
+  lastSyncedHostCount?: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type SaveBastionProviderConfigInput =
+  | {
+      kind: "jumpserver";
+      baseUrl: string;
+      sshHost?: string | null;
+      sshPort?: number | null;
+      username: string;
+      authMethod: JumpServerAuthMethod;
+      accessKeyId?: string | null;
+      accessKeySecret?: string | null;
+      clearAccessKeySecret?: boolean;
+      privateToken?: string | null;
+      clearPrivateToken?: boolean;
+      password?: string | null;
+      clearPassword?: boolean;
+      sshPassword?: string | null;
+      clearSshPassword?: boolean;
+      sshKeyId?: string | null;
+      insecureSkipTlsVerify?: boolean;
+      orgId?: string | null;
+      kokoFormat?: KokoUsernameFormat;
+      useAssetIdForLogin?: boolean;
+    }
+  | { kind: "boundary"; addr: string; authMethodId?: string | null }
+  | { kind: "teleport"; proxyAddr: string; cluster?: string | null }
+  | { kind: "cyberark"; baseUrl: string; psmSshHost?: string | null }
+  | { kind: "ssh_jump_host"; jumpHostId: string };
+
+export interface SaveBastionProviderRequest {
+  id?: string | null;
+  name: string;
+  enabled: boolean;
+  config: SaveBastionProviderConfigInput;
+}
+
+export interface TestProviderConnectionResult {
+  ok: boolean;
+  message: string;
+  username?: string | null;
+  sshGatewayReachable?: boolean | null;
+  details: string[];
+}
+
+export interface SyncDiffSummary {
+  added: number;
+  updated: number;
+  removed: number;
+  unchanged: number;
+  groupsAdded: number;
+  groupsUpdated: number;
+  groupsRemoved: number;
+  removedHostIds: string[];
+  removedGroupIds: string[];
+}
+
+export interface BastionSyncResult {
+  providerId: string;
+  diff: SyncDiffSummary;
+  warnings: string[];
+  syncedHostCount: number;
+  syncedAt: string;
+}
+
+export interface PreparedSshLaunch {
+  command: string;
+  connectionLabel: string;
+  connectionTitle: string;
+  displayTarget: string;
+}
+
+export type InteractiveChallengeKind = "otp" | "password" | "confirmation";
+
+export interface OtpChallengeEvent {
+  challengeId: string;
+  providerKind: BastionProviderKind;
+  providerName: string;
+  title: string;
+  prompt: string;
+  hint?: string | null;
+  echo: boolean;
+  kind: InteractiveChallengeKind;
+  sessionId?: string | null;
+}
+
 export interface Host {
   id: string;
   name: string;
@@ -21,17 +201,20 @@ export interface Host {
   // ترمینال SSH داخل tmux باز بشه که سشن بعد از قطعی زنده بمونه؟
   // پیش‌فرض خاموش، چون tmux خروجی‌های پرحجم رو کامل به اسکرول‌بک لوکال نمی‌رسونه.
   resilientSession?: boolean;
+  bastion?: HostBastionMeta;
 }
 
 export interface HostGroup {
   id: string;
   name: string;
   parentId: string | null;
+  bastion?: GroupBastionMeta;
 }
 
 export type SidebarKey =
   | "dashboard"
   | "hosts"
+  | "providers"
   | "keychain"
   | "port-forwarding"
   | "snippets"

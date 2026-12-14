@@ -1,13 +1,13 @@
-use crate::model::homai::HomaiMemory;
 use crate::crypto::{self, CryptoError, VaultKey};
 use crate::model::forwards::PortForwardRule;
+use crate::model::homai::HomaiMemory;
 use crate::model::hosts::{Host, HostGroup};
 use crate::model::snippets::{Snippet, SnippetGroup};
 use crate::model::ssh_keys::SshKey;
 use crate::model::tombstones::Tombstone;
+use crate::sync::collections::CollectionIndex;
 use base64::engine::general_purpose::STANDARD_NO_PAD as B64;
 use base64::Engine;
-use crate::sync::collections::CollectionIndex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

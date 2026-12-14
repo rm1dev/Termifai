@@ -181,6 +181,11 @@ fn check_fatal_errors(output: &str) -> Option<String> {
         || output.contains("authentication failed")
     {
         Some("SSH authentication failed".to_string())
+    } else if output.contains("administratively prohibited")
+        || output.contains("forwarding is disabled")
+        || output.contains("channel open failed")
+    {
+        Some("Port forwarding was blocked by bastion/JumpServer ACL policy".to_string())
     } else if output.contains("connection closed")
         || output.contains("connection reset")
         || output.contains("broken pipe")
@@ -215,6 +220,12 @@ pub async fn start_tunnel(
         .find(|h| h.id == rule.host_id)
         .ok_or_else(|| "Host not found for this rule".to_string())?;
 
+    let bastion_resolved = crate::bastion::resolve_host_connection(
+        app,
+        host,
+        termifai_core::bastion::ConnectionProtocol::PortForward,
+    )?;
+
     // Build the SSH tunnel command
     let mut command = portable_pty::CommandBuilder::new("ssh");
     command.arg("-N"); // no remote command
@@ -230,30 +241,56 @@ pub async fn start_tunnel(
     command.arg("-o");
     command.arg("ConnectTimeout=10");
 
-    // If no password, use BatchMode to avoid hanging on prompts
-    let host_password = crate::hosts::decrypt_host_password(host);
+    let (target_user, target_host, target_port, host_password, key_path, use_login_flag, allow_kbd) =
+        if let Some((resolved, _)) = bastion_resolved {
+            crate::hosts::validate_bastion_ssh_identity(&resolved.username, &resolved.hostname)?;
+            (
+                resolved.username,
+                resolved.hostname,
+                resolved.port,
+                resolved.password,
+                resolved.private_key_path,
+                resolved.use_login_flag,
+                resolved.allow_keyboard_interactive,
+            )
+        } else {
+            let key_path = host
+                .ssh_key_id
+                .as_deref()
+                .filter(|k| !k.trim().is_empty())
+                .and_then(|key_id| crate::ssh_keys::private_key_path(app, key_id).ok());
+            (
+                host.user.clone(),
+                host.hostname.clone(),
+                host.port,
+                crate::hosts::decrypt_host_password(host),
+                key_path,
+                false,
+                false,
+            )
+        };
+
+    // If no password and not keyboard-interactive, use BatchMode to avoid hanging on prompts
     let has_password = host_password
         .as_ref()
         .map(|p| !p.is_empty())
         .unwrap_or(false);
-    if !has_password {
+    if !has_password && !allow_kbd {
         command.arg("-o");
         command.arg("BatchMode=yes");
     }
 
     // Port
-    if host.port != 22 {
+    if target_port != 22 {
         command.arg("-p");
-        command.arg(host.port.to_string());
+        command.arg(target_port.to_string());
     }
 
     // SSH key
-    if let Some(ref key_id) = host.ssh_key_id {
-        if !key_id.trim().is_empty() {
-            if let Ok(key_path) = crate::ssh_keys::private_key_path(app, key_id) {
-                command.arg("-i");
-                command.arg(key_path);
-            }
+    if let Some(ref kp) = key_path {
+        if !kp.trim().is_empty() {
+            command.arg("-i");
+            command.arg(kp);
         }
     }
 
@@ -279,10 +316,18 @@ pub async fn start_tunnel(
         }
     }
 
-    // Target — validate + `--` so a malicious/synced username cannot inject
-    // OpenSSH options (e.g. ProxyCommand) when the tunnel is started.
-    crate::hosts::validate_ssh_cli_identity(&host.user, &host.hostname)?;
-    crate::hosts::push_ssh_cli_destination(&mut command, &host.user, &host.hostname);
+    if use_login_flag {
+        crate::hosts::validate_bastion_ssh_identity(&target_user, &target_host)?;
+        command.arg("-l");
+        command.arg(&target_user);
+        command.arg("--");
+        command.arg(&target_host);
+    } else {
+        // Target — validate + `--` so a malicious/synced username cannot inject
+        // OpenSSH options (e.g. ProxyCommand) when the tunnel is started.
+        crate::hosts::validate_ssh_cli_identity(&target_user, &target_host)?;
+        crate::hosts::push_ssh_cli_destination(&mut command, &target_user, &target_host);
+    }
 
     // Spawn via PTY so we can handle password prompts
     let pty_system = portable_pty::native_pty_system();

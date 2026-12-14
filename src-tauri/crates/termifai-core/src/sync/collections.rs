@@ -14,8 +14,7 @@ use crate::model::ssh_keys::SshKey;
 use crate::model::tombstones::Tombstone;
 use crate::sync::backend::SyncError;
 use crate::sync::payload::{
-    decrypt_payload, encrypt_payload, sha256_hex, SyncPayload,
-    PAYLOAD_FORMAT_VERSION,
+    decrypt_payload, encrypt_payload, sha256_hex, SyncPayload, PAYLOAD_FORMAT_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -149,9 +148,14 @@ struct CanonicalTombstones<'a> {
 }
 
 /// Plaintext JSON for one collection (before AEAD).
-pub fn collection_plaintext(kind: CollectionKind, payload: &SyncPayload) -> Result<Vec<u8>, SyncError> {
+pub fn collection_plaintext(
+    kind: CollectionKind,
+    payload: &SyncPayload,
+) -> Result<Vec<u8>, SyncError> {
     let value = match kind {
-        CollectionKind::HomaiMemories => serde_json::to_vec(&serde_json::json!({"homaiMemories": payload.homai_memories})),
+        CollectionKind::HomaiMemories => {
+            serde_json::to_vec(&serde_json::json!({"homaiMemories": payload.homai_memories}))
+        }
         CollectionKind::Hosts => serde_json::to_vec(&CanonicalHosts {
             hosts: &payload.hosts,
         }),
@@ -179,11 +183,16 @@ pub fn collection_plaintext(kind: CollectionKind, payload: &SyncPayload) -> Resu
     Ok(value)
 }
 
-pub fn collection_content_hash(kind: CollectionKind, payload: &SyncPayload) -> Result<String, SyncError> {
+pub fn collection_content_hash(
+    kind: CollectionKind,
+    payload: &SyncPayload,
+) -> Result<String, SyncError> {
     Ok(sha256_hex(&collection_plaintext(kind, payload)?))
 }
 
-pub fn build_collection_hashes(payload: &SyncPayload) -> Result<BTreeMap<CollectionKind, String>, SyncError> {
+pub fn build_collection_hashes(
+    payload: &SyncPayload,
+) -> Result<BTreeMap<CollectionKind, String>, SyncError> {
     let mut map = BTreeMap::new();
     for kind in CollectionKind::ALL {
         if kind == CollectionKind::SshKeys && payload.ssh_keys.is_none() {
@@ -304,8 +313,10 @@ mod homai_tests {
         let key = derive_sync_key("test-password", &random_sync_salt()).unwrap();
         let mut payload = SyncPayload::default();
         payload.homai_memories.push(HomaiMemory {
-            id: "memory-1".into(), content: "Prefer concise responses".into(),
-            host_id: None, created_at: "2026-01-01T00:00:00Z".into(),
+            id: "memory-1".into(),
+            content: "Prefer concise responses".into(),
+            host_id: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
         });
         let kind = CollectionKind::HomaiMemories;
@@ -314,13 +325,19 @@ mod homai_tests {
         let back = decrypt_collection(&key, kind, &blob).unwrap();
         assert_eq!(back.homai_memories, payload.homai_memories);
         assert!(back.hosts.is_empty());
-        assert_ne!(collection_content_hash(kind, &payload).unwrap(), collection_content_hash(kind, &SyncPayload::default()).unwrap());
+        assert_ne!(
+            collection_content_hash(kind, &payload).unwrap(),
+            collection_content_hash(kind, &SyncPayload::default()).unwrap()
+        );
     }
 
     #[test]
     fn legacy_payload_defaults_to_empty_memory() {
         let payload: SyncPayload = serde_json::from_str("{}").unwrap();
         assert!(payload.homai_memories.is_empty());
-        assert_eq!(CollectionKind::from_str("homaiMemories"), Some(CollectionKind::HomaiMemories));
+        assert_eq!(
+            CollectionKind::from_str("homaiMemories"),
+            Some(CollectionKind::HomaiMemories)
+        );
     }
 }

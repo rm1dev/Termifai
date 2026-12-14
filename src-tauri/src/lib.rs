@@ -1,3 +1,4 @@
+mod bastion;
 pub mod dashboard;
 mod global_hotkey;
 mod homai;
@@ -116,6 +117,8 @@ struct AppState {
         Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<TransferResumeSignal>>>,
     dashboard_manager: Mutex<DashboardManager>,
     hosts_store: store::JsonStore<hosts::HostsVault>,
+    bastion_providers_store: store::JsonStore<termifai_core::model::bastion::BastionProvidersVault>,
+    otp_broker: Arc<bastion::otp::OtpBroker>,
     port_forward_store: store::JsonStore<port_forwarding::PortForwardVault>,
     snippets_store: store::JsonStore<snippets::SnippetsVault>,
     homai_approvals: std::sync::Mutex<
@@ -147,16 +150,31 @@ fn create_session(
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<TabInfo, String> {
-    let password = if let Some(ref h_id) = host_id {
+    let (password, bastion_ctx) = if let Some(ref h_id) = host_id {
         let vault = hosts::list_hosts(&app)?;
         let host = vault
             .hosts
             .iter()
             .find(|h| h.id == *h_id)
             .ok_or_else(|| "Host not found".to_string())?;
-        hosts::decrypt_host_password(host)
+        if let Some(ref meta) = host.bastion {
+            let pw = bastion::resolve_host_ssh_password(&app, host);
+            let provider_name = bastion::provider_display_name(&app, &meta.provider_id)
+                .unwrap_or_else(|| meta.provider_kind.display_name().to_string());
+            let ctx = pty_manager::BastionTerminalContext {
+                provider_kind: meta.provider_kind,
+                provider_name,
+                skip_remote_bootstrap: meta.provider_kind
+                    == termifai_core::model::bastion::BastionProviderKind::Jumpserver,
+                app: app.clone(),
+                otp_broker: Arc::clone(&state.otp_broker),
+            };
+            (pw, Some(ctx))
+        } else {
+            (hosts::decrypt_host_password(host), None)
+        }
     } else {
-        None
+        (None, None)
     };
 
     let manager = state.pty_manager.lock().unwrap();
@@ -171,6 +189,7 @@ fn create_session(
         owner,
         cols.unwrap_or(80),
         rows.unwrap_or(24),
+        bastion_ctx,
     )
 }
 
@@ -196,7 +215,12 @@ fn resize_session(
 }
 
 #[tauri::command]
-fn close_session(state: State<AppState>, session_id: String) -> Result<(), String> {
+fn close_session(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    state.otp_broker.cancel_for_session(&app, &session_id);
     // اگه snippet-run یه SFTP کمکی با همین session_id باز کرده، با بستن تب باید بره
     if let Some(flag) = state.transfer_cancel_flags.lock().unwrap().get(&session_id) {
         flag.store(true, Ordering::Relaxed);
@@ -447,6 +471,7 @@ fn vault_unlock(app: tauri::AppHandle, master_password: String) -> Result<(), St
 
 #[tauri::command]
 fn vault_lock(app: tauri::AppHandle) {
+    app.state::<AppState>().otp_broker.cancel_all();
     vault::op_lock();
     let _ = app.emit("vault-locked", ());
 }
@@ -556,6 +581,81 @@ async fn test_host_connection(
     tauri::async_runtime::spawn_blocking(move || hosts::test_host_connection(&app, request))
         .await
         .map_err(|e| format!("Task error: {}", e))?
+}
+
+#[tauri::command]
+fn bastion_list_provider_descriptors() -> Vec<termifai_core::model::bastion::ProviderDescriptor> {
+    bastion::list_provider_descriptors()
+}
+
+#[tauri::command]
+fn bastion_list_providers(
+    app: tauri::AppHandle,
+) -> Result<Vec<bastion::BastionProviderView>, String> {
+    bastion::list_providers(&app)
+}
+
+#[tauri::command]
+fn bastion_save_provider(
+    app: tauri::AppHandle,
+    request: bastion::SaveBastionProviderRequest,
+) -> Result<bastion::BastionProviderView, String> {
+    bastion::save_provider(&app, request)
+}
+
+#[tauri::command]
+fn bastion_remove_provider(
+    app: tauri::AppHandle,
+    id: String,
+    remove_synced_hosts: bool,
+) -> Result<(), String> {
+    bastion::remove_provider(&app, id, remove_synced_hosts)
+}
+
+#[tauri::command]
+async fn bastion_test_provider_connection(
+    app: tauri::AppHandle,
+    request: bastion::TestBastionProviderRequest,
+) -> Result<termifai_core::bastion::TestConnectionOutput, String> {
+    tokio::task::spawn_blocking(move || bastion::test_provider_connection(&app, request))
+        .await
+        .map_err(|e| format!("Task error: {}", e))?
+}
+
+#[tauri::command]
+async fn bastion_sync_provider(
+    app: tauri::AppHandle,
+    provider_id: String,
+) -> Result<bastion::BastionSyncResult, String> {
+    tokio::task::spawn_blocking(move || bastion::sync_provider(&app, provider_id))
+        .await
+        .map_err(|e| format!("Task error: {}", e))?
+}
+
+#[tauri::command]
+async fn bastion_prepare_ssh_launch(
+    app: tauri::AppHandle,
+    host_id: String,
+    ready_marker: String,
+) -> Result<bastion::PreparedSshLaunch, String> {
+    tokio::task::spawn_blocking(move || bastion::prepare_ssh_launch(&app, &host_id, &ready_marker))
+        .await
+        .map_err(|e| format!("Task error: {}", e))?
+}
+
+#[tauri::command]
+fn bastion_submit_otp(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    challenge_id: String,
+    code: Option<String>,
+    cancelled: bool,
+) -> Result<(), String> {
+    state
+        .otp_broker
+        .submit_response(&challenge_id, code, cancelled)?;
+    let _ = app.emit("bastion:otp-resolved", &challenge_id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -981,6 +1081,24 @@ fn build_sftp_request_from_host(
         .find(|h| h.id == host_id)
         .ok_or_else(|| format!("Host '{}' not found", host_id))?;
 
+    if let Some((resolved, provider_name)) = bastion::resolve_host_connection(
+        app,
+        &host,
+        termifai_core::bastion::ConnectionProtocol::Sftp,
+    )? {
+        return Ok(SftpConnectRequest {
+            session_id: session_id.to_string(),
+            hostname: resolved.hostname,
+            port: resolved.port,
+            username: resolved.username,
+            password: resolved.password,
+            private_key_path: resolved.private_key_path,
+            default_remote_path: resolved.default_remote_path.or(host.default_sftp_path),
+            provider_kind: Some(resolved.provider_kind),
+            provider_name: Some(provider_name),
+        });
+    }
+
     let private_key_path = if let Some(key_id) = &host.ssh_key_id {
         let keys = ssh_keys::list_ssh_keys(app)?;
         keys.into_iter()
@@ -998,6 +1116,8 @@ fn build_sftp_request_from_host(
         password: hosts::decrypt_host_password(&host),
         private_key_path,
         default_remote_path: host.default_sftp_path.clone(),
+        provider_kind: None,
+        provider_name: None,
     })
 }
 
@@ -1009,6 +1129,10 @@ async fn sftp_connect_from_host(
 ) -> Result<(), String> {
     // Resolve credentials synchronously (fast local file reads) before spawning
     let request = build_sftp_request_from_host(&app, &session_id, &host_id)?;
+
+    app.state::<AppState>()
+        .otp_broker
+        .cancel_for_session(&app, &session_id);
 
     // Spawn blocking work in background — command returns immediately so the
     // loading screen appears before any network round-trips begin.
@@ -1030,8 +1154,57 @@ async fn sftp_connect_from_host(
                 );
             };
             let state = app_inner.state::<AppState>();
+            let otp_broker = Arc::clone(&state.otp_broker);
+            let app_otp = app_inner.clone();
+            let sid_otp = sid.clone();
+            let req_provider_kind = request
+                .provider_kind
+                .unwrap_or(termifai_core::model::bastion::BastionProviderKind::SshJumpHost);
+            let req_provider_name = request
+                .provider_name
+                .clone()
+                .unwrap_or_else(|| "SSH Server".to_string());
+            let prompt_counter = std::sync::atomic::AtomicU32::new(0);
+            let prompt_cb = move |instructions: &str,
+                                  prompt_text: &str,
+                                  echo: bool|
+                  -> Result<String, String> {
+                let seq = prompt_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                let prompt_clean = if prompt_text.trim().is_empty() {
+                    "Enter verification code".to_string()
+                } else {
+                    prompt_text.trim().to_string()
+                };
+                let hint = if instructions.trim().is_empty() {
+                    None
+                } else {
+                    Some(instructions.trim().to_string())
+                };
+                let challenge = termifai_core::bastion::InteractiveChallenge {
+                    challenge_id: format!(
+                        "sftp-otp-{}-{}-{}",
+                        sid_otp,
+                        seq,
+                        uuid::Uuid::new_v4().simple()
+                    ),
+                    provider_kind: req_provider_kind,
+                    provider_name: req_provider_name.clone(),
+                    title: format!("{} Verification", req_provider_name),
+                    prompt: prompt_clean,
+                    hint,
+                    echo,
+                    kind: termifai_core::bastion::InteractiveChallengeKind::Otp,
+                    session_id: Some(sid_otp.clone()),
+                };
+                otp_broker
+                    .request_challenge(&app_otp, challenge, std::time::Duration::from_secs(120))
+                    .map_err(String::from)
+            };
+
+            let (entry, info) = sftp::open_sftp_entry(request, log, Some(&prompt_cb))?;
             let mut manager = state.sftp_manager.lock().unwrap();
-            manager.connect(request, log)
+            manager.insert_entry(sid, entry);
+            Ok::<_, String>(info)
         })
         .await;
 
@@ -1543,7 +1716,12 @@ async fn sftp_mkdir_remote(
 }
 
 #[tauri::command]
-fn sftp_disconnect(state: State<AppState>, session_id: String) -> Result<(), String> {
+fn sftp_disconnect(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    state.otp_broker.cancel_for_session(&app, &session_id);
     let mut manager = state.sftp_manager.lock().unwrap();
     manager.disconnect(&session_id)
 }
@@ -2876,6 +3054,14 @@ pub fn run() {
             vault_init_from_sync,
             sync_import_foreign,
             test_host_connection,
+            bastion_list_provider_descriptors,
+            bastion_list_providers,
+            bastion_save_provider,
+            bastion_remove_provider,
+            bastion_test_provider_connection,
+            bastion_sync_provider,
+            bastion_prepare_ssh_launch,
+            bastion_submit_otp,
             list_port_forwards,
             save_port_forward,
             remove_port_forwards,
@@ -3049,6 +3235,10 @@ pub fn run() {
                 transfer_resume_tx: Mutex::new(std::collections::HashMap::new()),
                 dashboard_manager: Mutex::new(DashboardManager::new()),
                 hosts_store: store::JsonStore::new(vault_dir.join("hosts.json")),
+                bastion_providers_store: store::JsonStore::new(
+                    vault_dir.join("bastion_providers.json"),
+                ),
+                otp_broker: Arc::new(bastion::otp::OtpBroker::new()),
                 port_forward_store: store::JsonStore::new(vault_dir.join("port_forwards.json")),
                 snippets_store: store::JsonStore::new(vault_dir.join("snippets.json")),
                 homai_approvals: Default::default(),

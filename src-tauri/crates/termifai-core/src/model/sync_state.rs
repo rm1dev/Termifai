@@ -7,7 +7,9 @@ pub enum SyncBackendConfig {
     /// users who point it at a folder already synced by Dropbox/Drive's own
     /// desktop client, a NAS mount, etc. Cloud (OAuth) and SFTP backends are
     /// later variants of this same enum (phases 2/3).
-    LocalDir { path: String },
+    LocalDir {
+        path: String,
+    },
     GoogleDrive,
     Dropbox,
     Sftp {

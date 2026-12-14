@@ -1,6 +1,6 @@
+use crate::sync::backend::{SyncError, TokenStore};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use crate::sync::backend::{SyncError, TokenStore};
 
 // Real values live in `oauth_secrets.rs`, which is gitignored so they can
 // never be committed — copy `oauth_secrets.example.rs` to `oauth_secrets.rs`
@@ -56,7 +56,9 @@ pub struct OAuthTokens {
 }
 
 fn is_token_expired(expires_at: &str) -> bool {
-    if let Ok(dt) = OffsetDateTime::parse(expires_at, &time::format_description::well_known::Rfc3339) {
+    if let Ok(dt) =
+        OffsetDateTime::parse(expires_at, &time::format_description::well_known::Rfc3339)
+    {
         let now = OffsetDateTime::now_utc();
         now + time::Duration::minutes(5) >= dt
     } else {
@@ -109,9 +111,7 @@ pub fn get_valid_access_token(
             .post(token_url)
             .form(&params)
             .send()
-            .map_err(|e| {
-                SyncError::Backend(format!("Token refresh request failed: {e}"))
-            })?;
+            .map_err(|e| SyncError::Backend(format!("Token refresh request failed: {e}")))?;
 
         if !res.status().is_success() {
             let status = res.status();
@@ -135,9 +135,9 @@ pub fn get_valid_access_token(
             refresh_token: Option<String>,
         }
 
-        let body: TokenResponse = res.json().map_err(|e| {
-            SyncError::Backend(format!("Failed to parse token response: {e}"))
-        })?;
+        let body: TokenResponse = res
+            .json()
+            .map_err(|e| SyncError::Backend(format!("Failed to parse token response: {e}")))?;
 
         tokens.access_token = body.access_token;
         if let Some(new_rt) = body.refresh_token {

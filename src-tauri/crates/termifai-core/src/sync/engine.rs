@@ -1,5 +1,5 @@
-use crate::model::homai::HomaiMemory;
 use crate::model::forwards::PortForwardRule;
+use crate::model::homai::HomaiMemory;
 use crate::model::hosts::{Host, HostGroup};
 use crate::model::snippets::{Snippet, SnippetGroup};
 use crate::model::ssh_keys::SshKey;
@@ -89,7 +89,14 @@ pub fn merge_snapshot(local: &LocalSnapshot, remote: Option<SyncPayload>) -> Syn
         &local.device_id,
         &remote_device_id,
     );
-    let homai_memories = merge_entities(local.homai_memories.clone(), remote.homai_memories, &tombstones, EntityKind::HomaiMemory, &local.device_id, &remote_device_id);
+    let homai_memories = merge_entities(
+        local.homai_memories.clone(),
+        remote.homai_memories,
+        &tombstones,
+        EntityKind::HomaiMemory,
+        &local.device_id,
+        &remote_device_id,
+    );
     let snippets = merge_entities(
         local.snippets.clone(),
         remote.snippets,
@@ -211,17 +218,27 @@ fn content_hash_of(mut payload: SyncPayload) -> String {
 /// restore, or upload can discard data from a newer client.
 fn validate_remote_manifest(manifest: &Manifest) -> Result<(), SyncError> {
     if !matches!(manifest.format_version, 1 | MANIFEST_FORMAT_V2) {
-        return Err(SyncError::Backend("Unsupported sync manifest version; update Termifai before syncing".into()));
+        return Err(SyncError::Backend(
+            "Unsupported sync manifest version; update Termifai before syncing".into(),
+        ));
     }
-    if manifest.collections.keys().any(|name| CollectionKind::from_str(name).is_none()) {
-        return Err(SyncError::Backend("Remote sync contains unknown collections; update Termifai before syncing".into()));
+    if manifest
+        .collections
+        .keys()
+        .any(|name| CollectionKind::from_str(name).is_none())
+    {
+        return Err(SyncError::Backend(
+            "Remote sync contains unknown collections; update Termifai before syncing".into(),
+        ));
     }
     Ok(())
 }
 
 fn validate_remote_payload(payload: &SyncPayload) -> Result<(), SyncError> {
     if payload.format_version != PAYLOAD_FORMAT_VERSION {
-        return Err(SyncError::Backend("Unsupported sync payload version; update Termifai before syncing".into()));
+        return Err(SyncError::Backend(
+            "Unsupported sync payload version; update Termifai before syncing".into(),
+        ));
     }
     Ok(())
 }
@@ -266,7 +283,9 @@ pub fn run_sync(
     loop {
         attempt += 1;
         let remote_manifest = backend.fetch_manifest()?;
-        if let Some(manifest) = &remote_manifest { validate_remote_manifest(manifest)?; }
+        if let Some(manifest) = &remote_manifest {
+            validate_remote_manifest(manifest)?;
+        }
 
         let sync_salt_b64 = match &remote_manifest {
             Some(m) => m.sync_salt.clone(),
@@ -275,8 +294,13 @@ pub fn run_sync(
         let sync_salt = b64_decode(&sync_salt_b64)?;
         let key = derive_sync_key(master_password, &sync_salt)?;
 
-        let (remote_payload, downloaded) =
-            load_remote_payload(backend, &key, remote_manifest.as_ref(), &local_payload, &local_col_hashes)?;
+        let (remote_payload, downloaded) = load_remote_payload(
+            backend,
+            &key,
+            remote_manifest.as_ref(),
+            &local_payload,
+            &local_col_hashes,
+        )?;
 
         let remote_hash = remote_payload.as_ref().map(|p| content_hash_of(p.clone()));
 
@@ -302,11 +326,8 @@ pub fn run_sync(
         let expected_version = remote_manifest.as_ref().map(|m| m.blob_version);
         let new_version = expected_version.unwrap_or(0) + 1;
 
-        let (changed, index) = prepare_delta_upload(
-            &key,
-            &upload_payload,
-            remote_manifest.as_ref(),
-        )?;
+        let (changed, index) =
+            prepare_delta_upload(&key, &upload_payload, remote_manifest.as_ref())?;
 
         let manifest = Manifest {
             format_version: MANIFEST_FORMAT_V2,
@@ -523,8 +544,8 @@ pub fn fetch_remote_payload(
     }
 
     let blob = backend.fetch_blob()?;
-    let blob_str =
-        String::from_utf8(blob).map_err(|_| SyncError::Backend("blob was not valid UTF-8".to_string()))?;
+    let blob_str = String::from_utf8(blob)
+        .map_err(|_| SyncError::Backend("blob was not valid UTF-8".to_string()))?;
     let payload = decrypt_payload(&key, &blob_str)?;
     validate_remote_payload(&payload)?;
     Ok((manifest, payload))
@@ -566,6 +587,7 @@ mod tests {
             updated_at: Some(updated_at.to_string()),
             sync_server: None,
             resilient_session: None,
+            bastion: None,
         }
     }
 
@@ -587,15 +609,25 @@ mod tests {
             let mut manifest = backend.fetch_manifest().unwrap().unwrap();
             let expected = manifest.blob_version;
             manifest.blob_version += 1;
-            manifest.format_version = if future_version { 99 } else { MANIFEST_FORMAT_V2 };
+            manifest.format_version = if future_version {
+                99
+            } else {
+                MANIFEST_FORMAT_V2
+            };
             if !future_version {
-                manifest.collections.insert("futureMemory".into(), CollectionMeta {
-                    content_hash: "future".into(), blob_sha256: "future".into(),
-                });
+                manifest.collections.insert(
+                    "futureMemory".into(),
+                    CollectionMeta {
+                        content_hash: "future".into(),
+                        blob_sha256: "future".into(),
+                    },
+                );
             }
             // Keep the matching content hash: validation must precede no-op.
             backend.store_delta(&manifest, &[], Some(expected)).unwrap();
-            let error = run_sync(&backend, local.clone(), "test-password", "default").err().unwrap();
+            let error = run_sync(&backend, local.clone(), "test-password", "default")
+                .err()
+                .unwrap();
             assert!(error.to_string().contains("update Termifai"));
             assert!(fetch_remote_payload(&backend, "test-password").is_err());
             assert_eq!(backend.fetch_manifest().unwrap().unwrap(), manifest);
@@ -615,8 +647,11 @@ mod tests {
     #[test]
     fn homai_rebase_preserves_late_add_edit_and_delete() {
         let memory = |id: &str, content: &str, updated: &str| HomaiMemory {
-            id: id.into(), content: content.into(), host_id: None,
-            created_at: "2026-01-01T00:00:00Z".into(), updated_at: updated.into(),
+            id: id.into(),
+            content: content.into(),
+            host_id: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: updated.into(),
         };
         let mut gathered = snapshot("dev-a", vec![]);
         gathered.homai_memories = vec![
@@ -635,12 +670,29 @@ mod tests {
             memory("b", "local late edit", "2026-01-04T00:00:00Z"),
             memory("local", "local late addition", "2026-01-04T00:00:00Z"),
         ];
-        current.tombstones.push(Tombstone { entity: EntityKind::HomaiMemory,
-            id: "a".into(), deleted_at: "2026-01-03T00:00:00Z".into() });
+        current.tombstones.push(Tombstone {
+            entity: EntityKind::HomaiMemory,
+            id: "a".into(),
+            deleted_at: "2026-01-03T00:00:00Z".into(),
+        });
         let rebased = merge_snapshot(&current, Some(outcome_as_payload(&stale)));
-        let notes = rebased.homai_memories.iter().map(|note| (note.id.as_str(), note.content.as_str())).collect::<Vec<_>>();
-        assert_eq!(notes, [("b", "local late edit"), ("local", "local late addition"), ("remote", "remote addition")]);
-        assert!(rebased.tombstones.iter().any(|item| item.entity == EntityKind::HomaiMemory && item.id == "a"));
+        let notes = rebased
+            .homai_memories
+            .iter()
+            .map(|note| (note.id.as_str(), note.content.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            notes,
+            [
+                ("b", "local late edit"),
+                ("local", "local late addition"),
+                ("remote", "remote addition")
+            ]
+        );
+        assert!(rebased
+            .tombstones
+            .iter()
+            .any(|item| item.entity == EntityKind::HomaiMemory && item.id == "a"));
     }
 
     #[test]
@@ -648,7 +700,9 @@ mod tests {
         let dir = tmp_dir("homai-memory-sync");
         let backend = LocalDirBackend::new(&dir);
         let memory = |id: &str| HomaiMemory {
-            id: id.into(), content: format!("Preference {id}"), host_id: None,
+            id: id.into(),
+            content: format!("Preference {id}"),
+            host_id: None,
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
         };
@@ -664,14 +718,20 @@ mod tests {
         assert_eq!(third.homai_memories, second.homai_memories);
         a.homai_memories = third.homai_memories;
         a.homai_memories.retain(|item| item.id != "a");
-        a.tombstones = vec![Tombstone { entity: EntityKind::HomaiMemory,
-            id: "a".into(), deleted_at: "2026-01-02T00:00:00Z".into() }];
+        a.tombstones = vec![Tombstone {
+            entity: EntityKind::HomaiMemory,
+            id: "a".into(),
+            deleted_at: "2026-01-02T00:00:00Z".into(),
+        }];
         run_sync(&backend, a, "test-password", "default").unwrap();
         b.homai_memories = second.homai_memories;
         let after_delete = run_sync(&backend, b, "test-password", "default").unwrap();
         assert_eq!(after_delete.homai_memories, vec![memory("b")]);
-        let again = LocalSnapshot { homai_memories: after_delete.homai_memories,
-            tombstones: after_delete.tombstones, ..snapshot("dev-b", vec![]) };
+        let again = LocalSnapshot {
+            homai_memories: after_delete.homai_memories,
+            tombstones: after_delete.tombstones,
+            ..snapshot("dev-b", vec![])
+        };
         let noop = run_sync(&backend, again, "test-password", "default").unwrap();
         assert!(!noop.uploaded);
         assert!(!noop.local_changed);
@@ -740,9 +800,14 @@ mod tests {
         };
         let second = run_sync(&backend, local, "hunter2", "default").unwrap();
         assert_eq!(second.blob_version, 2);
-        assert!(second.collections_uploaded.contains(&"settings".to_string()));
+        assert!(second
+            .collections_uploaded
+            .contains(&"settings".to_string()));
         assert!(!second.collections_uploaded.contains(&"hosts".to_string()));
-        assert_eq!(backend.fetch_collection("hosts", None).unwrap(), hosts_bytes);
+        assert_eq!(
+            backend.fetch_collection("hosts", None).unwrap(),
+            hosts_bytes
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -835,7 +900,10 @@ mod tests {
         // Device A syncs again with its stale copy of h1 (older updated_at than the delete).
         let device_a_again = snapshot("dev-a", vec![host("h1", "prod", "2026-01-01T00:00:00Z")]);
         let outcome_a = run_sync(&backend, device_a_again, "hunter2", "default").unwrap();
-        assert!(outcome_a.hosts.is_empty(), "delete must win over an older, unedited copy");
+        assert!(
+            outcome_a.hosts.is_empty(),
+            "delete must win over an older, unedited copy"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

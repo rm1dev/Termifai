@@ -177,16 +177,28 @@ pub fn migrate_plaintext_passwords(app: &AppHandle) -> Result<usize, String> {
 }
 
 pub fn save_host(app: &AppHandle, request: SaveHostRequest) -> Result<Host, String> {
-    validate_host(&request)?;
-
     let id = request
         .id
+        .clone()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| format!("h-{}", uuid::Uuid::new_v4()));
     let now = now_iso();
+    let state = app.state::<AppState>();
+
+    let existing_host_snapshot = state
+        .hosts_store
+        .load_with_migration(migrate_hosts_vault)
+        .ok()
+        .and_then(|v| v.hosts.into_iter().find(|h| h.id == id));
+    validate_host(
+        &request,
+        existing_host_snapshot
+            .as_ref()
+            .is_some_and(|h| h.bastion.is_some()),
+    )?;
+
     let encrypted_password = encrypt_password_for_save(request.password)?;
 
-    let state = app.state::<AppState>();
     let mut error = None;
     let mut saved_host = None;
 
@@ -209,14 +221,24 @@ pub fn save_host(app: &AppHandle, request: SaveHostRequest) -> Result<Host, Stri
                 }
             }
 
-            let existing_last_used = vault
-                .hosts
-                .iter()
-                .find(|host| host.id == id)
-                .and_then(|host| host.last_used.clone());
+            let existing = vault.hosts.iter().find(|host| host.id == id).cloned();
+            let existing_last_used = existing.as_ref().and_then(|host| host.last_used.clone());
+            let trimmed_name = request.name.trim().to_string();
+            let next_group_id = request.group_id.filter(|value| !value.trim().is_empty());
+            let next_bastion = existing.as_ref().and_then(|prev| {
+                let mut meta = prev.bastion.clone()?;
+                if trimmed_name != prev.name {
+                    meta.local_name_override = Some(true);
+                }
+                if next_group_id != prev.group_id {
+                    meta.local_group_override = Some(true);
+                }
+                Some(meta)
+            });
+
             let host = Host {
                 id: id.clone(),
-                name: request.name.trim().to_string(),
+                name: trimmed_name,
                 user: request.user.trim().to_string(),
                 hostname: request.hostname.trim().to_string(),
                 port: request.port,
@@ -228,7 +250,7 @@ pub fn save_host(app: &AppHandle, request: SaveHostRequest) -> Result<Host, Stri
                     .filter(|tag| !tag.is_empty())
                     .collect(),
                 last_used: existing_last_used.or(Some(now.clone())),
-                group_id: request.group_id.filter(|value| !value.trim().is_empty()),
+                group_id: next_group_id,
                 auth_method: request.auth_method,
                 password: encrypted_password,
                 ssh_key_id: request.ssh_key_id.filter(|value| !value.trim().is_empty()),
@@ -243,6 +265,7 @@ pub fn save_host(app: &AppHandle, request: SaveHostRequest) -> Result<Host, Stri
                 sync_server: if is_sync_server { Some(true) } else { None },
                 // فقط وقتی روشنه ذخیره‌ش کن که فایل JSON شلوغ نشه
                 resilient_session: request.resilient_session.filter(|v| *v),
+                bastion: next_bastion,
             };
 
             upsert_by_id(&mut vault.hosts, host.clone(), |item| &item.id);
@@ -314,6 +337,7 @@ pub fn save_host_group(
         name: name.to_string(),
         parent_id: parent_id.clone(),
         updated_at: Some(now_iso()),
+        bastion: None,
     };
 
     let state = app.state::<AppState>();
@@ -603,14 +627,42 @@ fn ssh_failure_message(output: &str) -> String {
     }
 }
 
-fn validate_host(request: &SaveHostRequest) -> Result<(), String> {
+fn validate_host(request: &SaveHostRequest, is_bastion_host: bool) -> Result<(), String> {
     if request.name.trim().is_empty() {
         return Err("Host name is required".to_string());
     }
-    validate_ssh_cli_identity(request.user.trim(), request.hostname.trim())?;
+    if is_bastion_host {
+        validate_bastion_ssh_identity(request.user.trim(), request.hostname.trim())?;
+    } else {
+        validate_ssh_cli_identity(request.user.trim(), request.hostname.trim())?;
+    }
     if request.port == 0 {
         return Err("Port must be between 1 and 65535".to_string());
     }
+    Ok(())
+}
+
+/// Bastion / PAM login identities (such as JumpServer KoKo `jms@account@ip` or
+/// `jms#ssh#account#ip` and UPN domain accounts) legitimately contain `@` or `#`.
+/// They are always passed via `-l <user> -- <host>` and must still be guarded
+/// against empty values, leading `-`, whitespace, and control characters.
+pub(crate) fn validate_bastion_ssh_identity(
+    login_user: &str,
+    hostname: &str,
+) -> Result<(), String> {
+    if login_user.is_empty() {
+        return Err("Username is required".to_string());
+    }
+    if login_user.starts_with('-') {
+        return Err("Username must not start with '-'".to_string());
+    }
+    if login_user
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\0')
+    {
+        return Err("Username contains invalid characters".to_string());
+    }
+    validate_ssh_cli_hostname(hostname)?;
     Ok(())
 }
 
@@ -783,6 +835,7 @@ mod tests {
             updated_at: None,
             sync_server: None,
             resilient_session: None,
+            bastion: None,
         };
         assert_eq!(decrypt_host_password(&host), Some("plainpw".to_string()));
     }
@@ -808,6 +861,7 @@ mod tests {
             updated_at: None,
             sync_server: None,
             resilient_session: None,
+            bastion: None,
         };
         assert_eq!(decrypt_host_password(&host), None);
     }

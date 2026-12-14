@@ -14,12 +14,18 @@ use base64::engine::general_purpose::STANDARD_NO_PAD as B64;
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
-use ssh2::{CheckResult, HashType, KnownHostFileKind, MethodType, Session};
+use ssh2::{
+    CheckResult, HashType, KeyboardInteractivePrompt, KnownHostFileKind, MethodType, Prompt,
+    Session,
+};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 type HmacSha1 = Hmac<Sha1>;
+
+pub type InteractivePromptFn<'a> =
+    &'a (dyn Fn(&str, &str, bool) -> Result<String, String> + Send + Sync);
 
 pub struct SshConfig<'a> {
     pub hostname: &'a str,
@@ -27,6 +33,7 @@ pub struct SshConfig<'a> {
     pub username: &'a str,
     pub password: Option<&'a str>,
     pub key_path: Option<&'a Path>,
+    pub interactive_prompt: Option<InteractivePromptFn<'a>>,
 }
 
 #[derive(Debug)]
@@ -140,28 +147,148 @@ pub fn connect(cfg: &SshConfig, on_stage: impl Fn(&str, &str)) -> Result<Session
         "authenticating",
         &format!("Authenticating as {}...", cfg.username),
     );
+    let mut primary_err: Option<String> = None;
+    let mut password_used = false;
     if let Some(key_path) = cfg.key_path {
-        session
-            .userauth_pubkey_file(cfg.username, None, key_path, None)
-            .map_err(|e| SshError::Auth(format!("Key auth failed: {e}")))?;
+        if let Err(e) = session.userauth_pubkey_file(cfg.username, None, key_path, None) {
+            primary_err = Some(format!("Key auth failed: {e}"));
+        }
     } else if let Some(password) = cfg.password {
-        session
-            .userauth_password(cfg.username, password)
-            .map_err(|e| SshError::Auth(format!("Password auth failed: {e}")))?;
-    } else {
+        if let Err(e) = session.userauth_password(cfg.username, password) {
+            primary_err = Some(format!("Password auth failed: {e}"));
+        } else {
+            password_used = true;
+        }
+    } else if cfg.interactive_prompt.is_none() {
         session
             .userauth_agent(cfg.username)
             .map_err(|e| SshError::Auth(format!("Agent auth failed: {e}")))?;
+    } else if let Err(e) = session.userauth_agent(cfg.username) {
+        primary_err = Some(format!("Agent auth failed: {e}"));
     }
 
     if !session.authenticated() {
-        return Err(SshError::NotAuthenticated);
+        let methods = session
+            .auth_methods(cfg.username)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if methods.contains("keyboard-interactive")
+            && (cfg.interactive_prompt.is_some() || cfg.password.is_some())
+        {
+            let mut prompter = InteractiveAuthPrompter {
+                password: cfg.password,
+                password_used,
+                prompt_cb: cfg.interactive_prompt,
+                on_stage: &on_stage,
+                error: None,
+            };
+            for _ in 0..2 {
+                if session.authenticated() {
+                    break;
+                }
+                let password_used_before = prompter.password_used;
+                let res = session.userauth_keyboard_interactive(cfg.username, &mut prompter);
+                if let Some(cb_err) = prompter.error.take() {
+                    return Err(SshError::Auth(cb_err));
+                }
+                if let Err(e) = res {
+                    if !session.authenticated() {
+                        primary_err = Some(format!("Interactive authentication failed: {e}"));
+                        if prompter.password_used == password_used_before {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !session.authenticated() {
+        return match primary_err {
+            Some(msg) => Err(SshError::Auth(msg)),
+            None => Err(SshError::NotAuthenticated),
+        };
     }
 
     // keepalive every 15s — prevents NAT/idle timeouts on long-lived sessions
     // (dashboard polling, open SFTP tabs).
     session.set_keepalive(true, 15);
     Ok(session)
+}
+
+pub(crate) fn is_password_only_prompt(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let otp_markers = [
+        "otp",
+        "mfa",
+        "one-time",
+        "passcode",
+        "verification",
+        "2fa",
+        "two-factor",
+        "token",
+        "authenticator",
+        "code",
+        "[mfa",
+        "opt>",
+    ];
+    if otp_markers.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    lower.contains("password")
+}
+
+struct InteractiveAuthPrompter<'a, F: Fn(&str, &str)> {
+    password: Option<&'a str>,
+    password_used: bool,
+    prompt_cb: Option<InteractivePromptFn<'a>>,
+    on_stage: &'a F,
+    error: Option<String>,
+}
+
+impl<'a, F: Fn(&str, &str)> KeyboardInteractivePrompt for InteractiveAuthPrompter<'a, F> {
+    fn prompt<'p>(
+        &mut self,
+        _username: &str,
+        instructions: &str,
+        prompts: &[Prompt<'p>],
+    ) -> Vec<String> {
+        let mut answers = Vec::with_capacity(prompts.len());
+        for p in prompts {
+            let prompt_text = p.text.trim();
+            if !self.password_used && is_password_only_prompt(prompt_text) {
+                if let Some(pw) = self.password.filter(|s| !s.is_empty()) {
+                    self.password_used = true;
+                    answers.push(pw.to_string());
+                    continue;
+                }
+            }
+            if let Some(cb) = self.prompt_cb {
+                (self.on_stage)(
+                    "authenticating",
+                    if prompt_text.is_empty() {
+                        "Waiting for interactive verification..."
+                    } else {
+                        prompt_text
+                    },
+                );
+                match cb(instructions, prompt_text, p.echo) {
+                    Ok(code) => answers.push(code),
+                    Err(err) => {
+                        self.error = Some(err);
+                        answers.push(String::new());
+                    }
+                }
+            } else {
+                self.error = Some(format!(
+                    "Interactive challenge '{}' could not be answered",
+                    prompt_text
+                ));
+                answers.push(String::new());
+            }
+        }
+        answers
+    }
 }
 
 /// Run a command over a fresh channel and return its stdout.
@@ -356,6 +483,19 @@ fn verify_host_key(
 mod tests {
     use super::*;
     use ssh2::KnownHostKeyFormat;
+
+    #[test]
+    fn password_prompt_detector_distinguishes_password_from_otp() {
+        assert!(is_password_only_prompt("Password:"));
+        assert!(is_password_only_prompt("alice@host's password: "));
+        assert!(!is_password_only_prompt("[MFA auth] Enter OTP code:"));
+        assert!(!is_password_only_prompt("Verification code:"));
+        assert!(!is_password_only_prompt("One-time password (OATH):"));
+        assert!(!is_password_only_prompt("Passcode:"));
+        assert!(!is_password_only_prompt(
+            "Enter your Google Authenticator code:"
+        ));
+    }
 
     #[test]
     fn host_key_entry_name_bare_for_default_port() {

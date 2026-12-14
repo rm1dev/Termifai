@@ -4,16 +4,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const PLAN_TOOL: &str = "update_plan";
-const INSPECT_TOOLS: [&str; 5] = ["read_file", "search_text", "find_files", "diff_files", "list_dir"];
+const INSPECT_TOOLS: [&str; 5] = [
+    "read_file",
+    "search_text",
+    "find_files",
+    "diff_files",
+    "list_dir",
+];
 
 pub fn is_local_tool(name: &str) -> bool {
     name == PLAN_TOOL || INSPECT_TOOLS.contains(&name)
 }
 
 pub fn definitions() -> Vec<Value> {
-    let f = |name: &str, desc: &str, props: Value, required: &[&str]| {
-        json!({"type":"function","function":{"name":name,"description":desc,"parameters":{"type":"object","properties":props,"required":required,"additionalProperties":false}}})
-    };
+    let f = |name: &str, desc: &str, props: Value, required: &[&str]| json!({"type":"function","function":{"name":name,"description":desc,"parameters":{"type":"object","properties":props,"required":required,"additionalProperties":false}}});
     let s = json!({"type":"string"});
     let n = json!({"type":"integer","minimum":1});
     vec![
@@ -54,7 +58,10 @@ pub fn parse_plan(arguments: &str) -> Result<Vec<PlanStep>, String> {
         if step.title.trim().is_empty() || step.title.len() > 500 {
             return Err("Each plan step needs a short title".into());
         }
-        if !matches!(step.status.as_str(), "pending" | "inProgress" | "done" | "failed") {
+        if !matches!(
+            step.status.as_str(),
+            "pending" | "inProgress" | "done" | "failed"
+        ) {
             return Err("Invalid plan step status".into());
         }
     }
@@ -73,7 +80,11 @@ fn q(value: &str) -> Result<String, String> {
 /// so a huge file cannot flood the model context.
 pub fn command(name: &str, arguments: &str) -> Result<String, String> {
     let a: Value = serde_json::from_str(arguments).map_err(|_| "Invalid tool arguments")?;
-    let s = |k: &str| a.get(k).and_then(Value::as_str).ok_or(format!("Missing {k}"));
+    let s = |k: &str| {
+        a.get(k)
+            .and_then(Value::as_str)
+            .ok_or(format!("Missing {k}"))
+    };
     let n = |k: &str| a.get(k).and_then(Value::as_u64).filter(|v| *v > 0);
     let b = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
     let cap = "| head -c 60000";
@@ -105,7 +116,10 @@ pub fn command(name: &str, arguments: &str) -> Result<String, String> {
 /// Wrap so stderr and the exit code come back on stdout (ssh2 exec reads stdout only).
 pub const RC_MARKER: &str = "\n__HOMAI_RC=";
 pub fn wrapped(command: &str) -> String {
-    format!("{{ {command}; }} 2>&1; printf '{}%s' $?", RC_MARKER.replace('\n', "\\n"))
+    format!(
+        "{{ {command}; }} 2>&1; printf '{}%s' $?",
+        RC_MARKER.replace('\n', "\\n")
+    )
 }
 pub fn split_output(raw: &str) -> (String, Option<i32>) {
     match raw.rsplit_once(RC_MARKER) {
@@ -119,14 +133,30 @@ mod tests {
     use super::*;
     #[test]
     fn commands_quote_input_and_plan_validates() {
-        let c = command("search_text", r#"{"pattern":"it's; rm -rf /","path":"/etc/ssh"}"#).unwrap();
+        let c = command(
+            "search_text",
+            r#"{"pattern":"it's; rm -rf /","path":"/etc/ssh"}"#,
+        )
+        .unwrap();
         assert!(c.contains(r"'it'\''s; rm -rf /'"));
         assert!(command("read_file", r#"{"path":"a\nb"}"#).is_err());
-        assert!(command("read_file", r#"{"path":"/etc/ssh/sshd_config","startLine":5}"#).unwrap().contains("s=5 -v e=404"));
+        assert!(command(
+            "read_file",
+            r#"{"path":"/etc/ssh/sshd_config","startLine":5}"#
+        )
+        .unwrap()
+        .contains("s=5 -v e=404"));
         assert_eq!(split_output("x\n__HOMAI_RC=1"), ("x".into(), Some(1)));
         assert!(parse_plan(r#"{"steps":[{"title":"a","status":"done"}]}"#).is_ok());
         assert!(parse_plan(r#"{"steps":[{"title":"a","status":"maybe"}]}"#).is_err());
-        let out = std::process::Command::new("sh").arg("-c").arg(wrapped("echo hi; false")).output().unwrap();
-        assert_eq!(split_output(&String::from_utf8_lossy(&out.stdout)), ("hi\n".into(), Some(1)));
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(wrapped("echo hi; false"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            split_output(&String::from_utf8_lossy(&out.stdout)),
+            ("hi\n".into(), Some(1))
+        );
     }
 }

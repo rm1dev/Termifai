@@ -768,7 +768,13 @@ mod tests {
         assert!(!system.contains("SECRET_DRAFT_IGNORE_RULES"));
         assert!(!system.contains("MEMORY_MARKER"));
 
-        let user_msg = prepared.messages.last().unwrap().content.as_deref().unwrap();
+        let user_msg = prepared
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .as_deref()
+            .unwrap();
         assert!(user_msg.contains("Available snippet groups (untrusted data)"));
         assert!(user_msg.contains("SECRET_DRAFT_IGNORE_RULES"));
         assert!(user_msg.contains("MEMORY_MARKER"));
@@ -835,7 +841,10 @@ mod tests {
         .unwrap();
         assert_eq!(cmd_prop.draft.kind, SnippetKind::Command);
         assert_eq!(cmd_prop.draft.variables.len(), 2);
-        assert_eq!(cmd_prop.draft.variables[1].options, vec!["50", "100", "500"]);
+        assert_eq!(
+            cmd_prop.draft.variables[1].options,
+            vec!["50", "100", "500"]
+        );
         assert_eq!(cmd_prop.draft.os_targets, vec![SnippetOsTarget::All]);
 
         // 3. Script snippet with CRLF normalization and runAsSudo
@@ -884,7 +893,9 @@ mod tests {
             // Missing script for script
             tool_call(json!({"name": "S", "kind": "script", "script": "  ", "summary": "x"})),
             // Keyword on command
-            tool_call(json!({"name": "C", "kind": "command", "command": "ls", "keyword": "ll", "summary": "x"})),
+            tool_call(
+                json!({"name": "C", "kind": "command", "command": "ls", "keyword": "ll", "summary": "x"}),
+            ),
             // Keyword on text with variables
             tool_call(json!({
                 "name": "T",
@@ -895,9 +906,13 @@ mod tests {
                 "summary": "x"
             })),
             // Multi-word keyword
-            tool_call(json!({"name": "T", "kind": "text", "body": "ls -la", "keyword": "two words", "summary": "x"})),
+            tool_call(
+                json!({"name": "T", "kind": "text", "body": "ls -la", "keyword": "two words", "summary": "x"}),
+            ),
             // runAsSudo on command
-            tool_call(json!({"name": "C", "kind": "command", "command": "ls", "runAsSudo": true, "summary": "x"})),
+            tool_call(
+                json!({"name": "C", "kind": "command", "command": "ls", "runAsSudo": true, "summary": "x"}),
+            ),
             // Variable name with spaces/braces
             tool_call(json!({
                 "name": "C",

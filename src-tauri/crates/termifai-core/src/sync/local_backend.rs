@@ -74,10 +74,12 @@ impl SyncBackend for LocalDirBackend {
     ) -> Result<Vec<u8>, SyncError> {
         // اول content-addressed، بعد alias پایدار (سازگاری با دیتای قدیمی)
         if let Some(sha) = expected_sha256.filter(|s| !s.is_empty()) {
-            let addressed = self.dir.join(crate::sync::collections::collection_file_name(
-                name,
-                Some(sha),
-            ));
+            let addressed = self
+                .dir
+                .join(crate::sync::collections::collection_file_name(
+                    name,
+                    Some(sha),
+                ));
             if addressed.exists() {
                 return Ok(fs::read(addressed)?);
             }
@@ -120,7 +122,10 @@ impl SyncBackend for LocalDirBackend {
             let sha = crate::sync::payload::sha256_hex(bytes);
             let addressed = self
                 .dir
-                .join(crate::sync::collections::collection_file_name(name, Some(&sha)));
+                .join(crate::sync::collections::collection_file_name(
+                    name,
+                    Some(&sha),
+                ));
             let tmp = addressed.with_extension("blob.tmp");
             if let Err(e) = fs::write(&tmp, bytes) {
                 for path in &written_addressed {
@@ -239,13 +244,12 @@ mod tests {
         let mut manifest = sample_manifest(1);
         manifest.format_version = 2;
         backend
-            .store_delta(
-                &manifest,
-                &[("hosts".into(), b"enc-hosts".to_vec())],
-                None,
-            )
+            .store_delta(&manifest, &[("hosts".into(), b"enc-hosts".to_vec())], None)
             .unwrap();
-        assert_eq!(backend.fetch_collection("hosts", None).unwrap(), b"enc-hosts");
+        assert_eq!(
+            backend.fetch_collection("hosts", None).unwrap(),
+            b"enc-hosts"
+        );
         let sha = crate::sync::payload::sha256_hex(b"enc-hosts");
         assert_eq!(
             backend.fetch_collection("hosts", Some(&sha)).unwrap(),

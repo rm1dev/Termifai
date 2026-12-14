@@ -1,8 +1,8 @@
-use std::sync::Arc;
-use serde::{Deserialize, Serialize};
 use crate::sync::backend::{SyncBackend, SyncError, TokenStore};
 use crate::sync::collections::CollectionKind;
 use crate::sync::payload::{sha256_hex, Manifest};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 pub struct DropboxBackend {
     token_store: Arc<dyn TokenStore>,
@@ -15,7 +15,10 @@ impl DropboxBackend {
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .unwrap();
-        Self { token_store, client }
+        Self {
+            token_store,
+            client,
+        }
     }
 
     fn get_token(&self) -> Result<String, SyncError> {
@@ -83,7 +86,9 @@ impl DropboxBackend {
             .send()
             .map_err(|e| SyncError::Backend(format!("Dropbox manifest download failed: {e}")))?;
 
-        if res.status() == reqwest::StatusCode::CONFLICT || res.status() == reqwest::StatusCode::NOT_FOUND {
+        if res.status() == reqwest::StatusCode::CONFLICT
+            || res.status() == reqwest::StatusCode::NOT_FOUND
+        {
             return Ok(None);
         }
 
@@ -215,8 +220,7 @@ fn delete_file(
         if !err_text.contains("path_lookup/not_found") {
             return Err(SyncError::Backend(format!(
                 "Dropbox delete failed: {} - {}",
-                status,
-                err_text
+                status, err_text
             )));
         }
     }
@@ -262,8 +266,7 @@ impl SyncBackend for DropboxBackend {
             }
             return Err(SyncError::Backend(format!(
                 "Dropbox blob download failed: {} - {}",
-                status,
-                err_text
+                status, err_text
             )));
         }
 
