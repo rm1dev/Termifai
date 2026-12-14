@@ -53,6 +53,7 @@ fn command_with_path(
             ".local/share/mise/shims",
             ".asdf/shims",
             ".local/bin",
+            ".opencode/bin",
             ".bun/bin",
             ".npm-global/bin",
             ".yarn/bin",
@@ -156,6 +157,7 @@ mod tests {
             &[PathBuf::from("/custom/bin"), PathBuf::from("/usr/bin")]
         );
         assert!(paths.contains(&PathBuf::from("/example/home/.local/bin")));
+        assert!(paths.contains(&PathBuf::from("/example/home/.opencode/bin")));
         assert_eq!(
             paths
                 .iter()

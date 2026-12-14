@@ -10,7 +10,8 @@ test("chat uses only selected API models and falls back to the first for removed
   expect(chatModel({ ...config, model: "selected", models: ["selected", "top"] }, "openAiCompatible", "")).toBe("selected");
   expect(chatModel({ ...config, model: "", models: [] }, "openAiCompatible", "old")).toBe("");
   expect(chatModel(config, "claude", "cli-model")).toBe("cli-model");
+  expect(chatModel(config, "openCode", "opencode/model")).toBe("opencode/model");
 });
 test("provider labels match the official CLI names", () => {
-  expect(homaiProviders.filter(item => item.executable).map(item => item.name)).toEqual(["Claude CLI", "Codex", "Kiro CLI"]);
+  expect(homaiProviders.filter(item => item.executable).map(item => item.name)).toEqual(["Claude CLI", "Codex", "Kiro CLI", "OpenCode"]);
 });

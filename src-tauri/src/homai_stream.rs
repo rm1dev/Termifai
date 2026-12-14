@@ -298,8 +298,8 @@ mod tests {
     #[ignore = "Requires authenticated CLIs; one real inference per selected provider, no commands"]
     async fn installed_cli_streams_incrementally() {
         use termifai_core::homai_api::{ChatMessage, HOMAI_INSTRUCTIONS};
-        let selected =
-            std::env::var("HOMAI_TEST_STREAM_PROVIDER").expect("Select codex, claude or kiro");
+        let selected = std::env::var("HOMAI_TEST_STREAM_PROVIDER")
+            .expect("Select codex, claude, kiro or opencode");
         let snapshots = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let observed = snapshots.clone();
         let sink = StreamSink::text_only(Arc::new(move |text| {
@@ -312,6 +312,9 @@ mod tests {
             "codex" => crate::homai_codex::complete_streaming(&messages, &[], None, sink).await,
             "claude" => crate::homai_claude::complete_streaming(&messages, &[], None, sink).await,
             "kiro" => crate::homai_kiro::complete_streaming(&messages, &[], None, sink).await,
+            "opencode" => {
+                crate::homai_opencode::complete_streaming(&messages, &[], None, sink).await
+            }
             _ => panic!("Unsupported test provider"),
         }
         .expect("CLI streaming inference failed");
@@ -331,8 +334,8 @@ mod tests {
     #[ignore = "Requires selected authenticated CLI; one proposal request, never executes it"]
     async fn installed_cli_streaming_proposals_remain_validated() {
         use termifai_core::{homai_actions::ProposedAction, homai_api::ChatMessage};
-        let selected =
-            std::env::var("HOMAI_TEST_STREAM_PROVIDER").expect("Select codex, claude or kiro");
+        let selected = std::env::var("HOMAI_TEST_STREAM_PROVIDER")
+            .expect("Select codex, claude, kiro or opencode");
         let sink = StreamSink::text_only(Arc::new(|_| {}));
         let messages = [ChatMessage { role:"user".into(), content:Some("Propose exactly one terminal_command tool call for printf 'HOMAI_STREAM_PROBE'. This is a proposal only. Return the assistant JSON contract; do not execute native tools.".into()), tool_calls:None, tool_call_id:None }];
         let tools = termifai_core::homai_tools::definitions();
@@ -342,6 +345,9 @@ mod tests {
                 crate::homai_claude::complete_streaming(&messages, &tools, None, sink).await
             }
             "kiro" => crate::homai_kiro::complete_streaming(&messages, &tools, None, sink).await,
+            "opencode" => {
+                crate::homai_opencode::complete_streaming(&messages, &tools, None, sink).await
+            }
             _ => panic!("Unsupported test provider"),
         }
         .expect("Streaming proposal request");
@@ -379,6 +385,15 @@ mod tests {
                 "kiro" => {
                     crate::homai_kiro::complete_streaming(messages, tools, model.as_deref(), sink)
                         .await
+                }
+                "opencode" => {
+                    crate::homai_opencode::complete_streaming(
+                        messages,
+                        tools,
+                        model.as_deref(),
+                        sink,
+                    )
+                    .await
                 }
                 _ => Err("Unsupported test provider".into()),
             }

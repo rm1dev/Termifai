@@ -1,7 +1,7 @@
 import { call, publish, subscribe } from "./transport";
 import type { SnippetKind, SnippetOsTarget, SnippetVariable } from "@/components/app/types";
 
-export type HomaiProvider = "codex" | "claude" | "kiroCli" | "openAiCompatible";
+export type HomaiProvider = "codex" | "claude" | "kiroCli" | "openCode" | "openAiCompatible";
 export type HomaiPermissionMode = "chatOnly" | "supervised" | "fullAccess";
 export interface HomaiMemory {
   id: string;
