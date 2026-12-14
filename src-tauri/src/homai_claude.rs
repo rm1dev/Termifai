@@ -57,6 +57,33 @@ async fn complete_with_program(
     complete_with_program_and_model(program, messages, tools, None, None).await
 }
 
+async fn check_capabilities(program: &str) -> Result<(bool, bool), String> {
+    type HelpCache = std::collections::HashMap<String, (std::time::Instant, bool, bool)>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HelpCache>> = std::sync::OnceLock::new();
+    const TTL: std::time::Duration = std::time::Duration::from_secs(600);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Ok(guard) = cache.lock() {
+        if let Some(&(checked_at, required, partial)) = guard.get(program) {
+            if checked_at.elapsed() < TTL {
+                return Ok((required, partial));
+            }
+        }
+    }
+    let mut help = crate::homai_cli::command(program);
+    help.arg("--help");
+    let help = crate::homai_process::run(help, String::new()).await?;
+    let help = String::from_utf8_lossy(&help);
+    let required = REQUIRED_FLAGS.iter().all(|flag| help.contains(flag));
+    let partial = help.contains("--include-partial-messages");
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            program.to_string(),
+            (std::time::Instant::now(), required, partial),
+        );
+    }
+    Ok((required, partial))
+}
+
 async fn complete_with_program_and_model(
     program: &str,
     messages: &[ChatMessage],
@@ -64,26 +91,19 @@ async fn complete_with_program_and_model(
     model: Option<&str>,
     sink: Option<crate::homai_stream::StreamSink>,
 ) -> Result<ChatMessage, String> {
-    let mut help = crate::homai_cli::command(program);
-    help.arg("--help");
-    let help = crate::homai_process::run(help, String::new()).await?;
-    let help = String::from_utf8_lossy(&help);
-    if !REQUIRED_FLAGS.iter().all(|flag| help.contains(flag)) {
+    let (has_required, has_partial) = check_capabilities(program).await?;
+    if !has_required {
         return Err("Installed Claude CLI lacks Homai's isolation/structured-output flags; update Claude Code".into());
+    }
+    if sink.is_some() && !has_partial {
+        return Err("Update Claude Code to enable partial message streaming".into());
     }
     let path = std::env::temp_dir().join(format!("termifai-claude-{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir(&path)
         .await
         .map_err(|e| e.to_string())?;
     let workspace = Workspace(path);
-    let schema = serde_json::json!({"type":"object","properties":{
-        "role":{"type":"string","const":"assistant"},
-        "content":{"type":["string","null"]},
-        "tool_calls":{"type":"array","items":{"type":"object","properties":{
-            "id":{"type":"string"},"type":{"type":"string","const":"function"},
-            "function":{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"string"}},"required":["name","arguments"],"additionalProperties":false}
-        },"required":["id","type","function"],"additionalProperties":false}}
-    },"required":["role","content","tool_calls"],"additionalProperties":false});
+    let schema = crate::homai_stream::assistant_response_schema();
     let prompt = serde_json::json!({"instruction":"Act as the assistant for the supplied conversation. Return the requested structured assistant message. Available tools are proposals executed only by the host application, never by this CLI. Return an empty tool_calls array when answering.","messages":messages,"tools":tools,"response_schema":schema}).to_string();
     let mut command = crate::homai_cli::command(program);
     command
@@ -100,17 +120,13 @@ async fn complete_with_program_and_model(
                 "json"
             },
         ])
+        .arg("--json-schema")
+        .arg(schema.to_string())
         .current_dir(&workspace.0);
-    if sink.is_none() {
-        command.arg("--json-schema").arg(schema.to_string());
-    }
     if let Some(model) = model {
         command.args(["--model", model]);
     }
     if let Some(sink) = sink {
-        if !help.contains("--include-partial-messages") {
-            return Err("Update Claude Code to enable partial message streaming".into());
-        }
         // Verbose is required for streaming print mode.
         command.args(["--verbose", "--include-partial-messages"]);
         let mut preview = crate::homai_stream::Preview::default();
@@ -171,20 +187,21 @@ fn parse_response(bytes: &[u8]) -> Result<ChatMessage, String> {
             "Claude reported an inference error",
         ));
     }
-    let message: ChatMessage = if let Some(output) = envelope.get("structured_output") {
+    let message: ChatMessage = if let Some(output) = envelope
+        .get("structured_output")
+        .filter(|value| !value.is_null())
+    {
         serde_json::from_value(output.clone()).map_err(|_| "Invalid Claude assistant message")?
     } else {
         let result = envelope
             .get("result")
             .and_then(Value::as_str)
             .ok_or("Claude returned no assistant output")?;
-        let text = result
-            .trim()
-            .strip_prefix("```json")
-            .and_then(|text| text.trim_end().strip_suffix("```"))
-            .unwrap_or(result)
-            .trim();
-        serde_json::from_str(text).map_err(|_| "Invalid Claude assistant message")?
+        crate::homai_stream::parse_structured_assistant(
+            result,
+            "Invalid Claude assistant message",
+            "Unexpected Claude message role",
+        )?
     };
     if message.role != "assistant" {
         return Err("Unexpected Claude message role".into());

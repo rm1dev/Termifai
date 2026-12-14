@@ -36,7 +36,7 @@ pub fn applicable_memories(mut memories: Vec<HomaiMemory>, host_id: Option<&str>
     memories.into_iter().map(|item| item.content).collect()
 }
 
-fn memory_context(memories: &[String]) -> Result<(String, usize), String> {
+pub(crate) fn memory_context(memories: &[String]) -> Result<(String, usize), String> {
     let mut json = String::from("[");
     let mut count = 0;
     for memory in memories {
@@ -101,6 +101,10 @@ pub fn prepare(
         instructions.push_str(&context.content);
         skills = context.skills;
         references = context.references;
+    }
+    if crate::homai_snippets::mentions_snippets(prompt) {
+        instructions.push('\n');
+        instructions.push_str(crate::homai_snippets::TERMIFAI_SNIPPET_CAPABILITIES);
     }
     if let Some(description) = target_description {
         instructions.push('\n');
@@ -273,5 +277,27 @@ mod tests {
         assert!(validate_input(&"x".repeat(65_537), &[]).is_err());
         assert!(validate_input("question", &vec![message("user", "x"); 101]).is_err());
         assert!(validate_input("question", &[message("user", &"x".repeat(262_145))]).is_err());
+    }
+
+    #[test]
+    fn snippet_prompts_receive_termifai_snippet_capabilities() {
+        let english = prepare("Create a snippet for tailing logs", vec![], &[], &[], None).unwrap();
+        assert!(english.messages[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("Termifai Snippet System Capabilities"));
+        let persian = prepare("یک اسنپیت برای داکر بساز", vec![], &[], &[], None).unwrap();
+        assert!(persian.messages[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("Termifai Snippet System Capabilities"));
+        let regular = prepare("Check disk usage", vec![], &[], &[], None).unwrap();
+        assert!(!regular.messages[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("Termifai Snippet System Capabilities"));
     }
 }

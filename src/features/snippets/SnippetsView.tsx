@@ -11,6 +11,7 @@ import {
   Settings,
   TerminalSquare,
   Trash2,
+  Undo2,
   X,
 } from "lucide-react";
 import {
@@ -47,7 +48,11 @@ import {
   saveSnippet,
   saveSnippetGroup,
 } from "@/lib/api/snippets";
-import { notifySnippetsChanged } from "@/lib/snippets-events";
+import { notifySnippetsChanged, onSnippetsChanged } from "@/lib/snippets-events";
+import { HomaiIcon } from "@/features/homai/HomaiIcon";
+import { HomaiSnippetAssistant } from "@/features/homai/HomaiSnippetAssistant";
+import { applyHomaiDraftToForm, type SnippetFormState } from "@/features/homai/snippet-draft";
+import type { HomaiSnippetDraft } from "@/lib/api/homai";
 import { SNIPPET_OS_TARGET_OPTIONS } from "./osTargets";
 
 const SNIPPET_KIND_META: Record<SnippetKind, { label: string; color: string; icon: typeof Braces }> = {
@@ -64,7 +69,7 @@ export function SnippetsView() {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [editor, setEditor] = useState<{ open: boolean; snippet?: Snippet | null; groupId?: string | null }>({ open: false });
+  const [editor, setEditor] = useState<{ open: boolean; snippet?: Snippet | null; groupId?: string | null; homai?: boolean }>({ open: false });
   const [groupModal, setGroupModal] = useState<{ open: boolean; parentId: string | null; group?: SnippetGroup | null }>({ open: false, parentId: null, group: null });
   const [removing, setRemoving] = useState<string[] | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -72,13 +77,27 @@ export function SnippetsView() {
   const searchRef = useRef<HTMLInputElement>(null);
   useEffect(() => { if (searchOpen) searchRef.current?.focus(); }, [searchOpen]);
 
-  // Load from backend
+  // Load from backend & refresh when snippets change elsewhere (e.g. sidebar HomaiSnippetAction)
   useEffect(() => {
-    listSnippets().then((data) => {
-      setSnippets(data.snippets);
-      setGroups(data.groups);
-      setLoading(false);
-    }).catch(() => setLoading(false));
+    let active = true;
+    const refresh = () => {
+      listSnippets()
+        .then((data) => {
+          if (!active) return;
+          setSnippets(data.snippets);
+          setGroups(data.groups);
+          setLoading(false);
+        })
+        .catch(() => {
+          if (active) setLoading(false);
+        });
+    };
+    refresh();
+    const { unlisten } = onSnippetsChanged(refresh);
+    return () => {
+      active = false;
+      unlisten();
+    };
   }, []);
 
   const toggleCollapse = (id: string) => setCollapsed((c) => ({ ...c, [id]: !c[id] }));
@@ -224,12 +243,21 @@ export function SnippetsView() {
         <div className="flex items-center gap-2">
           <SplitButton
             primary={<><Plus className="h-3.5 w-3.5" /> New snippet</>}
-            onPrimary={() => setEditor({ open: true, snippet: null, groupId: null })}
+            onPrimary={() => setEditor({ open: true, snippet: null, groupId: null, homai: false })}
             menu={[
-              { label: "New snippet", icon: <Plus className="h-3.5 w-3.5" />, onClick: () => setEditor({ open: true, snippet: null, groupId: null }) },
+              { label: "New snippet", icon: <Plus className="h-3.5 w-3.5" />, onClick: () => setEditor({ open: true, snippet: null, groupId: null, homai: false }) },
+              { label: "New snippet with Homai", icon: <HomaiIcon className="h-3.5 w-3.5" />, onClick: () => setEditor({ open: true, snippet: null, groupId: null, homai: true }) },
               { label: "New group", icon: <FolderPlus className="h-3.5 w-3.5" />, onClick: () => setGroupModal({ open: true, parentId: null, group: null }) },
             ]}
           />
+          <button
+            type="button"
+            onClick={() => setEditor({ open: true, snippet: null, groupId: null, homai: true })}
+            className="homai-toggle flex h-7 items-center gap-1.5 rounded-md border border-border bg-[var(--color-surface)] px-2.5 text-xs font-medium text-foreground transition hover:bg-[var(--color-surface-2)]"
+          >
+            <HomaiIcon className="h-3.5 w-3.5 text-[var(--color-brand-orange)]" />
+            <span>Create with Homai</span>
+          </button>
           {selectedIds.length > 0 && (
             <button
               onClick={() => setRemoving(selectedIds)}
@@ -284,6 +312,24 @@ export function SnippetsView() {
           <p className="mt-1 max-w-sm text-sm text-muted-foreground">
             Save your most used commands as snippets to reuse them in one click.
           </p>
+          <div className="mt-5 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setEditor({ open: true, snippet: null, groupId: null, homai: false })}
+              className="flex h-8 items-center gap-1.5 rounded-md border border-border bg-[var(--color-surface)] px-3.5 text-xs font-medium text-foreground transition hover:bg-[var(--color-surface-2)]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              New snippet
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditor({ open: true, snippet: null, groupId: null, homai: true })}
+              className="homai-toggle flex h-8 items-center gap-1.5 rounded-md bg-[var(--color-brand-orange)] px-3.5 text-xs font-semibold text-[var(--color-primary-foreground)] transition hover:opacity-90"
+            >
+              <HomaiIcon className="h-3.5 w-3.5" />
+              Create with Homai
+            </button>
+          </div>
         </div>
       ) : (
         <div className="flex-1 overflow-y-auto px-4 py-4">
@@ -363,6 +409,7 @@ export function SnippetsView() {
           snippet={editor.snippet ?? null}
           groups={groups}
           defaultGroupId={editor.snippet?.groupId ?? editor.groupId ?? null}
+          initialHomaiOpen={Boolean(editor.homai)}
           onClose={() => setEditor({ open: false })}
           onSubmit={(s) => { void upsert(s); setEditor({ open: false }); }}
         />
@@ -826,7 +873,13 @@ function SortableVariableRow({
         value={v.name}
         onChange={(e) => updateVariable(idx, { name: e.target.value })}
         placeholder="name"
-        className="h-7 w-24 rounded border border-border bg-transparent px-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
+        className="h-7 w-24 shrink-0 rounded border border-border bg-transparent px-2 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
+      />
+      <input
+        value={v.label ?? ""}
+        onChange={(e) => updateVariable(idx, { label: e.target.value })}
+        placeholder="label"
+        className="h-7 w-24 shrink-0 rounded border border-border bg-transparent px-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
       />
       <Select value={v.type} onValueChange={(val) => updateVariable(idx, { type: val as "text" | "enum" })}>
         <SelectTrigger className="h-7 text-xs">
@@ -864,6 +917,9 @@ function SortableVariableRow({
 
 function EnumOptionsInput({ value, onChange }: { value: string[]; onChange: (opts: string[]) => void }) {
   const [draft, setDraft] = useState(value.join(", "));
+  useEffect(() => {
+    setDraft(value.join(", "));
+  }, [value]);
   return (
     <input
       value={draft}
@@ -924,15 +980,17 @@ function CodeEditor({
 }
 
 export function SnippetModal({
-  snippet, groups, defaultGroupId, onClose, onSubmit, creating = !snippet,
+  snippet, groups, defaultGroupId, onClose, onSubmit, creating = !snippet, initialHomaiOpen = false,
 }: {
   creating?: boolean;
   snippet: Snippet | null;
   groups: SnippetGroup[];
   defaultGroupId?: string | null;
+  initialHomaiOpen?: boolean;
   onClose: () => void;
   onSubmit: (s: Snippet) => void;
 }) {
+  const makeVarId = () => `v-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const [name, setName] = useState(snippet?.name ?? "");
   const [kind, setKind] = useState<SnippetKind>(snippet?.kind ?? "command");
   const [body, setBody] = useState(snippet?.body ?? "");
@@ -945,8 +1003,51 @@ export function SnippetModal({
     snippet?.osTargets && snippet.osTargets.length > 0 ? snippet.osTargets : ["all"]
   );
   const [variables, setVariables] = useState<SnippetVariable[]>(
-    () => (snippet?.variables ?? []).map((v) => ({ ...v, _id: v._id ?? `v-${Date.now()}-${Math.random().toString(36).slice(2, 7)}` }))
+    () => (snippet?.variables ?? []).map((v) => ({ ...v, _id: v._id ?? makeVarId() }))
   );
+  const [homaiOpen, setHomaiOpen] = useState(initialHomaiOpen);
+  const [undoSnapshot, setUndoSnapshot] = useState<SnippetFormState | null>(null);
+  const [homaiUpdatedNotice, setHomaiUpdatedNotice] = useState(false);
+
+  const currentForm: SnippetFormState = {
+    name,
+    kind,
+    body,
+    command,
+    script,
+    runAsSudo,
+    groupId,
+    keyword,
+    osTargets,
+    variables,
+  };
+
+  const applyFormState = (next: SnippetFormState) => {
+    setName(next.name);
+    setKind(next.kind);
+    setBody(next.body);
+    setCommand(next.command);
+    setScript(next.script);
+    setRunAsSudo(next.runAsSudo);
+    setGroupId(next.groupId);
+    setKeyword(next.keyword);
+    setOsTargets(next.osTargets);
+    setVariables(next.variables);
+  };
+
+  const handleApplyHomaiDraft = (draft: HomaiSnippetDraft) => {
+    setUndoSnapshot(currentForm);
+    const validGroupIds = new Set(groups.map((g) => g.id));
+    applyFormState(applyHomaiDraftToForm(draft, validGroupIds, makeVarId));
+    setHomaiUpdatedNotice(true);
+  };
+
+  const handleUndoHomaiDraft = () => {
+    if (!undoSnapshot) return;
+    applyFormState(undoSnapshot);
+    setUndoSnapshot(null);
+    setHomaiUpdatedNotice(false);
+  };
 
   const toggleOsTarget = (value: SnippetOsTarget) => {
     setOsTargets((curr) => {
@@ -967,7 +1068,7 @@ export function SnippetModal({
   );
 
   const addVariable = () => {
-    setVariables([...variables, { _id: `v-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, name: "", type: "text", defaultValue: "", options: [] }]);
+    setVariables([...variables, { _id: makeVarId(), name: "", label: "", type: "text", defaultValue: "", options: [] }]);
   };
 
   const updateVariable = (idx: number, patch: Partial<SnippetVariable>) => {
@@ -981,25 +1082,72 @@ export function SnippetModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={onClose}>
       <div
-        className="flex w-[880px] max-w-[95vw] max-h-[75vh] flex-col overflow-hidden rounded-xl border border-border bg-popover shadow-2xl"
+        className={[
+          "flex flex-col rounded-xl border border-border bg-popover shadow-2xl",
+          homaiOpen
+            ? "h-[82vh] max-h-[85vh] w-[1160px] max-w-[96vw]"
+            : "max-h-[75vh] w-[880px] max-w-[95vw] overflow-hidden",
+        ].join(" ")}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex shrink-0 items-center justify-between border-b border-border px-5 py-3">
+        <div className="flex shrink-0 items-center justify-between rounded-t-xl border-b border-border px-5 py-3">
           <h3 className="text-sm font-semibold text-foreground">{creating ? "New snippet" : "Edit snippet"}</h3>
-          <button onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded text-muted-foreground hover:bg-[var(--color-surface-2)] hover:text-foreground">
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setHomaiOpen((open) => !open)}
+              className={[
+                "homai-toggle flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition",
+                homaiOpen
+                  ? "border-[var(--color-brand-orange)]/60 bg-[var(--color-brand-orange)]/10 text-foreground"
+                  : "border-border bg-[var(--color-surface)] text-foreground hover:bg-[var(--color-surface-2)]",
+              ].join(" ")}
+            >
+              <HomaiIcon className="h-3.5 w-3.5 text-[var(--color-brand-orange)]" />
+              <span>{homaiOpen ? "Hide Homai" : "Ask Homai"}</span>
+            </button>
+            <button onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded text-muted-foreground hover:bg-[var(--color-surface-2)] hover:text-foreground">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3">
-          <Field label="Name">
-            <input
-              autoFocus
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="e.g. Disk Size"
-              className="h-9 w-full rounded-md border border-border bg-[var(--color-surface)] px-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring/40"
-            />
-          </Field>
+        <div className="flex min-h-0 flex-1">
+          <div className="min-w-0 flex-1 overflow-y-auto px-5 py-4 space-y-3">
+            {homaiUpdatedNotice && undoSnapshot && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--color-brand-orange)]/40 bg-[var(--color-brand-orange)]/10 px-3 py-2 text-xs">
+                <span className="flex items-center gap-1.5 font-medium text-foreground">
+                  <HomaiIcon className="h-3.5 w-3.5 text-[var(--color-brand-orange)]" />
+                  Form updated by Homai
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleUndoHomaiDraft}
+                    className="flex items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-xs font-medium text-foreground hover:bg-[var(--color-surface-2)]"
+                  >
+                    <Undo2 className="h-3 w-3" />
+                    Undo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHomaiUpdatedNotice(false)}
+                    aria-label="Dismiss notice"
+                    className="rounded p-0.5 text-muted-foreground hover:text-foreground"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+            <Field label="Name">
+              <input
+                autoFocus={!initialHomaiOpen}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="e.g. Disk Size"
+                className="h-9 w-full rounded-md border border-border bg-[var(--color-surface)] px-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring/40"
+              />
+            </Field>
           <Field label="Type">
             <div className="flex gap-2">
               {(["text", "command", "script"] as const).map((k) => (
@@ -1154,8 +1302,19 @@ export function SnippetModal({
               </p>
             </Field>
           )}
+          </div>
+          {homaiOpen && (
+            <HomaiSnippetAssistant
+              currentForm={currentForm}
+              groups={groups}
+              isEditingExisting={!creating}
+              autoFocus={initialHomaiOpen}
+              onApplyDraft={handleApplyHomaiDraft}
+              onClose={() => setHomaiOpen(false)}
+            />
+          )}
         </div>
-        <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border px-5 py-3">
+        <div className="flex shrink-0 items-center justify-end gap-2 rounded-b-xl border-t border-border px-5 py-3">
           <button onClick={onClose} className="h-8 rounded-md px-3 text-xs font-medium text-muted-foreground hover:bg-[var(--color-surface-2)] hover:text-foreground">
             Cancel
           </button>
@@ -1167,7 +1326,14 @@ export function SnippetModal({
               body: kind === "text" ? body.trim() : undefined,
               command: kind === "command" ? command.trim() : undefined,
               script: kind === "script" ? script : undefined,
-              variables: variables.filter((v) => v.name.trim()),
+              variables: variables
+                .filter((v) => v.name.trim())
+                .map((v) => ({
+                  ...v,
+                  name: v.name.trim(),
+                  label: v.label?.trim() || undefined,
+                  defaultValue: v.defaultValue?.trim() || undefined,
+                })),
               groupId,
               keyword: kind === "text" ? keyword.trim() || undefined : undefined,
               osTargets: osTargets.includes("all") ? [] : osTargets,

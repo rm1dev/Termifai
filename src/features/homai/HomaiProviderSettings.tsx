@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { discoverHomaiClis, getHomaiApiConfig, hasHomaiApiKey, saveHomaiApiConfig, type HomaiApiConfig, type HomaiModel, type HomaiCliDiagnostic, type HomaiProvider } from "@/lib/api/homai";
 import { homaiProviders } from "./providers";
 
@@ -13,6 +13,7 @@ export function HomaiProviderSettings() {
   const [baseUrl, setBaseUrl] = useState("https://api.openai.com/v1");
   const [key, setKey] = useState("");
   const [hasKey, setHasKey] = useState(false);
+  const [keyChecked, setKeyChecked] = useState(false);
   const [removeKey, setRemoveKey] = useState(false);
   const [models, setModels] = useState<HomaiModel[]>([]);
   const [query, setQuery] = useState("");
@@ -20,6 +21,7 @@ export function HomaiProviderSettings() {
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelRevision, setModelRevision] = useState(0);
   const [clis, setClis] = useState<HomaiCliDiagnostic[]>([]);
+  const clisRef = useRef<HomaiCliDiagnostic[]>([]);
   const [checkingClis, setCheckingClis] = useState(true);
   const [cliError, setCliError] = useState("");
   const [probeRevision, setProbeRevision] = useState(0);
@@ -29,23 +31,25 @@ export function HomaiProviderSettings() {
   const [error, setError] = useState("");
   const apiEnabled = config?.enabledProviders.includes("openAiCompatible") ?? false;
   const connectionDirty = baseUrl !== config?.baseUrl || !!key || removeKey;
+  const isDefaultOpenAiWithoutKey = /^https:\/\/api\.openai\.com(\/|$)/i.test(config?.baseUrl ?? "") && !hasKey;
   useEffect(() => {
     let active = true;
     void getHomaiApiConfig().then(value => {
       if (active) { setConfig(value); setBaseUrl(value.baseUrl); }
     }).catch(err => { if (active) setError(String(err)); }).finally(() => { if (active) setLoading(false); });
-    void hasHomaiApiKey().then(value => { if (active) setHasKey(value); }).catch(() => {});
+    void hasHomaiApiKey().then(value => { if (active) setHasKey(value); }).catch(() => {}).finally(() => { if (active) setKeyChecked(true); });
     return () => { active = false; };
   }, []);
   useEffect(() => {
     let active = true;
     setCheckingClis(true); setCliError("");
-    void discoverHomaiClis().then(value => { if (active) {
+    void discoverHomaiClis(probeRevision > 0).then(value => { if (active) {
         for (const next of value) {
-          const previous = clis.find(item => item.executable === next.executable);
+          const previous = clisRef.current.find(item => item.executable === next.executable);
           const provider = homaiProviders.find(item => item.executable === next.executable);
           if (previous && provider && (previous.version !== next.version || previous.status !== next.status)) invalidateHomaiModels(provider.id);
         }
+        clisRef.current = value;
         setClis(value);
       } })
       .catch(err => { if (active) setCliError(String(err)); })
@@ -53,13 +57,19 @@ export function HomaiProviderSettings() {
     return () => { active = false; };
   }, [probeRevision]);
   useEffect(() => {
-    if (!config?.baseUrl || !apiEnabled) { setModelsLoading(false); return; }
+    if (!config?.baseUrl || !apiEnabled || !keyChecked) { setModelsLoading(false); return; }
+    if (isDefaultOpenAiWithoutKey && modelRevision === 0) {
+      setModels([]);
+      setModelError("");
+      setModelsLoading(false);
+      return;
+    }
     let active = true; setModelsLoading(true); setModelError(""); setModels([]);
-    void cachedHomaiModels("openAiCompatible", true).then(value => { if (active) setModels(value); })
+    void cachedHomaiModels("openAiCompatible", true, modelRevision > 0).then(value => { if (active) setModels(value); })
       .catch(err => { if (active) setModelError(String(err)); })
       .finally(() => { if (active) setModelsLoading(false); });
     return () => { active = false; };
-  }, [config?.baseUrl, apiEnabled, modelRevision]);
+  }, [config?.baseUrl, apiEnabled, keyChecked, isDefaultOpenAiWithoutKey, modelRevision]);
   async function persist(next: HomaiApiConfig, apiKey?: string) {
     await saveHomaiApiConfig(next, apiKey);
     const saved = await getHomaiApiConfig();
@@ -74,6 +84,7 @@ export function HomaiProviderSettings() {
       const saved = await persist({ ...config, baseUrl, ...(changedServer ? { models: [], model: "" } : {}) }, removeKey ? "" : key || undefined);
       setBaseUrl(saved.baseUrl); setKey(""); setRemoveKey(false);
       setHasKey(await hasHomaiApiKey().catch(() => false));
+      invalidateHomaiModels("openAiCompatible");
       setModelRevision(value => value + 1);
       setMessage(changedServer ? "Connection saved. Select models for this server below." : "Connection saved");
     } catch (err) { setError(String(err)); } finally { setBusy(false); }
@@ -113,6 +124,7 @@ export function HomaiProviderSettings() {
         {selected.length > 0 ? <ol aria-label="Selected API models in order" className="divide-y divide-border rounded-lg border border-border">{selected.map((id, index) => <li key={id} className="flex items-center gap-2 px-3 py-2"><div className="min-w-0 flex-1"><p className="truncate text-sm" title={id}>{models.find(item => item.id === id)?.name ?? id}</p>{index === 0 && <span className="text-[10px] text-muted-foreground">Default</span>}</div><Button type="button" size="icon" variant="ghost" aria-label={`Move ${id} up`} disabled={modelsDisabled || index === 0} onClick={() => moveModel(index, -1)}><ArrowUp className="h-3.5 w-3.5" /></Button><Button type="button" size="icon" variant="ghost" aria-label={`Move ${id} down`} disabled={modelsDisabled || index === selected.length - 1} onClick={() => moveModel(index, 1)}><ArrowDown className="h-3.5 w-3.5" /></Button><Button type="button" size="icon" variant="ghost" aria-label={`Remove ${id} from chat`} disabled={modelsDisabled} onClick={() => void selectModels(selected.filter(value => value !== id))}><X className="h-3.5 w-3.5" /></Button></li>)}</ol> : <p className="rounded-lg border border-dashed border-border p-3 text-xs text-muted-foreground">No chat models selected. Choose models below.</p>}
         <div className="flex items-center gap-2"><Input aria-label="Search available API models" placeholder="Search available models…" value={query} onChange={event => setQuery(event.target.value)} disabled={loading} /></div>
         {!apiEnabled && <p className="text-xs text-muted-foreground">Enable this provider to fetch its catalog. Saved model choices are kept.</p>}
+        {apiEnabled && isDefaultOpenAiWithoutKey && modelRevision === 0 && <p className="text-xs text-muted-foreground">Save an API key above to fetch OpenAI models, or switch Base URL to a local server (e.g. Ollama or LM Studio).</p>}
         {connectionDirty && <p className="text-xs text-muted-foreground">Save the connection before changing its models.</p>}
         {modelsLoading && <p role="status" className="text-xs text-muted-foreground">Fetching available models…</p>}
         {modelError && <div role="alert" className="space-y-2 text-xs text-destructive"><p>{modelError}</p><Button type="button" size="sm" variant="outline" onClick={() => setModelRevision(value => value + 1)}>Try again</Button></div>}

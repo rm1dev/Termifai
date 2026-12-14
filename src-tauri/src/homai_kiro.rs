@@ -82,6 +82,7 @@ async fn complete_inner(
         let mut answer = String::new();
         let mut preview = crate::homai_stream::Preview::default();
         let mut thinking = crate::homai_stream::Thinking::default();
+        let mut skipped_non_json = 0usize;
         loop {
             let mut line = Vec::new();
             let count = (&mut output)
@@ -95,8 +96,33 @@ async fn complete_inner(
             if count >= 2 * 1024 * 1024 {
                 return Err("Kiro event exceeds size limit".into());
             }
+            let trimmed = {
+                let mut bytes = line.as_slice();
+                while let Some((&first, rest)) = bytes.split_first() {
+                    if first.is_ascii_whitespace() {
+                        bytes = rest;
+                    } else {
+                        break;
+                    }
+                }
+                while let Some((&last, rest)) = bytes.split_last() {
+                    if last.is_ascii_whitespace() {
+                        bytes = rest;
+                    } else {
+                        break;
+                    }
+                }
+                bytes
+            };
+            if trimmed.is_empty() || !trimmed.starts_with(b"{") {
+                skipped_non_json += 1;
+                if skipped_non_json > 64 {
+                    return Err("Invalid Kiro ACP message".into());
+                }
+                continue;
+            }
             let event: Value =
-                serde_json::from_slice(&line).map_err(|_| "Invalid Kiro ACP message")?;
+                serde_json::from_slice(trimmed).map_err(|_| "Invalid Kiro ACP message")?;
             if event.get("error").is_some() {
                 return Err(
                     "Kiro ACP request failed; verify authentication and agent configuration".into(),
@@ -157,18 +183,11 @@ async fn complete_inner(
 }
 
 fn parse_answer(answer: &str) -> Result<ChatMessage, String> {
-    let text = answer
-        .trim()
-        .strip_prefix("```json")
-        .and_then(|value| value.strip_suffix("```"))
-        .unwrap_or(answer)
-        .trim();
-    let message: ChatMessage = serde_json::from_str(text)
-        .map_err(|_| "Kiro returned invalid structured output".to_string())?;
-    if message.role != "assistant" {
-        return Err("Unexpected Kiro response role".into());
-    }
-    Ok(message)
+    crate::homai_stream::parse_structured_assistant(
+        answer,
+        "Kiro returned invalid structured output",
+        "Unexpected Kiro response role",
+    )
 }
 
 #[cfg(test)]

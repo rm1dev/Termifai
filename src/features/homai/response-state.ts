@@ -1,8 +1,11 @@
+import { actionResult } from "./action-result";
 import type { HomaiActionProgress, HomaiChatMessage, HomaiPlanStep, HomaiResponseUpdate } from "@/lib/api/homai";
 
 export interface ResponseRound { index: number; content: string; thinking: string }
 export interface ChatEntry extends HomaiChatMessage {
   requestId?: string;
+  displayContent?: string;
+  selectionAttachment?: { label: string; content: string };
   snippetRequested?: boolean;
   rounds?: ResponseRound[];
   actions?: HomaiActionProgress[];
@@ -38,7 +41,70 @@ export function finishResponse(entry: ChatEntry, content?: string, error?: strin
   return { ...result, pending: false, interrupted: content === undefined, error, actions: result.actions?.map(action => action.status === "running" || action.status === "awaitingApproval" || action.status === "waitingForInput" ? { ...action, status: "interrupted" } : action) };
 }
 
-/** Failed assistant claims must not override current terminal capabilities on retry. */
+const MAX_HISTORY_MESSAGES = 96;
+const MAX_HISTORY_BYTES = 240_000;
+const MAX_SINGLE_HISTORY_ENTRY_BYTES = 120_000;
+const MAX_OBSERVED_ACTIONS = 8;
+const MAX_ACTION_DESC = 240;
+const MAX_ACTION_OUTPUT = 400;
+const utf8Encoder = new TextEncoder();
+
+function truncateSnippet(text: string, limit: number): string {
+  return text.length <= limit ? text : `${text.slice(0, limit - 1)}…`;
+}
+
+function summarizeObservedActions(actions?: HomaiActionProgress[]): string {
+  if (!actions?.length) return "";
+  const observed = actions
+    .filter(action => (action.status === "completed" || action.status === "failed") && action.result !== null)
+    .slice(-MAX_OBSERVED_ACTIONS);
+  if (!observed.length) return "";
+  const lines = observed.map(action => {
+    const parsed = actionResult(action.result);
+    const statusLabel = parsed.exitCode !== undefined ? `exit ${parsed.exitCode}` : action.status;
+    const desc = truncateSnippet(action.description.replace(/\s+/g, " ").trim(), MAX_ACTION_DESC);
+    const snippet = parsed.text
+      ? ` -> ${truncateSnippet(parsed.text.replace(/\s+/g, " ").trim(), MAX_ACTION_OUTPUT)}`
+      : "";
+    return `- ${desc} (${statusLabel})${snippet}`;
+  });
+  return `Observed actions:\n${lines.join("\n")}`;
+}
+
+/** Failed assistant claims must not override current terminal capabilities on retry,
+ * while completed/failed observed action outputs are preserved across turns.
+ * Keep a sliding window from the newest entries within backend validation bounds. */
 export function chatHistory(entries: ChatEntry[]): HomaiChatMessage[] {
-  return entries.filter(entry => entry.content && !(entry.role === "assistant" && entry.interrupted)).map(({ role, content }) => ({ role, content }));
+  const eligible: HomaiChatMessage[] = [];
+  for (const entry of entries) {
+    if (entry.role === "user") {
+      if (entry.content) eligible.push({ role: "user", content: entry.content });
+      continue;
+    }
+    const summary = summarizeObservedActions(entry.actions);
+    if (entry.interrupted) {
+      if (summary) {
+        eligible.push({
+          role: "assistant",
+          content: `[Turn interrupted after observed actions]\n${summary}`,
+        });
+      }
+      continue;
+    }
+    const content = [entry.content, summary].filter(Boolean).join("\n\n");
+    if (content) eligible.push({ role: "assistant", content });
+  }
+  const selected: HomaiChatMessage[] = [];
+  let totalBytes = 0;
+  for (let i = eligible.length - 1; i >= 0; i--) {
+    if (selected.length >= MAX_HISTORY_MESSAGES) break;
+    const entry = eligible[i];
+    const bytes = utf8Encoder.encode(entry.content).length;
+    if (bytes > MAX_SINGLE_HISTORY_ENTRY_BYTES) continue;
+    if (totalBytes + bytes > MAX_HISTORY_BYTES) break;
+    totalBytes += bytes;
+    selected.push(entry);
+  }
+  selected.reverse();
+  return selected;
 }

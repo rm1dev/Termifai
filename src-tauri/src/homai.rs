@@ -85,7 +85,7 @@ pub fn remove_memory(app: &AppHandle, id: String) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CliDiagnostic {
     pub executable: String,
@@ -94,7 +94,7 @@ pub struct CliDiagnostic {
     pub detail: Option<String>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CliStatus {
     Ready,
@@ -102,6 +102,56 @@ pub enum CliStatus {
     Broken,
     TimedOut,
     Unsupported,
+}
+
+#[derive(Default)]
+pub struct HomaiRuntimeCache {
+    cli_discovery_gate: tokio::sync::Mutex<Option<(std::time::Instant, Vec<CliDiagnostic>)>>,
+    model_catalogs: std::sync::Mutex<
+        std::collections::HashMap<
+            HomaiProvider,
+            (std::time::Instant, Vec<crate::homai_models::Model>),
+        >,
+    >,
+    capability_checks: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+impl HomaiRuntimeCache {
+    pub fn invalidate_provider(&self, provider: HomaiProvider) {
+        if let Ok(mut catalogs) = self.model_catalogs.lock() {
+            catalogs.remove(&provider);
+        }
+    }
+
+    pub fn invalidate_all_clis(&self) {
+        if let Ok(mut checks) = self.capability_checks.lock() {
+            checks.clear();
+        }
+        if let Ok(mut catalogs) = self.model_catalogs.lock() {
+            for provider in [
+                HomaiProvider::Codex,
+                HomaiProvider::Claude,
+                HomaiProvider::KiroCli,
+            ] {
+                catalogs.remove(&provider);
+            }
+        }
+    }
+
+    fn record_ready_capabilities(&self, diagnostics: &[CliDiagnostic]) {
+        if let Ok(mut checks) = self.capability_checks.lock() {
+            let now = std::time::Instant::now();
+            for item in diagnostics {
+                if matches!(item.executable.as_str(), "claude" | "codex") {
+                    if matches!(item.status, CliStatus::Ready) {
+                        checks.insert(item.executable.clone(), now);
+                    } else {
+                        checks.remove(&item.executable);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Discovery never logs in, changes installations, or invokes a model.
@@ -223,6 +273,25 @@ pub async fn discover_clis() -> Vec<CliDiagnostic> {
     vec![codex, claude, kiro]
 }
 
+pub async fn discover_clis_cached(app: &AppHandle, force: bool) -> Vec<CliDiagnostic> {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(300);
+    let state = app.state::<AppState>();
+    let mut guard = state.homai_cache.cli_discovery_gate.lock().await;
+    if !force {
+        if let Some((checked_at, cached)) = guard.as_ref() {
+            if checked_at.elapsed() < TTL {
+                return cached.clone();
+            }
+        }
+    } else {
+        state.homai_cache.invalidate_all_clis();
+    }
+    let result = discover_clis().await;
+    state.homai_cache.record_ready_capabilities(&result);
+    *guard = Some((std::time::Instant::now(), result.clone()));
+    result
+}
+
 pub fn api_config(
     app: &AppHandle,
 ) -> Result<termifai_core::model::homai::CompatibleApiConfig, String> {
@@ -290,10 +359,14 @@ pub fn save_api_config(
             entry.set_password(&key).map_err(|e| e.to_string())?;
         }
     }
-    app.state::<AppState>()
+    let state = app.state::<AppState>();
+    state
         .homai_api_store
         .update(|stored| *stored = config)
         .map_err(|e| e.to_string())?;
+    for provider in &changed {
+        state.homai_cache.invalidate_provider(*provider);
+    }
     let _ = app.emit("homai:providers-changed", changed);
     Ok(())
 }
@@ -354,6 +427,52 @@ async fn terminal_metadata(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnippetAuthorRequest {
+    pub request_id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub history: Vec<termifai_core::homai_api::ChatMessage>,
+    #[serde(default)]
+    pub current_draft: Option<termifai_core::homai_snippets::SnippetDraft>,
+    pub provider: HomaiProvider,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub disabled_skills: Vec<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnippetAuthorResponse {
+    pub reply: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<termifai_core::homai_snippets::SnippetDraft>,
+}
+
+fn validate_model_and_provider(
+    model: Option<String>,
+    provider: HomaiProvider,
+) -> Result<Option<String>, String> {
+    let model = model.filter(|value| !value.trim().is_empty());
+    if model.as_ref().is_some_and(|value| {
+        value.len() > 256 || value.starts_with('-') || value.chars().any(char::is_control)
+    }) {
+        return Err("Invalid model ID".into());
+    }
+    if !matches!(
+        provider,
+        HomaiProvider::OpenAiCompatible
+            | HomaiProvider::Claude
+            | HomaiProvider::KiroCli
+            | HomaiProvider::Codex
+    ) {
+        return Err("This provider adapter is not implemented yet".into());
+    }
+    Ok(model)
+}
+
 pub async fn api_chat(
     app: AppHandle,
     window: String,
@@ -369,22 +488,8 @@ pub async fn api_chat(
         disabled_skills,
         model,
     } = request;
-    let model = model.filter(|value| !value.trim().is_empty());
-    if model.as_ref().is_some_and(|value| {
-        value.len() > 256 || value.starts_with('-') || value.chars().any(char::is_control)
-    }) {
-        return Err("Invalid model ID".into());
-    }
+    let model = validate_model_and_provider(model, provider)?;
     termifai_core::homai_context::validate_input(&prompt, &history)?;
-    if !matches!(
-        provider,
-        HomaiProvider::OpenAiCompatible
-            | HomaiProvider::Claude
-            | HomaiProvider::KiroCli
-            | HomaiProvider::Codex
-    ) {
-        return Err("This provider adapter is not implemented yet".into());
-    }
     let metadata = if let Some(target) = context.as_ref() {
         Some(terminal_metadata(app.clone(), target.session_id.clone()).await?)
     } else {
@@ -736,6 +841,168 @@ pub async fn run_api_chat(
     result
 }
 
+pub async fn run_snippet_author(
+    app: AppHandle,
+    window: String,
+    request: SnippetAuthorRequest,
+) -> Result<SnippetAuthorResponse, String> {
+    let request_id = request.request_id.clone();
+    let cancelled = {
+        let state = app.state::<AppState>();
+        let mut requests = state.homai_requests.lock().map_err(|e| e.to_string())?;
+        requests.start(&window, &request_id)?
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancelled => Err("Request cancelled.".into()),
+        result = snippet_author(app.clone(), window.clone(), request) => result,
+    };
+    app.state::<AppState>()
+        .homai_requests
+        .lock()
+        .map_err(|e| e.to_string())?
+        .finish(&window, &request_id);
+    result
+}
+
+async fn snippet_author(
+    app: AppHandle,
+    window: String,
+    request: SnippetAuthorRequest,
+) -> Result<SnippetAuthorResponse, String> {
+    let SnippetAuthorRequest {
+        request_id,
+        prompt,
+        history,
+        current_draft,
+        provider,
+        model,
+        disabled_skills,
+    } = request;
+    let model = validate_model_and_provider(model, provider)?;
+    termifai_core::homai_context::validate_input(&prompt, &history)?;
+
+    let app_for_load = app.clone();
+    let (mut config, key, memories, groups) = tokio::task::spawn_blocking(move || {
+        let config = api_config(&app_for_load)?;
+        config.ensure_provider_enabled(provider)?;
+        let key = if provider == HomaiProvider::OpenAiCompatible {
+            api_key(&config)?.map(zeroize::Zeroizing::new)
+        } else {
+            None
+        };
+        let memories =
+            termifai_core::homai_context::applicable_memories(list_memories(&app_for_load)?, None);
+        let groups = crate::snippets::list_snippets(&app_for_load)?.groups;
+        Ok::<_, String>((config, key, memories, groups))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if provider == HomaiProvider::OpenAiCompatible {
+        config.model = config.resolve_model(model.as_deref())?;
+    }
+
+    let group_summaries = termifai_core::homai_snippets::group_summaries(&groups);
+    let valid_group_ids: std::collections::HashSet<String> =
+        groups.into_iter().map(|group| group.id).collect();
+    let prepared = termifai_core::homai_snippets::prepare(
+        &prompt,
+        history,
+        current_draft.as_ref(),
+        &group_summaries,
+        &memories,
+        &disabled_skills,
+    )?;
+
+    complete_snippet_author(
+        &config,
+        key.as_ref().map(|k| k.as_str()),
+        provider,
+        model.as_deref(),
+        prepared.messages,
+        &valid_group_ids,
+        |round| make_response_sink(&app, &window, &request_id, round),
+    )
+    .await
+}
+
+async fn complete_snippet_author(
+    config: &termifai_core::model::homai::CompatibleApiConfig,
+    key: Option<&str>,
+    provider: HomaiProvider,
+    model: Option<&str>,
+    mut messages: Vec<termifai_core::homai_api::ChatMessage>,
+    valid_group_ids: &std::collections::HashSet<String>,
+    make_sink: impl Fn(usize) -> crate::homai_stream::StreamSink,
+) -> Result<SnippetAuthorResponse, String> {
+    use termifai_core::homai_api::ChatMessage;
+    let tools = termifai_core::homai_snippets::tool_definitions();
+    for round in 0..4 {
+        let sink = make_sink(round);
+        (sink.text)("");
+        let response =
+            stream_provider_completion(provider, config, key, &messages, &tools, model, sink)
+                .await?;
+        let calls = response.tool_calls.clone().unwrap_or_default();
+        if calls.is_empty() {
+            return Ok(SnippetAuthorResponse {
+                reply: response
+                    .content
+                    .ok_or_else(|| "API returned no text response".to_string())?,
+                draft: None,
+            });
+        }
+        let call_ids = validate_tool_call_ids(&calls)?;
+        let first_call = calls.into_iter().next().expect("non-empty tool_calls");
+        match termifai_core::homai_snippets::parse_proposal(first_call, valid_group_ids) {
+            Ok((_, proposal)) => {
+                let reply = response
+                    .content
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        let summary = proposal.summary.trim();
+                        (!summary.is_empty()).then(|| summary.to_owned())
+                    })
+                    .unwrap_or_else(|| "Updated snippet draft.".to_string());
+                return Ok(SnippetAuthorResponse {
+                    reply,
+                    draft: Some(proposal.draft),
+                });
+            }
+            Err(error) => {
+                if round == 3 {
+                    return Err(error);
+                }
+                messages.push(response);
+                for (index, call_id) in call_ids.into_iter().enumerate() {
+                    let note = if index == 0 {
+                        serde_json::json!({
+                            "error": error,
+                            "note": "Fix the validation error and call propose_snippet again with valid arguments."
+                        })
+                    } else {
+                        serde_json::json!({
+                            "skipped": true,
+                            "note": "Only one propose_snippet call is processed per round."
+                        })
+                    };
+                    messages.push(ChatMessage {
+                        role: "tool".into(),
+                        content: Some(note.to_string()),
+                        tool_calls: None,
+                        tool_call_id: Some(call_id),
+                    });
+                }
+            }
+        }
+    }
+    Err("Snippet authoring limit reached; clarify your request and try again".into())
+}
+
 struct TerminalExecutionGuard {
     app: AppHandle,
     session_id: String,
@@ -935,60 +1202,211 @@ struct ActionProgress {
     round: usize,
 }
 
-pub(crate) const WORKFLOW_INSTRUCTIONS: &str = "Roadmap first: for any task that changes the host, call update_plan before acting with the ordered steps (each change step names its validation, e.g. 'sshd -t passes', 'sshd -T shows permitrootlogin yes'). After each step call update_plan again to tick it done; if a validation fails mark it failed, revise the remaining plan and continue. Inspect like a human before editing: use read_file, search_text, find_files, list_dir and diff_files (private read-only channel, no approval, not the user's terminal) to locate the exact line or context, never terminal_command for reads. Work beside the user as a senior DevOps engineer. Use the session and host metadata supplied by Termifai; do not run a general environment discovery routine at the start of requests or after user replies. Unknown metadata fields are not a reason to run a preflight scan. Inspect only missing facts necessary for the requested task; do not guess OS/version or confuse sudo-group membership, cached credentials, command-specific authorization and root UID. Before every action give a short user-language reason explaining what it does and why. Take one small command or short pipeline, inspect its result, then choose the next step. No long scripts, opaque encoded workarounds, unrelated command batches or hidden errors. Use absolute paths rather than relying on cd state persisting. Be terse like a senior engineer: no preamble, do not repeat the plan in chat text (the checklist shows it), risk or user confirmation; reason is one short clause and is not repeated as chat text. Ask all needed questions in one message, once; a user answer or confirmation settles it for the whole task. Fill risk only on the actual change step (never on reads, backups or validation); the app then confirms that step. Prefer one targeted read (e.g. sshd -T | grep, grep -n) over dumping whole files. Use sudo -n tee for root-owned files instead of write_file. For ambiguous root SSH access ask whether key-only or password access is intended; do not reset a password for key-only access. Observe effective sshd settings and Include/Match precedence; back up the exact file before editing, validate with sshd -t and inspect effective settings before applying the smallest service operation, keep the existing connection open and verify afterward. Group membership is not proof that every sudo command is allowed. Use sudo -n in captured commands. If credentials are needed use terminal_input; only the human types secrets in the actual terminal, never in chat or model arguments. Authentication failure must not trigger repeated blind password attempts. Terminal_input returns an exit code only; use that recent outcome without assuming permanent permissions and continue only necessary task-specific sudo -n commands. Do not rescan the environment. Ask the human if an unresolved choice or missing permission blocks progress instead of silently abandoning the task. A step rejected by the user must not be retried without new instructions.";
+pub(crate) const WORKFLOW_INSTRUCTIONS: &str = "Roadmap first: for any task that changes the host, call update_plan before acting with the ordered steps (each change step names its validation, e.g. 'sshd -t passes', 'sshd -T shows permitrootlogin yes'). After each step call update_plan again to tick it done; if a validation fails mark it failed, revise the remaining plan and continue. Inspect like a human before editing: use read_file, search_text, find_files, list_dir and diff_files (private read-only channel, no approval, not the user's terminal) to locate the exact line or context, never terminal_command for reads. Work beside the user as a senior DevOps engineer. Use the session and host metadata supplied by Termifai; do not run a general environment discovery routine at the start of requests or after user replies. Unknown metadata fields are not a reason to run a preflight scan. Inspect only missing facts necessary for the requested task; do not guess OS/version or confuse sudo-group membership, cached credentials, command-specific authorization and root UID. Before every action give a short user-language reason explaining what it does and why. Take one small command or short pipeline per step (concise compound commands like cd dir && cmd are allowed when shell state is needed), inspect its result, then choose the next step. Avoid long multi-line scripts or hidden errors. Note POSIX sh pipelines return only the last stage's exit code, so do not pipe ssh or validation checks into | tail or | head when exit status matters. Use absolute paths rather than relying on cd state persisting. Be terse like a senior engineer: no preamble, do not repeat the plan in chat text (the checklist shows it), risk or user confirmation; reason is one short clause and is not repeated as chat text. Ask all needed questions in one message, once; a user answer or confirmation settles it for the whole task. Fill risk only on the actual change step (never on reads, backups or validation); the app then confirms that step. Prefer one targeted read (e.g. sshd -T | grep, grep -n) over dumping whole files. Use sudo -n tee for root-owned files instead of write_file. For ambiguous root SSH access ask whether key-only or password access is intended; do not reset a password for key-only access. Observe effective sshd settings and Include/Match precedence; back up the exact file before editing, validate with sshd -t and inspect effective settings before applying the smallest service operation, keep the existing connection open and verify afterward. Group membership is not proof that every sudo command is allowed. Use sudo -n and add -o BatchMode=yes (or -S <socket>) for ssh/scp/sftp in terminal_command. If password authentication is needed for sudo, root, SSH, or CLI commands, use terminal_input ('sudo_authentication', 'root_password', 'command_authentication' with e.g. 'ssh -M -S /tmp/homai-ssh-%r@%h:%p -o ControlPersist=15m -fN user@host' or 'ssh-copy-id user@host' when Homai needs to keep working remotely, or 'interactive_session' with e.g. 'ssh user@host' to open an interactive terminal session for the human); only the human types secrets in the actual terminal, never in chat or model arguments. Authentication failure must not trigger repeated blind password attempts. Non-session terminal_input returns an exit code only; use that recent outcome without assuming permanent permissions and continue only necessary task-specific commands. Do not rescan the environment. Ask the human if an unresolved choice or missing permission blocks progress instead of silently abandoning the task. A step rejected by the user must not be retried without new instructions.";
 
-/// Run a read-only inspection command on a private channel: a fresh ssh2
-/// session for SSH terminals, a local `sh` otherwise. Never the user's PTY.
+type InspectSshCache = std::sync::Arc<std::sync::Mutex<Option<(ssh2::Session, Option<String>)>>>;
+
+fn inspect_description(name: &str, args: &str) -> String {
+    let parsed: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
+    let field = |key: &str| parsed.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    match name {
+        "read_file" => format!("read_file {}", field("path")),
+        "search_text" => format!("search_text {:?} {}", field("pattern"), field("path")),
+        "find_files" => format!("find_files {} {}", field("directory"), field("name")),
+        "diff_files" => format!("diff_files {} {}", field("left"), field("right")),
+        "list_dir" => format!("list_dir {}", field("path")),
+        _ => name.to_string(),
+    }
+}
+
+fn wrap_with_cwd(command: &str, working_directory: Option<&str>) -> String {
+    match working_directory.filter(|dir| !dir.trim().is_empty()) {
+        Some(dir) => termifai_core::homai_inspect::wrapped(&format!(
+            "cd '{}' 2>/dev/null || true; {command}",
+            dir.replace('\'', "'\\''")
+        )),
+        None => termifai_core::homai_inspect::wrapped(command),
+    }
+}
+
+/// Run a read-only inspection command on a private channel: a cached ssh2
+/// session for SSH terminals, an async local `sh` otherwise. Never the user's PTY.
 async fn inspect(
     app: AppHandle,
     host_id: Option<String>,
+    local_cwd: Option<String>,
+    ssh_cache: InspectSshCache,
     command: String,
 ) -> Result<(String, Option<i32>), String> {
     use termifai_core::homai_inspect::{split_output, wrapped};
-    let script = wrapped(&command);
-    tokio::task::spawn_blocking(move || {
-        let raw = match host_id {
-            None => {
-                let out = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(&script)
-                    .output()
-                    .map_err(|e| e.to_string())?;
-                String::from_utf8_lossy(&out.stdout).into_owned()
-            }
-            Some(id) => {
-                let host = crate::hosts::list_hosts(&app)?
-                    .hosts
-                    .into_iter()
-                    .find(|h| h.id == id)
-                    .ok_or("Host not found")?;
-                let key_path = match &host.ssh_key_id {
-                    Some(key_id) => crate::ssh_keys::list_ssh_keys(&app)?
-                        .into_iter()
-                        .find(|k| &k.id == key_id)
-                        .map(|k| std::path::PathBuf::from(k.private_key_path)),
-                    None => None,
-                };
-                let password = crate::hosts::decrypt_host_password(&host);
-                // shortcut: one ssh connection per inspection call; cache per request if latency matters.
-                let session = crate::ssh::connect(
-                    &crate::ssh::SshConfig {
-                        hostname: &host.hostname,
-                        port: host.port,
-                        username: &host.user,
-                        password: password.as_deref(),
-                        key_path: key_path.as_deref(),
-                    },
-                    |_, _| {},
-                )
-                .map_err(String::from)?;
-                crate::ssh::exec(&session, &script)?
-            }
+    use tokio::io::AsyncReadExt;
+
+    let Some(id) = host_id else {
+        let script = wrapped(&command);
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(&script)
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+        let resolved_cwd = local_cwd
+            .filter(|dir| std::path::Path::new(dir).is_dir())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .and_then(|value| value.into_string().ok())
+                    .filter(|dir| std::path::Path::new(dir).is_dir())
+            });
+        if let Some(dir) = resolved_cwd {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        let stdout = child.stdout.take().ok_or("Inspection stdout unavailable")?;
+        let stderr = child.stderr.take().ok_or("Inspection stderr unavailable")?;
+        let run = async move {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let mut stdout = stdout.take(128 * 1024);
+            let mut stderr = stderr.take(8192);
+            let (out_res, err_res, status_res) = tokio::join!(
+                stdout.read_to_end(&mut out),
+                stderr.read_to_end(&mut err),
+                child.wait(),
+            );
+            out_res.map_err(|e| e.to_string())?;
+            let _ = err_res;
+            let _ = status_res.map_err(|e| e.to_string())?;
+            Ok::<_, String>(String::from_utf8_lossy(&out).into_owned())
         };
-        Ok(split_output(&raw))
-    })
+        let raw = tokio::time::timeout(std::time::Duration::from_secs(20), run)
+            .await
+            .map_err(|_| "Local inspection command timed out".to_string())??;
+        return Ok(split_output(&raw));
+    };
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        tokio::task::spawn_blocking(move || {
+            let mut guard = ssh_cache.lock().map_err(|e| e.to_string())?;
+            if let Some((session, wd)) = guard.as_ref() {
+                let script = wrap_with_cwd(&command, wd.as_deref());
+                if let Ok(raw) = crate::ssh::exec(session, &script) {
+                    return Ok(split_output(&raw));
+                }
+                *guard = None;
+            }
+            let host = crate::hosts::list_hosts(&app)?
+                .hosts
+                .into_iter()
+                .find(|h| h.id == id)
+                .ok_or("Host not found")?;
+            let key_path = match &host.ssh_key_id {
+                Some(key_id) => crate::ssh_keys::list_ssh_keys(&app)?
+                    .into_iter()
+                    .find(|k| &k.id == key_id)
+                    .map(|k| std::path::PathBuf::from(k.private_key_path)),
+                None => None,
+            };
+            let password = crate::hosts::decrypt_host_password(&host);
+            let session = crate::ssh::connect(
+                &crate::ssh::SshConfig {
+                    hostname: &host.hostname,
+                    port: host.port,
+                    username: &host.user,
+                    password: password.as_deref(),
+                    key_path: key_path.as_deref(),
+                },
+                |_, _| {},
+            )
+            .map_err(String::from)?;
+            let wd = host.working_directory.clone();
+            let script = wrap_with_cwd(&command, wd.as_deref());
+            let raw = crate::ssh::exec(&session, &script)?;
+            *guard = Some((session, wd));
+            Ok(split_output(&raw))
+        }),
+    )
     .await
+    .map_err(|_| "Remote inspection command timed out".to_string())?
     .map_err(|e| e.to_string())?
+}
+
+fn make_response_sink(
+    app: &AppHandle,
+    window: &str,
+    request_id: &str,
+    round: usize,
+) -> crate::homai_stream::StreamSink {
+    let make_field_sink = |field: &'static str| -> crate::homai_stream::TextSink {
+        let app = app.clone();
+        let window = window.to_owned();
+        let request = request_id.to_owned();
+        std::sync::Arc::new(move |text| {
+            let mut update = serde_json::json!({"requestId": request, "round": round});
+            update[field] = serde_json::json!(text);
+            let _ = app.emit_to(&window, "homai:response", update);
+        })
+    };
+    crate::homai_stream::StreamSink {
+        text: make_field_sink("content"),
+        thinking: make_field_sink("thinking"),
+    }
+}
+
+async fn stream_provider_completion(
+    provider: HomaiProvider,
+    config: &termifai_core::model::homai::CompatibleApiConfig,
+    key: Option<&str>,
+    messages: &[termifai_core::homai_api::ChatMessage],
+    tools: &[serde_json::Value],
+    model: Option<&str>,
+    sink: crate::homai_stream::StreamSink,
+) -> Result<termifai_core::homai_api::ChatMessage, String> {
+    match provider {
+        HomaiProvider::Codex => {
+            crate::homai_codex::complete_streaming(messages, tools, model, sink).await
+        }
+        HomaiProvider::Claude => {
+            crate::homai_claude::complete_streaming(messages, tools, model, sink).await
+        }
+        HomaiProvider::KiroCli => {
+            crate::homai_kiro::complete_streaming(messages, tools, model, sink).await
+        }
+        HomaiProvider::OpenAiCompatible => {
+            termifai_core::homai_api::complete_streaming(
+                config,
+                key,
+                messages,
+                tools,
+                sink.text.as_ref(),
+                sink.thinking.as_ref(),
+            )
+            .await
+        }
+    }
+}
+
+fn validate_tool_call_ids(calls: &[serde_json::Value]) -> Result<Vec<String>, String> {
+    if calls.len() > 8 {
+        return Err("Too many actions in one response".into());
+    }
+    let mut seen_ids = std::collections::HashSet::with_capacity(calls.len());
+    let mut call_ids = Vec::with_capacity(calls.len());
+    for raw in calls {
+        let id = raw
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+            .ok_or("Invalid tool call identity or arguments")?;
+        if !seen_ids.insert(id.to_string()) {
+            return Err("Provider returned duplicate tool call IDs".into());
+        }
+        call_ids.push(id.to_string());
+    }
+    Ok(call_ids)
 }
 
 async fn complete_with_tools(
@@ -1045,63 +1463,32 @@ async fn complete_with_tools(
     let mut approvals = ApprovalQueue::default();
     let mut human_steps = std::collections::HashSet::new();
     let mut rejected_steps = 0;
+    let mut disable_tools_next_round = false;
     let mut access_workflow = termifai_core::homai_execution_policy::AccessWorkflow::default();
+    let inspect_ssh_cache: InspectSshCache = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let local_inspect_cwd = environment
+        .local_launch
+        .as_ref()
+        .and_then(|launch| launch.initial_directory.clone());
     for round in 0..32 {
-        let make_sink = |field: &'static str| -> crate::homai_stream::TextSink {
-            let app = app.clone();
-            let window = window.to_owned();
-            let request = request_id.to_owned();
-            std::sync::Arc::new(move |text| {
-                let mut update = serde_json::json!({"requestId": request, "round": round});
-                update[field] = serde_json::json!(text);
-                let _ = app.emit_to(&window, "homai:response", update);
-            })
+        let round_tools: &[serde_json::Value] = if disable_tools_next_round {
+            disable_tools_next_round = false;
+            &[]
+        } else {
+            &tools
         };
-        let sink = crate::homai_stream::StreamSink {
-            text: make_sink("content"),
-            thinking: make_sink("thinking"),
-        };
+        let sink = make_response_sink(&app, window, request_id, round);
         (sink.text)("");
-        let response = match provider {
-            HomaiProvider::Codex => {
-                crate::homai_codex::complete_streaming(
-                    &messages,
-                    &tools,
-                    model.as_deref(),
-                    sink.clone(),
-                )
-                .await?
-            }
-            HomaiProvider::Claude => {
-                crate::homai_claude::complete_streaming(
-                    &messages,
-                    &tools,
-                    model.as_deref(),
-                    sink.clone(),
-                )
-                .await?
-            }
-            HomaiProvider::KiroCli => {
-                crate::homai_kiro::complete_streaming(
-                    &messages,
-                    &tools,
-                    model.as_deref(),
-                    sink.clone(),
-                )
-                .await?
-            }
-            HomaiProvider::OpenAiCompatible => {
-                termifai_core::homai_api::complete_streaming(
-                    config,
-                    key,
-                    &messages,
-                    &tools,
-                    sink.text.as_ref(),
-                    sink.thinking.as_ref(),
-                )
-                .await?
-            }
-        };
+        let response = stream_provider_completion(
+            provider,
+            config,
+            key,
+            &messages,
+            round_tools,
+            model.as_deref(),
+            sink,
+        )
+        .await?;
         let calls = response.tool_calls.clone().unwrap_or_default();
         if calls.is_empty() {
             return response
@@ -1150,15 +1537,44 @@ async fn complete_with_tools(
                     Err(error) => serde_json::json!({"error": error}).to_string(),
                 }
             } else {
-                match termifai_core::homai_inspect::command(&name, &args) {
-                    Ok(command) => match inspect(app.clone(), host_id.clone(), command).await {
+                let action_id = format!("inspect-{}", uuid::Uuid::new_v4());
+                let mut progress = ActionProgress {
+                    request_id: request_id.into(),
+                    action_id,
+                    session_id: context.session_id.clone(),
+                    status: "running".into(),
+                    description: inspect_description(&name, &args),
+                    result: None,
+                    explanation: "Read-only inspection".into(),
+                    risk: None,
+                    round,
+                };
+                let _ = app.emit_to(window, "homai:action", &progress);
+                let (content, ok) = match termifai_core::homai_inspect::command(&name, &args) {
+                    Ok(command) => match inspect(
+                        app.clone(),
+                        host_id.clone(),
+                        local_inspect_cwd.clone(),
+                        inspect_ssh_cache.clone(),
+                        command,
+                    )
+                    .await
+                    {
                         Ok((output, code)) => {
-                            serde_json::json!({"output": output, "exitCode": code}).to_string()
+                            let ok = code == Some(0) || (name == "diff_files" && code == Some(1));
+                            (
+                                serde_json::json!({"output": output, "exitCode": code}).to_string(),
+                                ok,
+                            )
                         }
-                        Err(error) => serde_json::json!({"error": error}).to_string(),
+                        Err(error) => (serde_json::json!({"error": error}).to_string(), false),
                     },
-                    Err(error) => serde_json::json!({"error": error}).to_string(),
-                }
+                    Err(error) => (serde_json::json!({"error": error}).to_string(), false),
+                };
+                progress.status = if ok { "completed" } else { "failed" }.into();
+                progress.result = Some(content.clone());
+                let _ = app.emit_to(window, "homai:action", &progress);
+                content
             };
             messages.push(ChatMessage {
                 role: "tool".into(),
@@ -1170,55 +1586,81 @@ async fn complete_with_tools(
         if calls.is_empty() {
             continue;
         }
-        let explanations: Vec<_> = calls
-            .iter()
-            .map(|call| {
-                termifai_core::homai_execution_policy::explanation(
-                    call,
-                    response.content.as_deref(),
-                )
-            })
-            .collect();
-        let calls = termifai_core::homai_tools::parse_calls(calls)?;
-        let single_step = calls.len() == 1;
+        let call_ids = validate_tool_call_ids(&calls)?;
         if !had_local {
-            messages.push(response);
+            messages.push(response.clone());
         }
-        for ((call_id, action), explanation) in calls.into_iter().zip(explanations) {
-            let policy = if !single_step {
-                Err(
-                    "Request only one step, observe its result, then choose the next step"
+        let mut executed_terminal_in_round = false;
+        for (raw_call, call_id) in calls.into_iter().zip(call_ids) {
+            if executed_terminal_in_round {
+                messages.push(ChatMessage {
+                    role: "tool".into(),
+                    content: Some(
+                        serde_json::json!({
+                            "skipped": true,
+                            "executed": false,
+                            "note": "Homai executes one terminal step per round so you can observe its result first. Re-issue next round if still needed."
+                        })
                         .to_string(),
-                )
-            } else {
-                termifai_core::homai_execution_policy::validate_step(&action)
+                    ),
+                    tool_calls: None,
+                    tool_call_id: Some(call_id),
+                });
+                continue;
+            }
+            let explanation_result = termifai_core::homai_execution_policy::explanation(
+                &raw_call,
+                response.content.as_deref(),
+            );
+            let parsed_result = termifai_core::homai_tools::parse_call(raw_call);
+            let validated = match (parsed_result, explanation_result) {
+                (Ok((id, action)), Ok(info)) => {
+                    match termifai_core::homai_execution_policy::validate_step(&action) {
+                        Ok(()) => Ok((id, action, info)),
+                        Err(error) => Err(error),
+                    }
+                }
+                (Err(error), _) | (_, Err(error)) => Err(error),
             };
-            let explanation = match explanation.and_then(|info| {
-                policy?;
-                Ok(info)
-            }) {
-                Ok(info) => info,
+            let (call_id, action, explanation) = match validated {
+                Ok(valid) => {
+                    rejected_steps = 0;
+                    executed_terminal_in_round = true;
+                    valid
+                }
                 Err(error) => {
                     rejected_steps += 1;
-                    if rejected_steps > 3 {
-                        return Err(format!(
-                            "Provider could not produce a short explained action: {error}"
-                        ));
-                    }
+                    let content = if rejected_steps >= 4 {
+                        disable_tools_next_round = true;
+                        serde_json::json!({
+                            "error": error,
+                            "executed": false,
+                            "note": "Tool call rejected repeatedly. Do not call more tools; explain the situation or ask the user in plain text."
+                        })
+                    } else {
+                        serde_json::json!({"error": error, "executed": false})
+                    };
                     messages.push(ChatMessage {
                         role: "tool".into(),
-                        content: Some(
-                            serde_json::json!({"error":error,"executed":false}).to_string(),
-                        ),
+                        content: Some(content.to_string()),
                         tool_calls: None,
                         tool_call_id: Some(call_id),
                     });
                     continue;
                 }
             };
-            if let ProposedAction::TerminalInput { purpose } = &action {
-                if !human_steps.insert(purpose.clone()) {
-                    messages.push(ChatMessage { role:"tool".into(),content:Some("This credential step was already attempted. Do not retry automatically. Explain the result and wait for the user.".into()),tool_calls:None,tool_call_id:Some(call_id) });
+            if let ProposedAction::TerminalInput { purpose, command } = &action {
+                let dedupe_key = format!("{purpose}:{}", command.as_deref().unwrap_or_default());
+                if !human_steps.insert(dedupe_key) {
+                    messages.push(ChatMessage {
+                        role: "tool".into(),
+                        content: Some(
+                            "This credential step was already attempted. Do not retry automatically. Explain the result and wait for the user."
+                                .into(),
+                        ),
+                        tool_calls: None,
+                        tool_call_id: Some(call_id),
+                    });
                     continue;
                 }
             }
@@ -1232,7 +1674,7 @@ async fn complete_with_tools(
                 continue;
             }
             let detected_risk = termifai_core::homai_execution_policy::access_risk(&action);
-            let handoff_root = matches!(&action, ProposedAction::TerminalInput { purpose } if purpose == "root_password");
+            let handoff_root = matches!(&action, ProposedAction::TerminalInput { purpose, .. } if purpose == "root_password");
             // Only app-detected risk gates; model-supplied risk on reads/validation caused prompt spam.
             let risk = if handoff_root {
                 Some("Changing the root password changes administrative access. The human must enter and confirm the new password directly in the terminal.".into())
@@ -1267,19 +1709,14 @@ async fn complete_with_tools(
                 ProposedAction::FileEdit { path, content } => {
                     ("fileEdit", None, Some(path.clone()), Some(content.clone()))
                 }
-                ProposedAction::TerminalInput { purpose } => (
-                    "terminalInput",
-                    Some(
-                        if purpose == "sudo_authentication" {
-                            "sudo -v"
-                        } else {
-                            "sudo passwd root"
-                        }
-                        .to_string(),
-                    ),
-                    None,
-                    None,
-                ),
+                ProposedAction::TerminalInput { purpose, command } => {
+                    let resolved = match purpose.as_str() {
+                        "sudo_authentication" => "sudo -v".to_string(),
+                        "root_password" => "sudo passwd root".to_string(),
+                        _ => command.clone().ok_or("Missing terminal input command")?,
+                    };
+                    ("terminalInput", Some(resolved), None, None)
+                }
                 _ => return Err("Unsupported terminal interaction".into()),
             };
             let mut progress = ActionProgress {
@@ -1333,19 +1770,77 @@ async fn complete_with_tools(
                 approvals.approve(&action_id, request_id, &context.session_id)?;
             }
             let approved = approvals.take(&action_id, request_id, &context.session_id)?;
-            let human_input = matches!(&approved.action, ProposedAction::TerminalInput { .. });
+            let (human_input, interactive_session) = match &approved.action {
+                ProposedAction::TerminalInput { purpose, .. } => {
+                    (true, purpose == "interactive_session")
+                }
+                _ => (false, false),
+            };
             let command = match approved.action {
                 ProposedAction::Command { command } => command,
                 ProposedAction::FileEdit { path, content } => shell.file_write(&path, &content)?,
-                ProposedAction::TerminalInput { purpose } => {
-                    if purpose == "sudo_authentication" {
-                        "sudo -v".into()
-                    } else {
-                        "sudo passwd root".into()
-                    }
-                }
+                ProposedAction::TerminalInput { purpose, command } => match purpose.as_str() {
+                    "sudo_authentication" => "sudo -v".into(),
+                    "root_password" => "sudo passwd root".into(),
+                    _ => command.ok_or("Missing terminal input command")?,
+                },
                 _ => unreachable!(),
             };
+            if interactive_session {
+                progress.status = "running".into();
+                let _ = app.emit_to(window, "homai:action", &progress);
+                let app_for_dispatch = app.clone();
+                let target = context.session_id.clone();
+                let cmd_for_dispatch = command.clone();
+                let expected_revision = context.input_revision;
+                let dispatch_result = tokio::task::spawn_blocking(move || {
+                    app_for_dispatch
+                        .state::<AppState>()
+                        .pty_manager
+                        .lock()
+                        .map_err(|e| e.to_string())?
+                        .dispatch_interactive_session(&target, &cmd_for_dispatch, expected_revision)
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                match dispatch_result {
+                    Ok(next_revision) => {
+                        context.input_revision = next_revision;
+                        progress.status = "completed".into();
+                        let payload = serde_json::json!({
+                            "exitCode": 0,
+                            "interactiveSessionStarted": true,
+                            "output": "Interactive session launched in the attached terminal. Enter credentials or interact directly in the terminal."
+                        })
+                        .to_string();
+                        progress.result = Some(payload);
+                        let _ = app.emit_to(window, "homai:action", &progress);
+                        disable_tools_next_round = true;
+                        messages.push(ChatMessage {
+                            role: "tool".into(),
+                            content: Some(
+                                "Interactive session started in the attached terminal and is now waiting for human input. Do not run more terminal commands in this turn; briefly tell the user the terminal is ready for them to enter the password and interact."
+                                    .into(),
+                            ),
+                            tool_calls: None,
+                            tool_call_id: Some(call_id),
+                        });
+                    }
+                    Err(error) => {
+                        progress.status = "failed".into();
+                        let payload = serde_json::json!({"error": error}).to_string();
+                        progress.result = Some(payload.clone());
+                        let _ = app.emit_to(window, "homai:action", &progress);
+                        messages.push(ChatMessage {
+                            role: "tool".into(),
+                            content: Some(payload),
+                            tool_calls: None,
+                            tool_call_id: Some(call_id),
+                        });
+                    }
+                }
+                continue;
+            }
             progress.status = if human_input {
                 "waitingForInput"
             } else {
@@ -1425,7 +1920,7 @@ async fn complete_with_tools(
             }
             .into();
             let content = match result {
-                Ok(result) if human_input => serde_json::json!({"exitCode":result.exit_code,"humanInputCompleted":true,"output":"Credential entry was handled by the human in the terminal; no input or output was sent to the model. No environment rescan is needed. Continue necessary task-specific work with sudo -n; handle command-specific authorization failures."}).to_string(),
+                Ok(result) if human_input => serde_json::json!({"exitCode":result.exit_code,"humanInputCompleted":true,"output":"Credential entry was handled by the human in the terminal; no input or output was sent to the model. No environment rescan is needed. Continue necessary task-specific work (e.g. sudo -n or ControlMaster ssh -S) and handle command-specific authorization failures."}).to_string(),
                 Ok(result) => serde_json::json!({"output": result.output, "exitCode":result.exit_code,"truncated":result.truncated}).to_string(),
                 Err(error) => serde_json::json!({"error": error}).to_string(),
             };
@@ -1549,13 +2044,29 @@ pub async fn list_models(
     app: AppHandle,
     provider: HomaiProvider,
     available: bool,
+    refresh: bool,
 ) -> Result<Vec<crate::homai_models::Model>, String> {
-    let config = tokio::task::spawn_blocking(move || api_config(&app))
+    const TTL: std::time::Duration = std::time::Duration::from_secs(300);
+    let config_app = app.clone();
+    let config = tokio::task::spawn_blocking(move || api_config(&config_app))
         .await
         .map_err(|e| e.to_string())??;
     config.ensure_provider_enabled(provider)?;
     if provider != HomaiProvider::OpenAiCompatible {
-        return crate::homai_models::discover(provider).await;
+        if !refresh {
+            if let Ok(catalogs) = app.state::<AppState>().homai_cache.model_catalogs.lock() {
+                if let Some((fetched_at, cached)) = catalogs.get(&provider) {
+                    if fetched_at.elapsed() < TTL {
+                        return Ok(cached.clone());
+                    }
+                }
+            }
+        }
+        let models = crate::homai_models::discover(provider).await?;
+        if let Ok(mut catalogs) = app.state::<AppState>().homai_cache.model_catalogs.lock() {
+            catalogs.insert(provider, (std::time::Instant::now(), models.clone()));
+        }
+        return Ok(models);
     }
     let ids = if available {
         let scope = config.clone();
@@ -1637,5 +2148,258 @@ mod model_cache_invalidation_tests {
             changed_providers(&previous, &api, false),
             vec![HomaiProvider::OpenAiCompatible]
         );
+    }
+}
+
+#[cfg(test)]
+mod snippet_author_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use termifai_core::homai_snippets::{
+        group_summaries, prepare, SnippetGroupSummary, PROPOSE_SNIPPET_TOOL,
+    };
+    use termifai_core::model::homai::CompatibleApiConfig;
+    use termifai_core::model::snippets::{SnippetGroup, SnippetKind, SnippetOsTarget};
+
+    fn read_http_body(socket: &mut std::net::TcpStream) -> serde_json::Value {
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let count = socket.read(&mut chunk).unwrap();
+            if count == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+            if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&bytes[..end]);
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if bytes.len() >= end + 4 + length {
+                    let body_slice = &bytes[end + 4..end + 4 + length];
+                    return serde_json::from_slice(body_slice).unwrap();
+                }
+            }
+        }
+        panic!("Incomplete HTTP request");
+    }
+
+    fn write_json_response(socket: &mut std::net::TcpStream, body: &serde_json::Value) {
+        let serialized = body.to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            serialized.len(),
+            serialized
+        );
+        socket.write_all(response.as_bytes()).unwrap();
+    }
+
+    fn noop_sink() -> crate::homai_stream::StreamSink {
+        crate::homai_stream::StreamSink {
+            text: Arc::new(|_| {}),
+            thinking: Arc::new(|_| {}),
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_propose_snippet_returns_draft_and_uses_summary_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let req = read_http_body(&mut socket);
+            let tool_args = serde_json::json!({
+                "name": "Restart Nginx",
+                "kind": "script",
+                "script": "#!/usr/bin/env bash\nset -euo pipefail\nsystemctl reload nginx\n",
+                "runAsSudo": true,
+                "osTargets": ["ubuntu", "debian"],
+                "groupId": "g-ops",
+                "summary": "Reloads Nginx safely with sudo."
+            });
+            let reply = serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {
+                                "name": PROPOSE_SNIPPET_TOOL,
+                                "arguments": tool_args.to_string()
+                            }
+                        }]
+                    }
+                }]
+            });
+            write_json_response(&mut socket, &reply);
+            req
+        });
+
+        let groups = vec![SnippetGroup {
+            id: "g-ops".into(),
+            name: "Operations".into(),
+            parent_id: None,
+            updated_at: None,
+        }];
+        let summaries: Vec<SnippetGroupSummary> = group_summaries(&groups);
+        let valid_group_ids: std::collections::HashSet<String> =
+            ["g-ops".to_string()].into_iter().collect();
+        let prepared = prepare(
+            "Create a sudo snippet to reload nginx on Ubuntu/Debian",
+            vec![],
+            None,
+            &summaries,
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        let config = CompatibleApiConfig {
+            base_url: format!("http://{address}/v1"),
+            model: "test-model".into(),
+            ..Default::default()
+        };
+        let result = complete_snippet_author(
+            &config,
+            None,
+            HomaiProvider::OpenAiCompatible,
+            None,
+            prepared.messages,
+            &valid_group_ids,
+            |_| noop_sink(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.reply, "Reloads Nginx safely with sudo.");
+        let draft = result.draft.expect("expected snippet draft");
+        assert_eq!(draft.kind, SnippetKind::Script);
+        assert_eq!(draft.name, "Restart Nginx");
+        assert_eq!(draft.run_as_sudo, Some(true));
+        assert_eq!(draft.group_id.as_deref(), Some("g-ops"));
+        assert_eq!(
+            draft.os_targets,
+            vec![SnippetOsTarget::Ubuntu, SnippetOsTarget::Debian]
+        );
+
+        let captured = server.join().unwrap();
+        let system_text = captured["messages"][0]["content"].as_str().unwrap();
+        assert!(system_text.contains("Termifai Snippet System Capabilities"));
+        let user_text = captured["messages"][1]["content"].as_str().unwrap();
+        assert!(user_text.contains("Operations"));
+    }
+
+    #[tokio::test]
+    async fn invalid_proposal_triggers_tool_error_retry_and_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let _req1 = read_http_body(&mut s1);
+            let bad_args = serde_json::json!({
+                "name": "Deploy Env",
+                "kind": "command",
+                "command": "deploy --env {{env}}",
+                "variables": [{"name": "env", "type": "enum", "options": []}],
+                "summary": "Deploy app."
+            });
+            write_json_response(
+                &mut s1,
+                &serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call-bad",
+                                "type": "function",
+                                "function": {
+                                    "name": PROPOSE_SNIPPET_TOOL,
+                                    "arguments": bad_args.to_string()
+                                }
+                            }]
+                        }
+                    }]
+                }),
+            );
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let req2 = read_http_body(&mut s2);
+            let good_args = serde_json::json!({
+                "name": "Deploy Env",
+                "kind": "command",
+                "command": "deploy --env {{env}}",
+                "variables": [{"name": "env", "type": "enum", "options": ["staging", "prod"], "defaultValue": "staging"}],
+                "summary": "Deploy app to selected environment."
+            });
+            write_json_response(
+                &mut s2,
+                &serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Ready to deploy with environment selector.",
+                            "tool_calls": [{
+                                "id": "call-good",
+                                "type": "function",
+                                "function": {
+                                    "name": PROPOSE_SNIPPET_TOOL,
+                                    "arguments": good_args.to_string()
+                                }
+                            }]
+                        }
+                    }]
+                }),
+            );
+            req2
+        });
+
+        let prepared = prepare("Create deploy command", vec![], None, &[], &[], &[]).unwrap();
+        let config = CompatibleApiConfig {
+            base_url: format!("http://{address}/v1"),
+            model: "test-model".into(),
+            ..Default::default()
+        };
+        let result = complete_snippet_author(
+            &config,
+            None,
+            HomaiProvider::OpenAiCompatible,
+            None,
+            prepared.messages,
+            &std::collections::HashSet::new(),
+            |_| noop_sink(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.reply, "Ready to deploy with environment selector.");
+        let draft = result.draft.unwrap();
+        assert_eq!(draft.variables.len(), 1);
+        assert_eq!(draft.variables[0].options, vec!["staging", "prod"]);
+
+        let req2 = server.join().unwrap();
+        let tool_feedback = req2["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap();
+        assert_eq!(tool_feedback["tool_call_id"], "call-bad");
+        assert!(tool_feedback["content"]
+            .as_str()
+            .unwrap()
+            .contains("must have non-empty options"));
     }
 }

@@ -47,6 +47,7 @@ struct Session {
     initial_directory: Option<String>,
     action_display: Arc<Mutex<Option<termifai_core::homai_display::ActionDisplay>>>,
     alive: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     owner: SessionOwner,
     output: tokio::sync::broadcast::Sender<Option<String>>,
 }
@@ -67,27 +68,103 @@ fn action_display_output(
     data.to_string()
 }
 
-/// xterm answers cursor-position queries and reports focus through onData too. These exact
-/// terminal protocol replies are not user commands and must not revoke consent.
-fn is_terminal_protocol_report(data: &str) -> bool {
-    if matches!(data, "\x1b[I" | "\x1b[O") {
-        return true;
+fn parse_protocol_report_prefix(rest: &str) -> Option<usize> {
+    if rest.starts_with("\x1b[I") || rest.starts_with("\x1b[O") {
+        return Some(3);
     }
-    let Some(body) = data
-        .strip_prefix("\x1b[")
-        .and_then(|value| value.strip_suffix('R'))
-    else {
+    if rest.starts_with("\x1b[0n") {
+        return Some(4);
+    }
+    if let Some(after) = rest.strip_prefix("\x1b[") {
+        if let Some(da_body) = after
+            .strip_prefix('?')
+            .or_else(|| after.strip_prefix('>'))
+            .or_else(|| after.strip_prefix('='))
+        {
+            if let Some(c_pos) = da_body.find('c') {
+                let params = &da_body[..c_pos];
+                if !params.is_empty()
+                    && params.len() <= 64
+                    && params.bytes().all(|b| b.is_ascii_digit() || b == b';')
+                    && params.bytes().any(|b| b.is_ascii_digit())
+                {
+                    return Some(3 + c_pos + 1);
+                }
+            }
+        }
+        let (q_len, body) = match after.strip_prefix('?') {
+            Some(b) => (1usize, b),
+            None => (0usize, after),
+        };
+        if let Some(r_pos) = body.find('R') {
+            let params = &body[..r_pos];
+            if let Some((row, column)) = params.split_once(';') {
+                if [row, column].iter().all(|value| {
+                    !value.is_empty()
+                        && value.bytes().all(|byte| byte.is_ascii_digit())
+                        && value.parse::<u16>().is_ok_and(|number| number > 0)
+                }) {
+                    return Some(2 + q_len + r_pos + 1);
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(after) = rest.strip_prefix("\x1b]") {
+        let payload = after
+            .strip_prefix("10;rgb:")
+            .or_else(|| after.strip_prefix("11;rgb:"))
+            .or_else(|| after.strip_prefix("12;rgb:"))?;
+        let len = payload
+            .bytes()
+            .take_while(|b| b.is_ascii_hexdigit() || *b == b'/')
+            .count();
+        if len == 0 || len > 64 || !payload[..len].bytes().any(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let tail = &payload[len..];
+        let terminator_len = if tail.starts_with('\x07') {
+            1
+        } else if tail.starts_with("\x1b\\") {
+            2
+        } else {
+            return None;
+        };
+        return Some(2 + 7 + len + terminator_len);
+    }
+    None
+}
+
+/// xterm answers cursor/device/color queries and reports focus through onData too.
+/// Only messages consisting solely of known protocol replies are exempt from revoking consent.
+fn is_terminal_protocol_report(data: &str) -> bool {
+    if data.is_empty() {
         return false;
-    };
-    let body = body.strip_prefix('?').unwrap_or(body);
-    let Some((row, column)) = body.split_once(';') else {
-        return false;
-    };
-    [row, column].iter().all(|value| {
-        !value.is_empty()
-            && value.bytes().all(|byte| byte.is_ascii_digit())
-            && value.parse::<u16>().is_ok_and(|number| number > 0)
-    })
+    }
+    let mut offset = 0;
+    while offset < data.len() {
+        let Some(consumed) = parse_protocol_report_prefix(&data[offset..]) else {
+            return false;
+        };
+        offset += consumed;
+    }
+    true
+}
+
+fn check_local_foreground(session: &Session) -> Result<(), String> {
+    if session.host_id.is_some() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        let foreground = session.master.process_group_leader().map(|pid| pid as u32);
+        if foreground.is_none() || foreground != session.shell_pid {
+            return Err(
+                "Local terminal has a foreground job; return to an empty shell prompt".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 pub struct PtyManager {
@@ -179,7 +256,9 @@ impl PtyManager {
             .map_err(|e| format!("Failed to take writer: {}", e))?;
         let alive = Arc::new(AtomicBool::new(true));
         let alive_for_reader = alive.clone();
-        let (output, _) = tokio::sync::broadcast::channel(64);
+        let ready = Arc::new(AtomicBool::new(ready_marker.is_none()));
+        let ready_for_reader = ready.clone();
+        let (output, _) = tokio::sync::broadcast::channel(4096);
         let output_for_reader = output.clone();
         let action_display = Arc::new(Mutex::new(
             None::<termifai_core::homai_display::ActionDisplay>,
@@ -196,6 +275,7 @@ impl PtyManager {
             host_id: host_id.map(|s| s.to_string()),
             shell_pid: child.process_id(),
             alive,
+            ready,
             owner,
             output,
         };
@@ -329,6 +409,7 @@ impl PtyManager {
                                 find_ready_marker_line(&pending_output, marker)
                             {
                                 ready = true;
+                                ready_for_reader.store(true, Ordering::Release);
                                 connection_tracker.complete();
                                 let _ = tx.send("\x1b[2J\x1b[H".to_string());
                                 let cleaned = pending_output[marker_end..]
@@ -345,6 +426,7 @@ impl PtyManager {
                                 password_for_prompt.is_none(),
                             ) {
                                 ready = true;
+                                ready_for_reader.store(true, Ordering::Release);
                                 connection_tracker.complete();
                                 let _ = tx.send(strip_debug_logs(&pending_output));
                                 pending_output.clear();
@@ -387,7 +469,36 @@ impl PtyManager {
         if !session.alive.load(Ordering::Acquire) {
             return Err("Terminal session has disconnected".into());
         }
+        if !session.ready.load(Ordering::Acquire) {
+            return Err("Terminal is still connecting; wait for the shell prompt".into());
+        }
         session.homai_shell.description()?;
+        Ok(session.input_revision)
+    }
+
+    pub fn reset_homai_uncertain(&self, session_id: &str) -> Result<u64, String> {
+        let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get(session_id)
+            .ok_or("Terminal session no longer exists")?;
+        if !session.alive.load(Ordering::Acquire) {
+            return Err("Terminal session has disconnected".into());
+        }
+        if !session.ready.load(Ordering::Acquire) {
+            return Err("Terminal is still connecting; wait for the shell prompt".into());
+        }
+        session.homai_shell.description()?;
+        check_local_foreground(session)?;
+        if let Ok(mut display) = session.action_display.lock() {
+            if let Some(d) = display.as_mut() {
+                d.cancel();
+            }
+            *display = None;
+        }
+        session
+            .homai_state
+            .uncertain
+            .store(false, Ordering::Release);
         Ok(session.input_revision)
     }
 
@@ -481,6 +592,39 @@ impl PtyManager {
         self.write_checked(session_id, payload, Some(revision), None, None)
     }
 
+    pub fn dispatch_interactive_session(
+        &self,
+        session_id: &str,
+        command: &str,
+        revision: u64,
+    ) -> Result<u64, String> {
+        if command.trim().is_empty() || command.len() > 4096 || command.contains(['\0', '\n', '\r'])
+        {
+            return Err("Invalid interactive session command".into());
+        }
+        let mut sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or("Terminal session no longer exists")?;
+        if !session.alive.load(Ordering::Acquire) {
+            return Err("Terminal session has disconnected".into());
+        }
+        check_local_foreground(session)?;
+        if session.input_revision != revision {
+            return Err("Terminal input changed since Homai was enabled; return to an empty shell prompt and enable actions again".into());
+        }
+        session.input_revision = session
+            .input_revision
+            .checked_add(1)
+            .ok_or("Terminal input counter exhausted; reconnect")?;
+        let next_revision = session.input_revision;
+        session
+            .writer
+            .write_all(format!("{command}\r").as_bytes())
+            .map_err(|e| format!("Write failed: {}", e))?;
+        Ok(next_revision)
+    }
+
     /// Do not interrupt a user's subsequent input/program after Homai lost consent.
     pub fn interrupt_homai_action(&self, session_id: &str, revision: u64) -> Result<(), String> {
         self.write_checked(session_id, "\u{3}", Some(revision), None, None)
@@ -545,19 +689,7 @@ impl PtyManager {
         if !session.alive.load(Ordering::Acquire) {
             return Err("Terminal session has disconnected".into());
         }
-        if session.host_id.is_some() {
-            return Ok(());
-        }
-        #[cfg(unix)]
-        {
-            let foreground = session.master.process_group_leader().map(|pid| pid as u32);
-            if foreground.is_none() || foreground != session.shell_pid {
-                return Err(
-                    "Local terminal has a foreground job; return to an empty shell prompt".into(),
-                );
-            }
-        }
-        Ok(())
+        check_local_foreground(session)
     }
 
     /// Subscribe before sending an action. Lagged output is an explicit error:
@@ -1081,8 +1213,14 @@ mod tests {
             "\x1b[?1;1R",
             "\x1b[I",
             "\x1b[O",
+            "\x1b[0n",
+            "\x1b[?62;1;2;6;7;8c",
+            "\x1b[>1;10;0c",
+            "\x1b]10;rgb:ffff/ffff/ffff\x07",
+            "\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\",
+            "\x1b[I\x1b[24;80R\x1b[0n\x1b[?62;1c\x1b]11;rgb:0000/0000/0000\x07",
         ] {
-            assert!(is_terminal_protocol_report(data));
+            assert!(is_terminal_protocol_report(data), "{data:?}");
         }
         for data in [
             "",
@@ -1096,8 +1234,13 @@ mod tests {
             "\x1b[A",
             "\x1b[1;1Rcommand",
             "\x1b[1;2;3R",
+            "\x1b[?c",
+            "\x1b[?;c",
+            "\x1b]11;rgb:\x07",
+            "\x1b]11;rgb:1234;rm\x07",
+            "\x1b]11;rgb:1234/5678\x07ls\r",
         ] {
-            assert!(!is_terminal_protocol_report(data));
+            assert!(!is_terminal_protocol_report(data), "{data:?}");
         }
     }
 
@@ -1279,6 +1422,7 @@ mod tests {
                 host_id: None,
                 shell_pid: shell.process_id(),
                 alive: Arc::new(AtomicBool::new(true)),
+                ready: Arc::new(AtomicBool::new(true)),
                 owner: SessionOwner::Main,
                 output,
             },
@@ -1560,6 +1704,7 @@ mod tests {
                 host_id: None,
                 shell_pid: child.process_id(),
                 alive: Arc::new(AtomicBool::new(true)),
+                ready: Arc::new(AtomicBool::new(true)),
                 owner: SessionOwner::Main,
                 output,
             },
@@ -1746,6 +1891,7 @@ mod tests {
                 host_id: Some("fixture-server".into()),
                 shell_pid: child.process_id(),
                 alive: Arc::new(AtomicBool::new(true)),
+                ready: Arc::new(AtomicBool::new(true)),
                 owner: SessionOwner::Main,
                 output,
             },
@@ -1914,6 +2060,7 @@ mod tests {
                 host_id: None,
                 shell_pid: Some(pid),
                 alive: Arc::new(AtomicBool::new(true)),
+                ready: Arc::new(AtomicBool::new(true)),
                 owner: SessionOwner::Main,
                 output: tokio::sync::broadcast::channel(64).0,
             },
@@ -1992,6 +2139,7 @@ mod tests {
                 host_id: None,
                 shell_pid: None,
                 alive: Arc::new(AtomicBool::new(true)),
+                ready: Arc::new(AtomicBool::new(true)),
                 owner: SessionOwner::Main,
                 output: tokio::sync::broadcast::channel(64).0,
             },

@@ -1,7 +1,7 @@
 //! Shared Homai contracts. Credentials and conversation output do not belong in memory.
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum HomaiProvider {
     Codex,
@@ -55,7 +55,10 @@ mod tests {
         assert!(PermissionMode::Supervised.requires_approval());
         assert!(PermissionMode::FullAccess.allows_actions());
         assert!(!PermissionMode::FullAccess.requires_approval());
-        assert_eq!(serde_json::to_string(&PermissionMode::ChatOnly).unwrap(), "\"chatOnly\"");
+        assert_eq!(
+            serde_json::to_string(&PermissionMode::ChatOnly).unwrap(),
+            "\"chatOnly\""
+        );
         for removed in ["auto", "autoAcceptEdits"] {
             assert!(serde_json::from_value::<PermissionMode>(serde_json::json!(removed)).is_err());
         }
@@ -155,7 +158,12 @@ pub struct CompatibleApiConfig {
 }
 
 fn all_providers() -> Vec<HomaiProvider> {
-    vec![HomaiProvider::OpenAiCompatible, HomaiProvider::Codex, HomaiProvider::Claude, HomaiProvider::KiroCli]
+    vec![
+        HomaiProvider::OpenAiCompatible,
+        HomaiProvider::Codex,
+        HomaiProvider::Claude,
+        HomaiProvider::KiroCli,
+    ]
 }
 
 impl Default for CompatibleApiConfig {
@@ -172,25 +180,39 @@ impl Default for CompatibleApiConfig {
 impl CompatibleApiConfig {
     pub fn configured_models(&self) -> Vec<String> {
         self.models.clone().unwrap_or_else(|| {
-            if self.model.is_empty() { vec![] } else { vec![self.model.clone()] }
+            if self.model.is_empty() {
+                vec![]
+            } else {
+                vec![self.model.clone()]
+            }
         })
     }
 
     pub fn normalized(mut self) -> Result<Self, String> {
         let mut models = Vec::new();
         let configured = self.configured_models();
-        if configured.len() > 2000 { return Err("Too many selected API models".into()); }
+        if configured.len() > 2000 {
+            return Err("Too many selected API models".into());
+        }
         for id in configured {
-            if id.trim().is_empty() || id.len() > 256 || id.starts_with('-') || id.chars().any(char::is_control) {
+            if id.trim().is_empty()
+                || id.len() > 256
+                || id.starts_with('-')
+                || id.chars().any(char::is_control)
+            {
                 return Err("Invalid selected API model ID".into());
             }
-            if !models.contains(&id) { models.push(id); }
+            if !models.contains(&id) {
+                models.push(id);
+            }
         }
         self.model = models.first().cloned().unwrap_or_default();
         self.models = Some(models);
         let mut providers = Vec::new();
         for provider in self.enabled_providers {
-            if !providers.contains(&provider) { providers.push(provider); }
+            if !providers.contains(&provider) {
+                providers.push(provider);
+            }
         }
         self.enabled_providers = providers;
         Ok(self)
@@ -206,7 +228,9 @@ impl CompatibleApiConfig {
     pub fn resolve_model(&self, selected: Option<&str>) -> Result<String, String> {
         let models = self.configured_models();
         let default = models.first().ok_or("Select API models in Settings → AI")?;
-        let selected = selected.filter(|value| !value.trim().is_empty()).unwrap_or(default);
+        let selected = selected
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(default);
         if !models.iter().any(|id| id == selected) {
             return Err("API model is not enabled in Settings → AI".into());
         }
@@ -290,7 +314,9 @@ mod provider_selection_tests {
 
     #[test]
     fn legacy_configuration_keeps_only_its_selected_model() {
-        let config: CompatibleApiConfig = serde_json::from_str(r#"{"baseUrl":"https://example.com/v1","model":"legacy"}"#).unwrap();
+        let config: CompatibleApiConfig =
+            serde_json::from_str(r#"{"baseUrl":"https://example.com/v1","model":"legacy"}"#)
+                .unwrap();
         let config = config.normalized().unwrap();
         assert_eq!(config.configured_models(), vec!["legacy"]);
         assert_eq!(config.enabled_providers.len(), 4);
@@ -302,39 +328,67 @@ mod provider_selection_tests {
             model: "stale".into(),
             models: Some(vec!["second".into(), "first".into(), "second".into()]),
             ..Default::default()
-        }.normalized().unwrap();
+        }
+        .normalized()
+        .unwrap();
         assert_eq!(config.configured_models(), vec!["second", "first"]);
         assert_eq!(config.model, "second");
         assert_eq!(config.resolve_model(None).unwrap(), "second");
         assert_eq!(config.resolve_model(Some("first")).unwrap(), "first");
         assert!(config.resolve_model(Some("hidden-model")).is_err());
-        let reordered = CompatibleApiConfig { models: Some(vec!["first".into(), "second".into()]), ..config }.normalized().unwrap();
+        let reordered = CompatibleApiConfig {
+            models: Some(vec!["first".into(), "second".into()]),
+            ..config
+        }
+        .normalized()
+        .unwrap();
         assert_eq!(reordered.resolve_model(None).unwrap(), "first");
     }
 
     #[test]
     fn clearing_models_or_disabling_every_provider_stays_empty_after_reload() {
         let config = CompatibleApiConfig {
-            model: "old-model".into(), models: Some(vec![]), enabled_providers: vec![],
+            model: "old-model".into(),
+            models: Some(vec![]),
+            enabled_providers: vec![],
             ..Default::default()
-        }.normalized().unwrap();
-        let restored: CompatibleApiConfig = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        }
+        .normalized()
+        .unwrap();
+        let restored: CompatibleApiConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(restored.model, "");
         assert!(restored.configured_models().is_empty());
         assert!(restored.resolve_model(None).is_err());
-        for provider in all_providers() { assert!(restored.ensure_provider_enabled(provider).is_err()); }
+        for provider in all_providers() {
+            assert!(restored.ensure_provider_enabled(provider).is_err());
+        }
     }
 
     #[test]
     fn providers_can_be_disabled_independently_and_bad_model_ids_are_rejected() {
         for disabled in all_providers() {
-            let config = CompatibleApiConfig { enabled_providers: all_providers().into_iter().filter(|provider| *provider != disabled).collect(), ..Default::default() };
+            let config = CompatibleApiConfig {
+                enabled_providers: all_providers()
+                    .into_iter()
+                    .filter(|provider| *provider != disabled)
+                    .collect(),
+                ..Default::default()
+            };
             for provider in all_providers() {
-                assert_eq!(config.ensure_provider_enabled(provider).is_ok(), provider != disabled);
+                assert_eq!(
+                    config.ensure_provider_enabled(provider).is_ok(),
+                    provider != disabled
+                );
             }
         }
         for id in ["", "bad\nmodel", "-model"] {
-            assert!(CompatibleApiConfig { models: Some(vec![id.into()]), ..Default::default() }.normalized().is_err());
+            assert!(CompatibleApiConfig {
+                models: Some(vec![id.into()]),
+                ..Default::default()
+            }
+            .normalized()
+            .is_err());
         }
     }
 }

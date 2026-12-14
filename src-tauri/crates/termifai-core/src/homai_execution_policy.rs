@@ -30,100 +30,324 @@ pub fn explanation(
     Ok(info)
 }
 pub fn validate_step(action: &ProposedAction) -> Result<(), String> {
-    let ProposedAction::Command { command } = action else {
+    match action {
+        ProposedAction::TerminalInput { purpose, command } => {
+            if matches!(
+                purpose.as_str(),
+                "command_authentication" | "interactive_session"
+            ) {
+                let cmd = command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .ok_or("terminal_input requires a command for this purpose")?;
+                if cmd.len() > 4096 || cmd.contains(['\0', '\n', '\r']) {
+                    return Err("terminal_input command must be a valid single line".into());
+                }
+                shell_words::split(cmd).map_err(|_| "Unclosed quotes in command")?;
+            }
+            Ok(())
+        }
+        ProposedAction::Command { command } => validate_command_step(command),
+        _ => Ok(()),
+    }
+}
+
+fn split_shell_segments(command: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let bytes = command.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && quote != Some(b'\'') {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if quote == Some(b) {
+            quote = None;
+            i += 1;
+            continue;
+        }
+        if quote.is_none() && matches!(b, b'\'' | b'"') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if quote.is_none() {
+            let sep_len = match b {
+                b';' | b'\n' | b'\r' => Some(1),
+                b'|' => Some(if bytes.get(i + 1) == Some(&b'|') {
+                    2
+                } else {
+                    1
+                }),
+                b'&' => {
+                    let prev_gt = i > 0 && bytes[i - 1] == b'>';
+                    let next_gt = bytes.get(i + 1) == Some(&b'>');
+                    if prev_gt || next_gt {
+                        None
+                    } else if bytes.get(i + 1) == Some(&b'&') {
+                        Some(2)
+                    } else {
+                        Some(1)
+                    }
+                }
+                _ => None,
+            };
+            if let Some(len) = sep_len {
+                let seg = command[start..i].trim();
+                if !seg.is_empty() {
+                    segments.push(seg);
+                }
+                i += len;
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let tail = command[start..].trim();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+    segments
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn ssh_has_safe_batch_flag(executable: &str, args: &[&str]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            break;
+        }
+        if matches!(executable, "ssh" | "scp" | "sftp") {
+            if matches!(arg, "-V" | "-G") {
+                return true;
+            }
+            if arg == "-S" || (arg.starts_with("-S") && arg.len() > 2) {
+                return true;
+            }
+            if arg == "-O" || (arg.starts_with("-O") && arg.len() > 2) {
+                return true;
+            }
+            if matches!(executable, "scp" | "sftp") && arg == "-B" {
+                return true;
+            }
+            if arg == "-o" {
+                if let Some(opt) = args.get(i + 1) {
+                    let norm: String = opt
+                        .to_ascii_lowercase()
+                        .chars()
+                        .filter(|c| !matches!(c, '=' | ' ' | '\t'))
+                        .collect();
+                    if norm == "batchmodeyes" {
+                        return true;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(rest) = arg.strip_prefix("-o") {
+                if !rest.is_empty() {
+                    let norm: String = rest
+                        .to_ascii_lowercase()
+                        .chars()
+                        .filter(|c| !matches!(c, '=' | ' ' | '\t'))
+                        .collect();
+                    if norm == "batchmodeyes" {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn validate_segment_words(words: &[&str]) -> Result<(), String> {
+    let mut idx = 0usize;
+    while idx < words.len() {
+        if is_env_assignment(words[idx]) {
+            idx += 1;
+            continue;
+        }
+        let executable = words[idx].rsplit('/').next().unwrap_or(words[idx]);
+        match executable {
+            "command" | "exec" | "nohup" | "time" => {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') && words[idx] != "--" {
+                    idx += 1;
+                }
+                if idx < words.len() && words[idx] == "--" {
+                    idx += 1;
+                }
+                continue;
+            }
+            "env" => {
+                idx += 1;
+                while idx < words.len() {
+                    let arg = words[idx];
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-u" | "-C" | "--unset" | "--chdir") {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') || is_env_assignment(arg) {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                continue;
+            }
+            "nice" => {
+                idx += 1;
+                if idx < words.len() && words[idx] == "-n" {
+                    idx += 2;
+                } else if idx < words.len() && words[idx].starts_with('-') {
+                    idx += 1;
+                }
+                continue;
+            }
+            "timeout" => {
+                idx += 1;
+                while idx < words.len() && words[idx].starts_with('-') {
+                    let take_two = matches!(words[idx], "-s" | "-k" | "--signal" | "--kill-after");
+                    idx += if take_two { 2 } else { 1 };
+                }
+                // Consume duration positional argument.
+                if idx < words.len() {
+                    idx += 1;
+                }
+                continue;
+            }
+            "sudo" => {
+                let mut options = Vec::new();
+                let mut inner = idx + 1;
+                while inner < words.len() {
+                    let w = words[inner];
+                    if w == "--" {
+                        inner += 1;
+                        break;
+                    }
+                    if !w.starts_with('-') {
+                        break;
+                    }
+                    options.push(w);
+                    let takes_value = matches!(
+                        w,
+                        "-u" | "-g" | "-h" | "-p" | "-C" | "-D" | "-R" | "-T" | "-r" | "-t" | "-U"
+                    );
+                    inner += if takes_value { 2 } else { 1 };
+                }
+                if !options
+                    .iter()
+                    .any(|option| *option == "-n" || *option == "--non-interactive")
+                    || options.iter().any(|o| {
+                        o.contains('S') || *o == "--stdin" || *o == "-A" || *o == "--askpass"
+                    })
+                {
+                    return Err("Captured commands require sudo -n. Use terminal_input for sudo authentication; never send passwords in commands".into());
+                }
+                idx = inner;
+                continue;
+            }
+            _ => break,
+        }
+    }
+
+    let Some(&cmd_word) = words.get(idx) else {
         return Ok(());
     };
-    if command.len() > 2048 {
+    let executable = cmd_word.rsplit('/').next().unwrap_or(cmd_word);
+    let args = &words[idx + 1..];
+
+    if matches!(
+        executable,
+        "passwd" | "su" | "nano" | "vim" | "vi" | "sudoedit"
+    ) {
+        return Err("Use terminal_input for password entry, or write_file for noninteractive edits; do not open an interactive program in a captured step".into());
+    }
+    if executable == "ssh-copy-id" {
+        return Err("Captured terminal_command cannot prompt for passwords with ssh-copy-id. Use terminal_input with purpose='command_authentication' so the human can enter the password in the terminal".into());
+    }
+    if matches!(executable, "ssh" | "scp" | "sftp") && !ssh_has_safe_batch_flag(executable, args) {
+        return Err("Captured terminal_command cannot prompt for SSH passwords. Add -o BatchMode=yes for noninteractive key checks, or use terminal_input (purpose='command_authentication' or 'interactive_session') so the human can enter the password in the terminal".into());
+    }
+    Ok(())
+}
+
+fn validate_command_step(command: &str) -> Result<(), String> {
+    if command.len() > 4096 || command.lines().count() > 24 {
         return Err(
             "Split the task into short observable commands; do not generate a long script".into(),
         );
     }
-    let mut quote = None;
-    let mut escaped = false;
-    let chars: Vec<char> = command.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if c == '\\' && quote != Some('\'') {
-            escaped = true;
-            continue;
-        }
-        if quote == Some(c) {
-            quote = None;
-            continue;
-        }
-        if quote.is_none() && matches!(c, '\'' | '"') {
-            quote = Some(c);
-            continue;
-        }
-        if quote != Some('\'') && (c == '`' || (c == '$' && chars.get(i + 1) == Some(&'('))) {
-            return Err("Use separate observable steps instead of command substitution".into());
-        }
-        if quote.is_none()
-            && (matches!(c, ';' | '\n' | '\r')
-                || (c == '&' && (i == 0 || chars[i - 1] != '>'))
-                || (c == '|' && chars.get(i + 1) == Some(&'|'))
-                || (c == '<' && chars.get(i + 1) == Some(&'<')))
-        {
-            return Err("Use one command or a short pipeline per step; wait for its result before continuing".into());
-        }
-    }
-    // Block interactive credential prompts in captured model commands. A dedicated
-    // human-only handoff is used for authentication and password changes instead.
-    let parsed = shell_words::split(command).map_err(|_| "Unclosed quotes in command")?;
-    let words: Vec<&str> = parsed.iter().map(String::as_str).collect();
-    for (index, word) in words.iter().enumerate() {
-        let executable = word.rsplit('/').next().unwrap_or(word);
-        if executable == "sudo" {
-            let options: Vec<_> = words[index + 1..]
-                .iter()
-                .take_while(|w| w.starts_with('-'))
-                .copied()
-                .collect();
-            if !options
-                .iter()
-                .any(|option| *option == "-n" || *option == "--non-interactive")
-                || options
-                    .iter()
-                    .any(|o| o.contains('S') || *o == "--stdin" || *o == "-A" || *o == "--askpass")
-            {
-                return Err("Captured commands require sudo -n. Use terminal_input for sudo authentication; never send passwords in commands".into());
-            }
-        }
-        if matches!(
-            executable,
-            "passwd" | "su" | "nano" | "vim" | "vi" | "sudoedit"
-        ) {
-            return Err("Use terminal_input for password entry, or write_file for noninteractive edits; do not open an interactive program in a captured step".into());
-        }
-        if matches!(executable, "eval" | "base64")
-            || executable.ends_with(".sh")
-            || (matches!(
-                executable,
-                "sh" | "bash" | "python" | "python3" | "perl" | "node"
-            ) && words
-                .get(index + 1)
-                .is_some_and(|w| matches!(*w, "-c" | "-e")))
-        {
-            return Err("Do not hide multi-step work in an interpreter or encoded script".into());
-        }
+    shell_words::split(command).map_err(|_| "Unclosed quotes in command")?;
+    for segment in split_shell_segments(command) {
+        let parsed = shell_words::split(segment).map_err(|_| "Unclosed quotes in command")?;
+        let words: Vec<&str> = parsed.iter().map(String::as_str).collect();
+        validate_segment_words(&words)?;
     }
     Ok(())
 }
 /// Conservative confirmation for recognizable access/authentication changes;
 /// arbitrary shell commands cannot be completely classified by string matching.
 pub fn access_risk(action: &ProposedAction) -> Option<&'static str> {
-    if matches!(action, ProposedAction::TerminalInput { purpose } if purpose == "root_password") {
-        return Some("Changing the root password changes administrative access. Only the human may enter the new password in the terminal.");
+    if let ProposedAction::TerminalInput { purpose, .. } = action {
+        if purpose == "root_password" {
+            return Some("Changing the root password changes administrative access. Only the human may enter the new password in the terminal.");
+        }
+        if matches!(
+            purpose.as_str(),
+            "command_authentication" | "interactive_session"
+        ) {
+            return Some(
+                "Review the exact interactive command before entering credentials in the terminal.",
+            );
+        }
+        return None;
     }
     let text = match action {
         ProposedAction::Command { command } => command.to_lowercase(),
         ProposedAction::FileEdit { path, content } => format!("{path}\n{content}").to_lowercase(),
         _ => return None,
     };
-    let words = shell_words::split(&text).unwrap_or_default();
+    let normalized: String = text
+        .chars()
+        .map(|c| {
+            if matches!(c, ';' | '&' | '|' | '\n' | '\r') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let words = shell_words::split(&normalized)
+        .unwrap_or_else(|_| normalized.split_whitespace().map(str::to_string).collect());
     if words.iter().any(|word| {
         matches!(
             word.rsplit('/').next().unwrap_or(word),
@@ -204,21 +428,28 @@ mod tests {
         }
     }
     #[test]
-    fn short_steps_reject_batches_and_interactive_sudo() {
+    fn validates_compound_steps_while_blocking_interactive_and_unbounded_prompts() {
         for cmd in [
             "sudo sshd -t",
-            "id; uname -s",
-            "id && whoami",
-            "sh -c 'uname; id'",
+            "cd /etc && sudo sshd -t",
             "sudo -S id",
             "sudo -n passwd root",
-            "echo $(id)",
+            "vim /etc/hosts",
+            "ssh user77@2.188.243.250",
+            "ssh-copy-id user77@2.188.243.250",
         ] {
             assert!(validate_step(&command(cmd)).is_err(), "{cmd}");
         }
         for cmd in [
             "sudo -n /usr/sbin/sshd -t",
             "sudo -n /usr/sbin/sshd -T | grep permitrootlogin",
+            "sudo -n systemctl reload ssh",
+            "id; uname -s",
+            "id && whoami",
+            "sh -c 'uname; id'",
+            "echo $(id)",
+            "ssh -i ~/.ssh/id_ed25519 -o BatchMode=yes user77@2.188.243.250 'echo OK'",
+            "ssh -S /tmp/homai-ssh-sock user77@2.188.243.250 'uname -a'",
             "printf '%s' 'one; two'",
             "cat /etc/os-release",
         ] {
@@ -230,6 +461,17 @@ mod tests {
         assert!(
             access_risk(&command("sudo -n tee /etc/ssh/sshd_config.d/00-local.conf")).is_some()
         );
+        assert!(access_risk(&command("cd /tmp && rm target")).is_some());
+        assert!(access_risk(&ProposedAction::TerminalInput {
+            purpose: "command_authentication".into(),
+            command: Some("ssh-copy-id user@host".into()),
+        })
+        .is_some());
+        assert!(access_risk(&ProposedAction::TerminalInput {
+            purpose: "interactive_session".into(),
+            command: Some("ssh user@host".into()),
+        })
+        .is_some());
         assert!(access_risk(&command(
             "sudo -n cat /etc/ssh/sshd_config.d/50-cloud-init.conf"
         ))
@@ -248,7 +490,17 @@ pub struct AccessWorkflow {
 impl AccessWorkflow {
     pub fn before(&mut self, action: &ProposedAction) -> Result<(), String> {
         if let ProposedAction::Command { command } = action {
-            let words = shell_words::split(command).unwrap_or_default();
+            let normalized: String = command
+                .chars()
+                .map(|c| {
+                    if matches!(c, ';' | '&' | '|' | '\n' | '\r') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let words = shell_words::split(&normalized).unwrap_or_default();
             let service = words.iter().any(|word| {
                 matches!(
                     word.as_str(),

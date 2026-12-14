@@ -15,6 +15,20 @@ pub fn command(program: impl AsRef<OsStr>) -> tokio::process::Command {
     )
 }
 
+fn append_versioned_bins(root: &Path, bin_subpath: &str, append: &mut impl FnMut(PathBuf)) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut dirs: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .collect();
+    dirs.sort_by_key(|entry| std::cmp::Reverse(entry.file_name()));
+    for entry in dirs {
+        append(entry.path().join(bin_subpath));
+    }
+}
+
 fn command_with_path(
     program: impl AsRef<OsStr>,
     inherited: Option<&OsStr>,
@@ -31,9 +45,32 @@ fn command_with_path(
         }
     };
     if let Some(home) = home {
-        for suffix in [".local/bin", ".bun/bin", ".npm-global/bin", ".cargo/bin"] {
+        for suffix in [
+            "Library/pnpm/bin",
+            "Library/pnpm",
+            ".local/share/pnpm",
+            ".volta/bin",
+            ".local/share/mise/shims",
+            ".asdf/shims",
+            ".local/bin",
+            ".bun/bin",
+            ".npm-global/bin",
+            ".yarn/bin",
+            ".cargo/bin",
+        ] {
             append(home.join(suffix));
         }
+        append_versioned_bins(&home.join(".nvm/versions/node"), "bin", &mut append);
+        append_versioned_bins(
+            &home.join(".local/share/fnm/node-versions"),
+            "installation/bin",
+            &mut append,
+        );
+        append_versioned_bins(
+            &home.join("Library/Application Support/fnm/node-versions"),
+            "installation/bin",
+            &mut append,
+        );
         #[cfg(windows)]
         for suffix in [
             "AppData/Roaming/npm",
@@ -43,7 +80,16 @@ fn command_with_path(
         }
     }
     #[cfg(unix)]
-    for path in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+    for path in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ] {
         append(PathBuf::from(path));
     }
     let mut command = tokio::process::Command::new(program);
@@ -118,5 +164,40 @@ mod tests {
             1
         );
         assert_eq!(std::env::var_os("PATH"), before);
+    }
+
+    #[tokio::test]
+    async fn gui_path_finds_pnpm_and_versioned_nvm_executables() {
+        let root = std::env::temp_dir().join(format!("homai-cli-nvm-{}", uuid::Uuid::new_v4()));
+        let pnpm_bin = root.join("Library/pnpm/bin");
+        let nvm_old = root.join(".nvm/versions/node/v20.11.0/bin");
+        let nvm_new = root.join(".nvm/versions/node/v22.1.0/bin");
+        std::fs::create_dir_all(&pnpm_bin).unwrap();
+        std::fs::create_dir_all(&nvm_old).unwrap();
+        std::fs::create_dir_all(&nvm_new).unwrap();
+        for (dir, name, body) in [
+            (&nvm_old, "homai-node-runtime", "#!/bin/sh\nprintf 'v20'\n"),
+            (&nvm_new, "homai-node-runtime", "#!/bin/sh\nprintf 'v22'\n"),
+            (
+                &pnpm_bin,
+                "homai-pnpm-cli",
+                "#!/usr/bin/env homai-node-runtime\n",
+            ),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let output = command_with_path(
+            "homai-pnpm-cli",
+            Some(OsStr::new("/usr/bin:/bin")),
+            Some(&root),
+        )
+        .output()
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"v22");
     }
 }

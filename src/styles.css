@@ -451,7 +451,7 @@ html:not(.user-is-tabbing) :focus-visible {
 .homai-message blockquote { border-inline-start: 2px solid var(--border); padding-inline-start: .8em; color: var(--muted-foreground); }
 .homai-message table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
 .homai-message th, .homai-message td { border: 1px solid var(--border); padding: .4em .6em; }
-.homai-message :not(pre) > code { display: inline-block; max-width: 100%; overflow-wrap: anywhere; border-radius: .25em; background: var(--muted); padding-inline: .25em; }
+.homai-message :not(pre) > code { overflow-wrap: anywhere; border-radius: .25em; background: var(--muted); padding-inline: .25em; }
 
 .homai-message, .homai-message * { user-select: text; -webkit-user-select: text; }
 .homai-message button { user-select: none; -webkit-user-select: none; }
@@ -466,6 +466,29 @@ html:not(.user-is-tabbing) :focus-visible {
 .homai-toggle:hover .homai-star-b { animation-delay: -.8s; }
 .homai-tabs-viewport { scrollbar-width: none; }
 .homai-tabs-viewport::-webkit-scrollbar { display: none; }
+.homai-transcript {
+  overscroll-behavior-x: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.homai-transcript::-webkit-scrollbar {
+  width: 6px;
+  height: 0px;
+}
+.homai-transcript::-webkit-scrollbar:horizontal {
+  display: none;
+  height: 0px;
+}
+.homai-transcript::-webkit-scrollbar-track {
+  background: transparent;
+}
+.homai-transcript::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 9999px;
+}
+.homai-transcript::-webkit-scrollbar-thumb:hover {
+  background: var(--muted-foreground);
+}
 @media (prefers-reduced-motion: reduce) {
   .homai-toggle:hover .homai-animated-icon * { animation: none !important; }
 }

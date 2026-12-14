@@ -174,18 +174,11 @@ fn parse_output(bytes: &[u8]) -> Result<ChatMessage, String> {
         }
     }
     let answer = answer.ok_or("Codex returned no assistant response")?;
-    let answer = answer
-        .trim()
-        .strip_prefix("```json")
-        .and_then(|text| text.strip_suffix("```"))
-        .unwrap_or(&answer)
-        .trim();
-    let message: ChatMessage =
-        serde_json::from_str(answer).map_err(|_| "Codex returned invalid structured response")?;
-    if message.role != "assistant" {
-        return Err("Unexpected Codex response role".into());
-    }
-    Ok(message)
+    crate::homai_stream::parse_structured_assistant(
+        &answer,
+        "Codex returned invalid structured response",
+        "Unexpected Codex response role",
+    )
 }
 
 #[cfg(test)]
@@ -402,7 +395,7 @@ pub async fn complete_streaming(
                 process.send(json!({"id":2,"method":"thread/start","params":{"cwd":workspace.0,"model":model.or(configured.as_deref()),"ephemeral":true,"sandbox":"read-only","approvalPolicy":"on-request","baseInstructions":instructions,"config":{"web_search":"disabled","project_doc_max_bytes":0,"features.skip_host_skill_discovery":true}}})).await?;
             } else if event["id"] == 2 {
                 let thread = event["result"]["thread"]["id"].as_str().ok_or("Codex returned no thread ID")?;
-                process.send(json!({"id":3,"method":"turn/start","params":{"threadId":thread,"input":[{"type":"text","text":prompt}]}})).await?;
+                process.send(json!({"id":3,"method":"turn/start","params":{"threadId":thread,"input":[{"type":"text","text":prompt}],"outputSchema":crate::homai_stream::assistant_response_schema()}})).await?;
             } else if event["method"] == "item/agentMessage/delta" {
                 if let Some(delta) = event["params"]["delta"].as_str() {
                     if answer.len().saturating_add(delta.len()) > 2 * 1024 * 1024 { return Err("Codex response exceeds size limit".into()); }

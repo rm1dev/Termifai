@@ -121,7 +121,15 @@ pub async fn discover(provider: HomaiProvider) -> Result<Vec<Model>, String> {
                 if let Some(cursor) = event["result"]["nextCursor"].as_str().filter(|_| collected.len() < 2000) {
                     process.send(json!({"id":2,"method":"model/list","params":{"limit":100,"includeHidden":false,"cursor":cursor}})).await?;
                 } else { return catalog(&Value::Array(collected), provider); }
-            } else if event.get("method").is_some() && event.get("id").is_some() { return Err("Unexpected CLI request during model discovery".into()); }
+            } else if event.get("method").is_some() && event.get("id").is_some() {
+                process
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "id": event["id"],
+                        "error": {"code": -32601, "message": "Method unavailable during model discovery"}
+                    }))
+                    .await?;
+            }
         }
     }).await.map_err(|_| "CLI model discovery timed out".to_string())?;
     process.stop().await;

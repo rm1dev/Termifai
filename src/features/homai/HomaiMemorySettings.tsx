@@ -12,13 +12,17 @@ export function HomaiMemorySettings() {
   const [editing, setEditing] = useState<string>();
   const [hostId, setHostId] = useState("");
   const [hosts, setHosts] = useState<Host[]>([]);
-  useEffect(() => { let current = true; void listHosts().then(value => { if (current) setHosts(value.hosts); }).catch(() => {}); return () => { current = false; }; }, []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
     let current = true;
-    listHomaiMemories().then(value => { if (current) setItems(value); }).catch(err => { if (current) setError(String(err)); });
-    return () => { current = false; };
+    const refresh = () => {
+      void listHosts().then(value => { if (current) setHosts(value.hosts); }).catch(() => {});
+      void listHomaiMemories().then(value => { if (current) setItems(value); }).catch(err => { if (current) setError(String(err)); });
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => { current = false; window.removeEventListener("focus", refresh); };
   }, []);
   async function save() {
     setBusy(true); setError("");

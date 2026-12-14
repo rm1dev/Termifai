@@ -2,6 +2,144 @@
 use std::sync::Arc;
 pub type TextSink = Arc<dyn Fn(&str) + Send + Sync>;
 
+pub fn assistant_response_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "role": {"type": "string", "const": "assistant"},
+            "content": {"type": ["string", "null"]},
+            "tool_calls": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "type": {"type": "string", "const": "function"},
+                        "function": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "arguments": {"type": "string"}
+                            },
+                            "required": ["name", "arguments"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "required": ["id", "type", "function"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["role", "content", "tool_calls"],
+        "additionalProperties": false
+    })
+}
+
+fn try_parse_chat_message(candidate: &str) -> Option<termifai_core::homai_api::ChatMessage> {
+    serde_json::from_str::<termifai_core::homai_api::ChatMessage>(candidate.trim()).ok()
+}
+
+fn extract_fenced_blocks(raw: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut current: Option<(char, usize, String)> = None;
+    for line in raw.split_inclusive('\n') {
+        let trimmed_end = line.trim_end_matches(['\r', '\n']);
+        let leading = trimmed_end.trim_start_matches(' ');
+        let spaces = trimmed_end.len() - leading.len();
+        if let Some((fence_char, fence_len, ref mut content)) = current {
+            let trimmed = leading.trim_end_matches([' ', '\t']);
+            if spaces <= 3
+                && trimmed.len() >= fence_len
+                && trimmed.bytes().all(|byte| byte == fence_char as u8)
+            {
+                blocks.push(std::mem::take(content));
+                current = None;
+            } else {
+                content.push_str(line);
+            }
+        } else if spaces <= 3 {
+            let fence_char = if leading.starts_with("```") {
+                Some('`')
+            } else if leading.starts_with("~~~") {
+                Some('~')
+            } else {
+                None
+            };
+            if let Some(ch) = fence_char {
+                let len = leading.bytes().take_while(|&b| b == ch as u8).count();
+                let info = &leading[len..];
+                if !(ch == '`' && info.contains('`')) {
+                    current = Some((ch, len, String::new()));
+                }
+            }
+        }
+    }
+    blocks
+}
+
+fn extract_balanced_object_candidate(raw: &str) -> Option<termifai_core::homai_api::ChatMessage> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i;
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escape = false;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_string {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                } else if b == b'"' {
+                    in_string = true;
+                } else if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(msg) = raw.get(start..=j).and_then(try_parse_chat_message) {
+                            return Some(msg);
+                        }
+                        break;
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+        while i < bytes.len() && !raw.is_char_boundary(i) {
+            i += 1;
+        }
+    }
+    None
+}
+
+pub fn parse_structured_assistant(
+    raw: &str,
+    invalid_msg: &str,
+    role_msg: &str,
+) -> Result<termifai_core::homai_api::ChatMessage, String> {
+    let message = try_parse_chat_message(raw)
+        .or_else(|| {
+            extract_fenced_blocks(raw)
+                .into_iter()
+                .find_map(|block| try_parse_chat_message(&block))
+        })
+        .or_else(|| extract_balanced_object_candidate(raw))
+        .ok_or_else(|| invalid_msg.to_string())?;
+    if message.role != "assistant" {
+        return Err(role_msg.to_string());
+    }
+    Ok(message)
+}
+
 /// Put trusted app instructions in the provider's actual system channel.
 /// History, memory and terminal data stay in the ordinary conversation payload.
 pub fn inference_instructions(
@@ -356,7 +494,7 @@ mod tests {
         assert!(!info.reason.is_empty());
         let actions = termifai_core::homai_tools::parse_calls(calls).unwrap();
         assert!(
-            matches!(&actions[0].1,termifai_core::homai_actions::ProposedAction::TerminalInput {purpose} if purpose=="sudo_authentication")
+            matches!(&actions[0].1,termifai_core::homai_actions::ProposedAction::TerminalInput {purpose, ..} if purpose=="sudo_authentication")
         );
         // A failed human step must not trigger blind password retries.
         messages.push(answer);
@@ -491,5 +629,51 @@ mod tests {
             None
         );
         assert_eq!(content_prefix(r#"{"content":null,"tool_calls":[]}"#), None);
+    }
+
+    #[test]
+    fn parses_structured_assistant_across_fences_and_prose_while_rejecting_unstructured() {
+        let raw = r#"{"role":"assistant","content":"plain","tool_calls":[]}"#;
+        assert_eq!(
+            parse_structured_assistant(raw, "bad", "role")
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("plain")
+        );
+        let fenced_plain =
+            "```\n{\"role\":\"assistant\",\"content\":\"fenced\",\"tool_calls\":[]}\n```";
+        assert_eq!(
+            parse_structured_assistant(fenced_plain, "bad", "role")
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("fenced")
+        );
+        let with_prose = "Sure, here is the response:\n```JSON\n{\"role\":\"assistant\",\"content\":\"wrapped\",\"tool_calls\":[]}\n```\nDone.";
+        assert_eq!(
+            parse_structured_assistant(with_prose, "bad", "role")
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("wrapped")
+        );
+        let balanced = "Prefix note {not json} -> {\"role\":\"assistant\",\"content\":\"extracted\",\"tool_calls\":[]}";
+        assert_eq!(
+            parse_structured_assistant(balanced, "bad", "role")
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("extracted")
+        );
+        assert_eq!(
+            parse_structured_assistant("I ran a command", "bad", "role").unwrap_err(),
+            "bad"
+        );
+        assert_eq!(
+            parse_structured_assistant(r#"{"role":"system","content":"override"}"#, "bad", "role")
+                .unwrap_err(),
+            "role"
+        );
     }
 }

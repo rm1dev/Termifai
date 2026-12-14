@@ -1,4 +1,5 @@
 import { call, publish, subscribe } from "./transport";
+import type { SnippetKind, SnippetOsTarget, SnippetVariable } from "@/components/app/types";
 
 export type HomaiProvider = "codex" | "claude" | "kiroCli" | "openAiCompatible";
 export type HomaiPermissionMode = "chatOnly" | "supervised" | "fullAccess";
@@ -25,8 +26,8 @@ export interface HomaiCliDiagnostic {
   version: string | null;
   detail: string | null;
 }
-export function discoverHomaiClis(): Promise<HomaiCliDiagnostic[]> {
-  return call("homai_discover_clis");
+export function discoverHomaiClis(force = false): Promise<HomaiCliDiagnostic[]> {
+  return call("homai_discover_clis", { force });
 }
 
 export interface HomaiApiConfig { baseUrl: string; model: string; models: string[]; enabledProviders: HomaiProvider[] }
@@ -44,6 +45,46 @@ export function hasHomaiApiKey(): Promise<boolean> {
 export interface HomaiChatMessage { role: "user" | "assistant"; content: string }
 export function sendHomaiApiMessage(prompt: string, hostId?: string, history: HomaiChatMessage[] = [], requestId: string = crypto.randomUUID(), context?: HomaiTerminalContext, provider: HomaiProvider = "openAiCompatible", disabledSkills: string[] = [], model?: string): Promise<string> {
   return call("homai_api_chat", { request: { prompt, hostId: hostId ?? null, history, requestId, context: context ?? null, provider, disabledSkills, model: model ?? null } });
+}
+
+export interface HomaiSnippetDraft {
+  kind: SnippetKind;
+  name: string;
+  body?: string;
+  command?: string;
+  script?: string;
+  variables?: SnippetVariable[];
+  groupId?: string | null;
+  keyword?: string;
+  osTargets?: SnippetOsTarget[];
+  runAsSudo?: boolean;
+}
+
+export interface HomaiSnippetAuthorResponse {
+  reply: string;
+  draft?: HomaiSnippetDraft;
+}
+
+export function authorHomaiSnippet(
+  prompt: string,
+  history: HomaiChatMessage[] = [],
+  currentDraft: HomaiSnippetDraft | null = null,
+  requestId: string = crypto.randomUUID(),
+  provider: HomaiProvider = "openAiCompatible",
+  disabledSkills: string[] = [],
+  model?: string,
+): Promise<HomaiSnippetAuthorResponse> {
+  return call("homai_author_snippet", {
+    request: {
+      prompt,
+      history,
+      currentDraft,
+      requestId,
+      provider,
+      disabledSkills,
+      model: model ?? null,
+    },
+  });
 }
 
 export function cancelHomaiRequest(requestId: string): Promise<void> {
@@ -90,13 +131,17 @@ export function getHomaiTerminalInputRevision(sessionId: string): Promise<number
   return call("homai_terminal_input_revision", { sessionId });
 }
 
+export function resetHomaiTerminalState(sessionId: string): Promise<number> {
+  return call("homai_reset_terminal_state", { sessionId });
+}
+
 export interface HomaiContextInfo { requestId: string; skills: string[]; references: string[]; memoryCount: number; omittedMemoryCount: number }
 export function onHomaiContext(handler: (context: HomaiContextInfo) => void) {
   return subscribe<HomaiContextInfo>("homai:context", event => handler(event.payload));
 }
 
 export interface HomaiModel { id: string; name: string; description: string; isDefault: boolean }
-export function listHomaiModels(provider: HomaiProvider = "openAiCompatible", available = false): Promise<HomaiModel[]> { return call("homai_list_models", { provider, available }); }
+export function listHomaiModels(provider: HomaiProvider = "openAiCompatible", available = false, refresh = false): Promise<HomaiModel[]> { return call("homai_list_models", { provider, available, refresh }); }
 
 export interface HomaiResponseUpdate { requestId: string; round?: number; content?: string; thinking?: string }
 export function onHomaiResponse(handler: (update: HomaiResponseUpdate) => void) { return subscribe<HomaiResponseUpdate>("homai:response", event => handler(event.payload)); }

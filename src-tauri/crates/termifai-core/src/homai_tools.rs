@@ -9,11 +9,11 @@ pub fn definitions() -> Vec<Value> {
 
 pub fn definitions_for(shell: crate::homai_shell::TerminalShell) -> Result<Vec<Value>, String> {
     let dialect = shell.description()?;
-    let description = format!("Run a command through the bound terminal's {dialect} and return output and exit code. Each call inherits the terminal's current directory and exported environment; directory changes, variables and shell state do not persist between calls. Use one short command or pipeline per call and wait for its result. Use absolute paths when needed; do not batch work into scripts. Captured commands cannot accept passwords: use sudo -n, and terminal_input when authentication is required. Do not assume interactive aliases, functions or profiles exist. Application approval is required according to the selected permission mode.");
+    let description = format!("Run a command through the bound terminal's {dialect} and return output and exit code. Each call inherits the terminal's current directory and exported environment; directory changes, variables and shell state do not persist between calls, so use concise compound commands (e.g. cd dir && cmd) or absolute paths when needed. Keep steps short and observable (do not generate long multi-line scripts). POSIX sh pipelines return only the last stage's exit code, so do not pipe ssh or validation checks into | tail or | head when exit status matters. Captured commands cannot accept passwords: use sudo -n, add -o BatchMode=yes (or -S <socket>) for ssh/scp/sftp, and use terminal_input when password authentication or an interactive session is required. Do not assume interactive aliases, functions or profiles exist. Application approval is required according to the selected permission mode.");
     Ok(vec![
         json!({"type":"function","function":{"name":"terminal_command","description":description,"parameters":{"type":"object","properties":{"command":{"type":"string"},"reason":{"type":"string","description":"Short user-facing explanation in the user language: what this step does and why it is needed"},"risk":{"type":"string","description":"Explain material access/security/data-loss risk; nonempty requires explicit confirmation even in Full access"}},"required":["command","reason"],"additionalProperties":false}}}),
         json!({"type":"function","function":{"name":"write_file","description":"Write exact content to a file on the bound host. Application approval is required according to the selected permission mode.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"reason":{"type":"string"},"risk":{"type":"string"}},"required":["path","content","reason"],"additionalProperties":false}}}),
-        json!({"type":"function","function":{"name":"terminal_input","description":"Let the human enter credentials in the actual bound terminal. Never request a password in chat or send credentials to the model. The app runs only a fixed sudo -v or sudo passwd root command and returns its exit code after the human finishes. Root password changes always require confirmation.","parameters":{"type":"object","properties":{"purpose":{"type":"string","enum":["sudo_authentication","root_password"]},"reason":{"type":"string"},"risk":{"type":"string"}},"required":["purpose","reason"],"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":"terminal_input","description":"Let the human enter credentials or interact directly in the actual bound terminal without sending secrets to the model. Use 'sudo_authentication' (sudo -v), 'root_password' (sudo passwd root), 'command_authentication' with a single-line 'command' (finite password-prompting commands that return to the prompt such as 'ssh -M -S /tmp/homai-ssh-%r@%h:%p -o ControlPersist=15m -fN user@host', 'ssh-copy-id user@host', or 'docker login'), or 'interactive_session' with a single-line 'command' (launches an interactive terminal session such as 'ssh user@host' directly in the bound terminal and hands control to the user). Always requires user review when changing root password or specifying a custom command.","parameters":{"type":"object","properties":{"purpose":{"type":"string","enum":["sudo_authentication","root_password","command_authentication","interactive_session"]},"command":{"type":"string","description":"Single-line interactive command required for command_authentication and interactive_session; omit for sudo_authentication and root_password"},"reason":{"type":"string"},"risk":{"type":"string"}},"required":["purpose","reason"],"additionalProperties":false}}}),
     ])
 }
 
@@ -22,8 +22,10 @@ pub fn definitions_for(shell: crate::homai_shell::TerminalShell) -> Result<Vec<V
 #[allow(dead_code)]
 struct CommandArgs {
     command: String,
-    #[serde(default)] reason: String,
-    #[serde(default)] risk: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    risk: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,16 +33,22 @@ struct CommandArgs {
 struct FileArgs {
     path: String,
     content: String,
-    #[serde(default)] reason: String,
-    #[serde(default)] risk: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    risk: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct InputArgs {
     purpose: String,
-    #[serde(default)] reason: String,
-    #[serde(default)] risk: String,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    risk: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,9 +105,42 @@ pub fn parse_call(value: Value) -> Result<(String, ProposedAction), String> {
             }
         }
         "terminal_input" => {
-            let args: InputArgs = serde_json::from_str(&call.function.arguments).map_err(|_| "Invalid terminal input request")?;
-            if !matches!(args.purpose.as_str(), "sudo_authentication" | "root_password") { return Err("Unsupported terminal input purpose".into()); }
-            ProposedAction::TerminalInput { purpose: args.purpose }
+            let args: InputArgs = serde_json::from_str(&call.function.arguments)
+                .map_err(|_| "Invalid terminal input request")?;
+            match args.purpose.as_str() {
+                "sudo_authentication" | "root_password" => {
+                    if args
+                        .command
+                        .as_deref()
+                        .is_some_and(|cmd| !cmd.trim().is_empty())
+                    {
+                        return Err(
+                            "Fixed sudo/root terminal_input does not accept a custom command"
+                                .into(),
+                        );
+                    }
+                    ProposedAction::TerminalInput {
+                        purpose: args.purpose,
+                        command: None,
+                    }
+                }
+                "command_authentication" | "interactive_session" => {
+                    let cmd = args
+                        .command
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|cmd| !cmd.is_empty())
+                        .ok_or("terminal_input requires a command for this purpose")?;
+                    if cmd.len() > 4096 || cmd.contains(['\0', '\n', '\r']) {
+                        return Err("terminal_input command must be a valid single line".into());
+                    }
+                    ProposedAction::TerminalInput {
+                        purpose: args.purpose,
+                        command: Some(cmd.to_string()),
+                    }
+                }
+                _ => return Err("Unsupported terminal input purpose".into()),
+            }
         }
         _ => return Err("Unsupported Homai tool".into()),
     };
@@ -196,5 +237,65 @@ mod tests {
                 content: "سلام\n".into()
             }
         );
+    }
+
+    #[test]
+    fn terminal_input_validates_purpose_and_command_contract() {
+        let (_, sudo_action) = parse_call(call(
+            "terminal_input",
+            json!({"purpose": "sudo_authentication", "reason": "Authenticate sudo"}),
+        ))
+        .unwrap();
+        assert_eq!(
+            sudo_action,
+            ProposedAction::TerminalInput {
+                purpose: "sudo_authentication".into(),
+                command: None
+            }
+        );
+
+        assert!(parse_call(call(
+            "terminal_input",
+            json!({"purpose": "sudo_authentication", "command": "whoami", "reason": "bad"}),
+        ))
+        .is_err());
+
+        let (_, auth_action) = parse_call(call(
+            "terminal_input",
+            json!({"purpose": "command_authentication", "command": " ssh-copy-id user@host ", "reason": "Copy SSH key"}),
+        ))
+        .unwrap();
+        assert_eq!(
+            auth_action,
+            ProposedAction::TerminalInput {
+                purpose: "command_authentication".into(),
+                command: Some("ssh-copy-id user@host".into())
+            }
+        );
+
+        let (_, session_action) = parse_call(call(
+            "terminal_input",
+            json!({"purpose": "interactive_session", "command": "ssh user@host", "reason": "Open interactive SSH"}),
+        ))
+        .unwrap();
+        assert_eq!(
+            session_action,
+            ProposedAction::TerminalInput {
+                purpose: "interactive_session".into(),
+                command: Some("ssh user@host".into())
+            }
+        );
+
+        assert!(parse_call(call(
+            "terminal_input",
+            json!({"purpose": "interactive_session", "command": "  ", "reason": "empty"}),
+        ))
+        .is_err());
+
+        assert!(parse_call(call(
+            "terminal_input",
+            json!({"purpose": "command_authentication", "command": "ssh a\nid", "reason": "multiline"}),
+        ))
+        .is_err());
     }
 }

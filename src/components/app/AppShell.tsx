@@ -1,5 +1,14 @@
 import { HomaiIcon } from "@/features/homai/HomaiIcon";
 import { HomaiMemoryPanel } from "@/features/homai/HomaiMemoryPanel";
+import {
+  closeHomaiTab,
+  isHomaiTabMounted,
+  isHomaiTabOpen,
+  openHomaiTab,
+  removeHomaiTab,
+  type HomaiTabPanels,
+} from "@/features/homai/panel-tabs";
+import { TabIcon } from "./TabIcon";
 import { useState, useRef, useEffect, useCallback, forwardRef } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { platform } from "@/lib/platform";
@@ -15,8 +24,6 @@ import {
   KeyRound,
   ClipboardList,
   Plus,
-  TerminalSquare,
-  Folder,
   PanelTopClose,
   PanelBottomClose,
   PanelLeftClose,
@@ -25,7 +32,6 @@ import {
   PinOff,
   X,
   LayoutDashboard,
-  LayoutGrid,
   Minus,
   Square,
   Menu,
@@ -110,9 +116,17 @@ export function AppShell({
     { id: "t-term", kind: "terminal", title: "Local Terminal", closable: true },
   ]);
   const [homaiSelections, setHomaiSelections] = useState<Record<string, string>>({});
-  const [homaiMemoryOpen, setHomaiMemoryOpen] = useState(false);
+  const [homaiPanels, setHomaiPanels] = useState<HomaiTabPanels>({});
   const [terminalFocusRequest, setTerminalFocusRequest] = useState(0);
-  const closeHomai = () => { setHomaiMemoryOpen(false); setTerminalFocusRequest(value => value + 1); };
+  const openHomaiForTab = (tabId: string) => {
+    setHomaiPanels((prev) => openHomaiTab(prev, tabId));
+  };
+  const closeHomaiForTab = (tabId: string) => {
+    setHomaiPanels((prev) => closeHomaiTab(prev, tabId));
+    if (tabId === activeTabRef.current) {
+      setTerminalFocusRequest((value) => value + 1);
+    }
+  };
   const [activeTab, setActiveTab] = useState("t-term");
   const [activeSidebar, setActiveSidebar] = useState<SidebarKey>("hosts");
   // Cached vault status; the Hosts view is gated by VaultGate until the vault
@@ -288,6 +302,13 @@ export function AppShell({
 
     const next = curr.filter((t) => t.id !== id);
     setTabs(next);
+    setHomaiSelections((prev) => {
+      if (!(id in prev)) return prev;
+      const updated = { ...prev };
+      delete updated[id];
+      return updated;
+    });
+    setHomaiPanels((prev) => removeHomaiTab(prev, id));
 
     if (id === activeTabRef.current && next.length) {
       const closedIndex = curr.findIndex((t) => t.id === id);
@@ -504,7 +525,7 @@ export function AppShell({
     };
   }, []);
 
-  const tab = tabs.find((t) => t.id === activeTab);
+  const activeHomaiOpen = isHomaiTabOpen(homaiPanels, activeTab);
   const glassClasses = variant === "main" ? "qt-glass" : "";
   const alphaStyle = variant === "main" ? { ["--qt-alpha" as string]: mainWindowOpacity } : {};
 
@@ -518,8 +539,12 @@ export function AppShell({
       <TitleBar
         tabs={tabs}
         activeTab={activeTab}
-        onToggleAi={() => { if (homaiMemoryOpen && tab?.kind === "terminal") closeHomai(); else { if (tab?.kind !== "terminal") { const terminal = tabs.find(item => item.kind === "terminal"); if (terminal) setActiveTab(terminal.id); else newTab("terminal"); } setHomaiMemoryOpen(true); } }}
-        aiOpen={homaiMemoryOpen}
+        homaiPanels={homaiPanels}
+        onToggleAi={() => {
+          if (activeHomaiOpen) closeHomaiForTab(activeTab);
+          else openHomaiForTab(activeTab);
+        }}
+        aiOpen={activeHomaiOpen}
         onSelect={setActiveTab}
         onClose={closeTab}
         onNew={newTab}
@@ -543,9 +568,9 @@ export function AppShell({
               className="min-w-0 flex-1"
             >
               <XTerminal
-                suppressAutoFocus={homaiMemoryOpen}
+                suppressAutoFocus={isHomaiTabOpen(homaiPanels, t.id)}
                 focusRequest={terminalFocusRequest}
-                onAskHomai={text => { setHomaiSelections(value => ({ ...value, [t.id]: text.length > 16384 ? `${text.slice(0, 16384)}\n[Selection truncated to 16384 characters]` : text })); setHomaiMemoryOpen(true); }}
+                onAskHomai={text => { setHomaiSelections(value => ({ ...value, [t.id]: text.length > 16384 ? `${text.slice(0, 16384)}\n[Selection truncated to 16384 characters]` : text })); openHomaiForTab(t.id); }}
                 sessionId={t.sessionId}
                 initialCommand={t.initialCommand}
                 cwd={t.cwd}
@@ -559,7 +584,23 @@ export function AppShell({
                 owner={variant}
                 transparentBackground={variant === "quick-terminal" || (variant === "main" && mainWindowOpacity < 1.0)}
               />
-              <HomaiMemoryPanel isVisible={homaiMemoryOpen && t.id === activeTab} sessionId={t.sessionId} selection={homaiSelections[t.id]} onClearSelection={() => setHomaiSelections(value => ({ ...value, [t.id]: value[t.id] === homaiSelections[t.id] ? "" : value[t.id] }))} hostId={t.hostId} />
+              {isHomaiTabMounted(homaiPanels, t.id) && (
+                <HomaiMemoryPanel
+                  isVisible={isHomaiTabOpen(homaiPanels, t.id) && t.id === activeTab}
+                  sessionId={t.sessionId}
+                  selection={homaiSelections[t.id]}
+                  onClearSelection={() => setHomaiSelections(value => {
+                    if (value[t.id] !== homaiSelections[t.id]) return value;
+                    const updated = { ...value };
+                    delete updated[t.id];
+                    return updated;
+                  })}
+                  hostId={t.hostId}
+                  label={t.connectionTitle || t.title || "Local terminal"}
+                  onClosePanel={() => closeHomaiForTab(t.id)}
+                  onOpenSettings={() => void openSettingsWindow("ai")}
+                />
+              )}
             </div>
           ) : null
         )}
@@ -572,31 +613,42 @@ export function AppShell({
               style={{ display: t.id === activeTab ? "flex" : "none" }}
               className="min-w-0 flex-1"
             >
-            {t.kind === "vaults" && (
-              vaultInfo && !vaultInfo.unlocked ? (
-                <VaultGate
-                  initialized={vaultInfo.initialized}
-                  active={t.id === activeTab}
-                  onUnlocked={() => setVaultInfo({ initialized: true, unlocked: true })}
+              <div className="flex min-h-0 min-w-0 flex-1">
+                {t.kind === "vaults" && (
+                  vaultInfo && !vaultInfo.unlocked ? (
+                    <VaultGate
+                      initialized={vaultInfo.initialized}
+                      active={t.id === activeTab}
+                      onUnlocked={() => setVaultInfo({ initialized: true, unlocked: true })}
+                    />
+                  ) : (
+                    <>
+                      <Sidebar active={activeSidebar} onChange={setActiveSidebar} variant={variant} />
+                      <main className="flex min-w-0 flex-1 flex-col">
+                        {activeSidebar === "dashboard" && <DashboardView />}
+                        {activeSidebar === "hosts" && <HostsView onNewTerminal={() => newTab("terminal")} onNewSftp={(host?) => openSftpSession(host)} onConnectHost={(host) => void openSshTerminal(host)} />}
+                        {activeSidebar === "port-forwarding" && <PortForwardingView />}
+                        {activeSidebar === "snippets" && <SnippetsView />}
+                        {activeSidebar === "ssh-keys" && <SshKeysView />}
+                        {activeSidebar === "logs" && (
+                          <EmptyState icon={ClipboardList} title="Connection logs" subtitle="Audit of recent sessions, transfers and tunnels." />
+                        )}
+                      </main>
+                    </>
+                  )
+                )}
+                {t.kind === "sftp" && <SftpView tab={t} />}
+              </div>
+              {isHomaiTabMounted(homaiPanels, t.id) && (
+                <HomaiMemoryPanel
+                  isVisible={isHomaiTabOpen(homaiPanels, t.id) && t.id === activeTab}
+                  label={t.title || "Termifai"}
+                  onClearSelection={() => {}}
+                  onClosePanel={() => closeHomaiForTab(t.id)}
+                  onOpenSettings={() => void openSettingsWindow("ai")}
                 />
-              ) : (
-                <>
-                  <Sidebar active={activeSidebar} onChange={setActiveSidebar} variant={variant} />
-                  <main className="flex min-w-0 flex-1 flex-col">
-                    {activeSidebar === "dashboard" && <DashboardView />}
-                    {activeSidebar === "hosts" && <HostsView onNewTerminal={() => newTab("terminal")} onNewSftp={(host?) => openSftpSession(host)} onConnectHost={(host) => void openSshTerminal(host)} />}
-                    {activeSidebar === "port-forwarding" && <PortForwardingView />}
-                    {activeSidebar === "snippets" && <SnippetsView />}
-                    {activeSidebar === "ssh-keys" && <SshKeysView />}
-                    {activeSidebar === "logs" && (
-                      <EmptyState icon={ClipboardList} title="Connection logs" subtitle="Audit of recent sessions, transfers and tunnels." />
-                    )}
-                  </main>
-                </>
-              )
-            )}
-            {t.kind === "sftp" && <SftpView tab={t} />}
-          </div>
+              )}
+            </div>
           ) : null
         )}
       </div>
@@ -611,6 +663,7 @@ function TitleBar({
   onToggleAi, aiOpen,
   tabs,
   activeTab,
+  homaiPanels,
   onSelect,
   onClose,
   onNew,
@@ -626,6 +679,7 @@ function TitleBar({
   aiOpen: boolean;
   tabs: AppTab[];
   activeTab: string;
+  homaiPanels: HomaiTabPanels;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
   onNew: (kind: TabKind) => void;
@@ -813,6 +867,7 @@ function TitleBar({
                 key={t.id}
                 tab={t}
                 active={t.id === activeTab}
+                homaiOpen={isHomaiTabOpen(homaiPanels, t.id)}
                 onClick={() => onSelect(t.id)}
                 onClose={() => onClose(t.id)}
                 onRename={(title) => onRename(t.id, title)}
@@ -833,6 +888,7 @@ function TitleBar({
                       key={t.id}
                       tab={t}
                       active={t.id === activeTab}
+                      homaiOpen={isHomaiTabOpen(homaiPanels, t.id)}
                       onClick={() => onSelect(t.id)}
                       onClose={() => onClose(t.id)}
                       onRename={(title) => onRename(t.id, title)}
@@ -867,10 +923,21 @@ function TitleBar({
           <Plus className="h-4 w-4" />
         </button>
 
-        <button type="button" onClick={onToggleAi} aria-label="Open DevOps assistant" aria-expanded={aiOpen} className="homai-toggle self-center mr-2 flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--color-brand-yellow)] hover:bg-[var(--color-surface-2)]"><HomaiIcon className="h-4 w-4" /></button>
+        <button
+          type="button"
+          onClick={onToggleAi}
+          aria-label={aiOpen ? "Close DevOps assistant" : "Open DevOps assistant"}
+          title={aiOpen ? "Close Homai" : "Open Homai"}
+          aria-expanded={aiOpen}
+          className={`homai-toggle self-center mr-2 flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--color-brand-yellow)] transition-colors hover:bg-[var(--color-surface-2)] ${
+            aiOpen ? "bg-[var(--color-brand-yellow)]/15 ring-1 ring-inset ring-[var(--color-brand-yellow)]/35" : ""
+          }`}
+        >
+          <HomaiIcon className="h-4 w-4" />
+        </button>
 
         {tabsOverflow && (
-          <TabListMenu tabs={tabs} activeTab={activeTab} onSelect={onSelect} onClose={onClose} />
+          <TabListMenu tabs={tabs} activeTab={activeTab} homaiPanels={homaiPanels} onSelect={onSelect} onClose={onClose} />
         )}
       </div>
 
@@ -899,11 +966,13 @@ function TitleBar({
 function TabListMenu({
   tabs,
   activeTab,
+  homaiPanels,
   onSelect,
   onClose,
 }: {
   tabs: AppTab[];
   activeTab: string;
+  homaiPanels: HomaiTabPanels;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
 }) {
@@ -988,7 +1057,7 @@ function TabListMenu({
                 }}
                 className="group min-w-0 cursor-pointer py-2"
               >
-                <TabIcon tab={tab} />
+                <TabIcon tab={tab} homaiOpen={isHomaiTabOpen(homaiPanels, tab.id)} />
                 <span className="min-w-0 flex-1 truncate">{tab.title}</span>
                 {tab.id === activeTab && (
                   <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" aria-label="Active tab" />
@@ -1140,22 +1209,10 @@ function WindowControls() {
 }
 
 /* ---------- Base tab chip (no DnD) ---------- */
-function TabIcon({ tab }: { tab: AppTab }) {
-  if (tab.kind === "terminal" && tab.hostId) {
-    return <Server className="h-3.5 w-3.5 shrink-0 text-[var(--color-brand-orange)]" />;
-  }
-  if (tab.kind === "terminal") {
-    return <TerminalSquare className="h-3.5 w-3.5 shrink-0 text-[var(--color-brand-green)]" />;
-  }
-  if (tab.kind === "sftp") {
-    return <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--color-brand-cyan)]" />;
-  }
-  return <LayoutGrid className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />;
-}
-
 interface BaseTabChipProps {
   tab: AppTab;
   active: boolean;
+  homaiOpen?: boolean;
   onClick: () => void;
   onClose: () => void;
   onRename: (title: string) => void;
@@ -1166,7 +1223,7 @@ interface BaseTabChipProps {
 }
 
 const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTabChip(
-  { tab, active, onClick, onClose, onRename, style, dragAttributes, dragListeners, setNodeRef },
+  { tab, active, homaiOpen = false, onClick, onClose, onRename, style, dragAttributes, dragListeners, setNodeRef },
   ref
 ) {
   const [editing, setEditing] = useState(false);
@@ -1190,6 +1247,7 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
   return (
     <div
       data-tab-id={tab.id}
+      data-homai-open={homaiOpen ? "true" : undefined}
       ref={(node) => {
         setNodeRef?.(node);
         if (typeof ref === "function") ref(node);
@@ -1218,7 +1276,7 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
           : "bg-[var(--color-tab-inactive)] text-muted-foreground hover:text-foreground border-transparent",
       ].join(" ")}
     >
-      <TabIcon tab={tab} />
+      <TabIcon tab={tab} homaiOpen={homaiOpen} />
       {editing ? (
         <input
           ref={inputRef}

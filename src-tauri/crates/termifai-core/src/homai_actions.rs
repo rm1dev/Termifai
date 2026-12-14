@@ -4,10 +4,20 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProposedAction {
-    Command { command: String },
-    FileEdit { path: String, content: String },
-    TerminalInteraction { input: String },
-    TerminalInput { purpose: String },
+    Command {
+        command: String,
+    },
+    FileEdit {
+        path: String,
+        content: String,
+    },
+    TerminalInteraction {
+        input: String,
+    },
+    TerminalInput {
+        purpose: String,
+        command: Option<String>,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingAction {
@@ -43,7 +53,8 @@ impl ApprovalQueue {
         if self.issued.contains(&proposal.id) {
             return Err("Action ID already used".into());
         }
-        let ask = mode.requires_approval() || crate::homai_execution_policy::access_risk(&proposal.action).is_some();
+        let ask = mode.requires_approval()
+            || crate::homai_execution_policy::access_risk(&proposal.action).is_some();
         if !ask {
             self.approved.insert(proposal.id.clone());
         }
@@ -154,36 +165,61 @@ mod tests {
     #[test]
     fn all_actions_follow_the_selected_permission_mode() {
         for action in [
-            ProposedAction::Command { command: "echo value > config".into() },
-            ProposedAction::FileEdit { path: "config".into(), content: "value".into() },
+            ProposedAction::Command {
+                command: "echo value > config".into(),
+            },
+            ProposedAction::FileEdit {
+                path: "config".into(),
+                content: "value".into(),
+            },
             ProposedAction::TerminalInteraction { input: "y".into() },
         ] {
             let mut pending = proposal();
             pending.action = action;
             let mut chat = ApprovalQueue::default();
-            assert!(chat.propose(pending.clone(), PermissionMode::ChatOnly).is_err());
+            assert!(chat
+                .propose(pending.clone(), PermissionMode::ChatOnly)
+                .is_err());
             assert!(chat.approve("a", "chat", "ssh-1").is_err());
             assert!(chat.take("a", "chat", "ssh-1").is_err());
             let mut supervised = ApprovalQueue::default();
-            assert!(supervised.propose(pending.clone(), PermissionMode::Supervised).unwrap());
+            assert!(supervised
+                .propose(pending.clone(), PermissionMode::Supervised)
+                .unwrap());
             assert!(supervised.take("a", "chat", "ssh-1").is_err());
             supervised.approve("a", "chat", "ssh-1").unwrap();
             assert_eq!(supervised.take("a", "chat", "ssh-1").unwrap(), pending);
             let mut full = ApprovalQueue::default();
-            assert!(!full.propose(pending.clone(), PermissionMode::FullAccess).unwrap());
+            assert!(!full
+                .propose(pending.clone(), PermissionMode::FullAccess)
+                .unwrap());
             assert_eq!(full.take("a", "chat", "ssh-1").unwrap(), pending);
         }
     }
 
     #[test]
     fn full_access_still_requires_confirmation_for_access_changes() {
-        for action in [ProposedAction::FileEdit { path:"/etc/ssh/sshd_config.d/00-local.conf".into(), content:"PermitRootLogin yes\n".into() }, ProposedAction::TerminalInput { purpose:"root_password".into() }] {
-            let mut item = proposal(); item.action=action;
-            let mut queue=ApprovalQueue::default();
-            assert!(queue.propose(item,PermissionMode::FullAccess).unwrap());
-            assert!(queue.take("a","chat","ssh-1").is_err());
-            queue.approve("a","chat","ssh-1").unwrap();
-            assert!(queue.take("a","chat","ssh-1").is_ok());
+        for action in [
+            ProposedAction::FileEdit {
+                path: "/etc/ssh/sshd_config.d/00-local.conf".into(),
+                content: "PermitRootLogin yes\n".into(),
+            },
+            ProposedAction::TerminalInput {
+                purpose: "root_password".into(),
+                command: None,
+            },
+            ProposedAction::TerminalInput {
+                purpose: "command_authentication".into(),
+                command: Some("ssh-copy-id user@host".into()),
+            },
+        ] {
+            let mut item = proposal();
+            item.action = action;
+            let mut queue = ApprovalQueue::default();
+            assert!(queue.propose(item, PermissionMode::FullAccess).unwrap());
+            assert!(queue.take("a", "chat", "ssh-1").is_err());
+            queue.approve("a", "chat", "ssh-1").unwrap();
+            assert!(queue.take("a", "chat", "ssh-1").is_ok());
         }
     }
 
@@ -197,9 +233,7 @@ mod tests {
         changed.action = ProposedAction::Command {
             command: "rm important-file".into(),
         };
-        assert!(queue
-            .propose(changed, PermissionMode::FullAccess)
-            .is_err());
+        assert!(queue.propose(changed, PermissionMode::FullAccess).is_err());
         assert!(queue.take("a", "chat", "ssh-1").is_err());
         queue.approve("a", "chat", "ssh-1").unwrap();
         assert_eq!(queue.take("a", "chat", "ssh-1").unwrap(), proposal());

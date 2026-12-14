@@ -117,6 +117,7 @@ import {
 export function SettingsWindow() {
   const [settingsTab, setSettingsTab] = useState(() => localStorage.getItem("termifai:settings-target-tab") === "ai" ? "ai" : "general");
   useEffect(() => {
+    localStorage.removeItem("termifai:settings-target-tab");
     let disposed = false; let stop: (() => void) | undefined;
     void subscribe<string>("settings:tab", event => { if (event.payload === "ai") { setSettingsTab("ai"); localStorage.removeItem("termifai:settings-target-tab"); } }).then(fn => { if (disposed) fn(); else stop = fn; });
     return () => { disposed = true; stop?.(); };

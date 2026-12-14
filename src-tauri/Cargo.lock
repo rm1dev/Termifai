@@ -5461,6 +5461,7 @@ dependencies = [
  "sha2",
  "shell-words",
  "time",
+ "tokio",
  "zeroize",
 ]
 
