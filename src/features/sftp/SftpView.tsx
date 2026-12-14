@@ -11,6 +11,7 @@ import {
   MoreVertical,
   Search,
   Server,
+  Shield,
   Upload,
   X,
 } from "lucide-react";
@@ -927,9 +928,21 @@ export function SftpView({ tab }: { tab: AppTab }) {
   };
 
   const connectCleanupRef = useRef<(() => void) | null>(null);
+  const mountedRef = useRef(true);
+  const connectAttemptRef = useRef(0);
+  const connectingRef = useRef(false);
+  const backendSessionStartedRef = useRef(false);
 
   const performDisconnect = () => {
-    void sftpCall("sftp_disconnect", { sessionId: sftpSessionId }).catch(() => {});
+    connectAttemptRef.current += 1;
+    connectingRef.current = false;
+    connectCleanupRef.current?.();
+    connectCleanupRef.current = null;
+    if (backendSessionStartedRef.current) {
+      backendSessionStartedRef.current = false;
+      void sftpCall("sftp_disconnect", { sessionId: sftpSessionId }).catch(() => {});
+    }
+    setIsConnecting(false);
     setIsConnected(false);
     setPickedHostId(undefined);
     setConnectError(null);
@@ -942,12 +955,24 @@ export function SftpView({ tab }: { tab: AppTab }) {
 
   const handleConnect = async (hostId?: string, hostObj?: Host) => {
     const targetHostId = hostId ?? pickedHostId;
-    if (!targetHostId) return;
+    if (!targetHostId || connectingRef.current) return;
+    connectingRef.current = true;
+    const attemptId = ++connectAttemptRef.current;
+
+    connectCleanupRef.current?.();
+    connectCleanupRef.current = null;
+
     if (hostId) setPickedHostId(hostId);
 
     const resolvedHost = hostObj ?? allHosts.find((h) => h.id === targetHostId);
     setConnectHostTitle(resolvedHost?.name || resolvedHost?.hostname || "SFTP");
-    setConnectHostLabel(resolvedHost ? `${resolvedHost.user}@${resolvedHost.hostname}:${resolvedHost.port}` : "");
+    setConnectHostLabel(
+      resolvedHost
+        ? resolvedHost.bastion
+          ? `${resolvedHost.user}@${resolvedHost.hostname} via ${resolvedHost.bastion.providerKind}`
+          : `${resolvedHost.user}@${resolvedHost.hostname}:${resolvedHost.port}`
+        : "",
+    );
 
     setIsConnecting(true);
     setConnectError(null);
@@ -957,33 +982,48 @@ export function SftpView({ tab }: { tab: AppTab }) {
     // Subscribe to progress + done events before firing the command
     const [unlistenProgress, unlistenDone] = await Promise.all([
       subscribe<{ stage: string; message: string }>(`sftp:${sftpSessionId}:connect`, (ev) => {
+        if (!mountedRef.current || connectAttemptRef.current !== attemptId) return;
         setConnectMessage(ev.payload.message);
       }),
       subscribe<{ ok: boolean; remote_path?: string; error?: string }>(`sftp:${sftpSessionId}:done`, async (ev) => {
+        if (!mountedRef.current || connectAttemptRef.current !== attemptId) return;
         connectCleanupRef.current?.();
         connectCleanupRef.current = null;
+        connectingRef.current = false;
         if (ev.payload.ok && ev.payload.remote_path) {
           // تا لیست ریموت کامل نشه isConnected نزن — وگرنه overlay و پنل با هم دو تکه می‌شن
           setConnectMessage("Loading directory...");
           await loadRemoteDir(ev.payload.remote_path);
+          if (!mountedRef.current || connectAttemptRef.current !== attemptId) return;
           setIsConnected(true);
         } else {
+          backendSessionStartedRef.current = false;
           setConnectError(ev.payload.error ?? "Connection failed");
         }
         setIsConnecting(false);
       }),
     ]);
 
+    if (!mountedRef.current || connectAttemptRef.current !== attemptId) {
+      unlistenProgress();
+      unlistenDone();
+      return;
+    }
+
     const cleanup = () => { unlistenProgress(); unlistenDone(); };
     connectCleanupRef.current = cleanup;
+    backendSessionStartedRef.current = true;
 
     // Command returns immediately — actual connection runs in Rust background thread
     try {
       await sftpCall("sftp_connect_from_host", { hostId: targetHostId, sessionId: sftpSessionId });
     } catch (e) {
       // Only fires if credential resolution fails (before background spawn)
+      if (!mountedRef.current || connectAttemptRef.current !== attemptId) return;
       cleanup();
       connectCleanupRef.current = null;
+      connectingRef.current = false;
+      backendSessionStartedRef.current = false;
       setConnectError(String(e));
       setIsConnecting(false);
     }
@@ -1008,14 +1048,21 @@ export function SftpView({ tab }: { tab: AppTab }) {
 
   // Auto-connect on mount if hostId is pre-set
   useEffect(() => {
+    mountedRef.current = true;
     if (tab.sftpHostId && !isConnectedRef.current) {
       void handleConnect();
     }
     return () => {
       // Disconnect when component unmounts. Disconnecting removes the keepalive and session.
+      mountedRef.current = false;
+      connectingRef.current = false;
+      connectAttemptRef.current += 1;
       connectCleanupRef.current?.();
       connectCleanupRef.current = null;
-      void sftpCall("sftp_disconnect", { sessionId: sftpSessionId }).catch(() => {});
+      if (backendSessionStartedRef.current) {
+        backendSessionStartedRef.current = false;
+        void sftpCall("sftp_disconnect", { sessionId: sftpSessionId }).catch(() => {});
+      }
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -1089,10 +1136,21 @@ export function SftpView({ tab }: { tab: AppTab }) {
       onClick={() => void handleConnect(h.id, h)}
     >
       <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-[var(--color-surface-2)]">
-        <Server className="h-3.5 w-3.5 text-muted-foreground" />
+        {h.bastion ? (
+          <Shield className="h-3.5 w-3.5 text-[var(--color-brand-cyan)]" />
+        ) : (
+          <Server className="h-3.5 w-3.5 text-muted-foreground" />
+        )}
       </div>
-      <div className="min-w-0">
-        <div className="truncate text-sm font-medium text-foreground">{h.name || h.hostname}</div>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5 truncate text-sm font-medium text-foreground">
+          <span className="truncate">{h.name || h.hostname}</span>
+          {h.bastion && (
+            <span className="shrink-0 rounded border border-[var(--color-brand-cyan)]/35 bg-[var(--color-brand-cyan)]/10 px-1.5 py-0.2 text-[10px] font-medium text-[var(--color-brand-cyan)]">
+              {h.bastion.providerKind}
+            </span>
+          )}
+        </div>
         <div className="truncate text-xs text-muted-foreground">{h.user}@{h.hostname}:{h.port}</div>
       </div>
     </button>
@@ -1523,7 +1581,7 @@ export function SftpView({ tab }: { tab: AppTab }) {
             failed={!isConnecting && !!connectError}
             error={connectError}
             onRetry={() => void handleConnect()}
-            onChangeHost={() => { setPickedHostId(undefined); setConnectError(null); setConnectLogs([]); }}
+            onChangeHost={() => { connectingRef.current = false; setPickedHostId(undefined); setConnectError(null); setConnectLogs([]); }}
           />
         )}
 

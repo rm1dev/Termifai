@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { flushSync } from "react-dom";
 import {
   ArrowUpDown,
@@ -17,6 +17,7 @@ import {
   Search,
   Server,
   Settings,
+  Shield,
   Tag,
   TerminalSquare,
   Trash2,
@@ -36,8 +37,20 @@ import {
   ToolbarButton,
 } from "@/components/shared/modal-primitives";
 import { OsBadge } from "@/components/app/icons";
-import type { Host, HostGroup, OsKind, SshKey } from "@/components/app/types";
+import type {
+  BastionProviderKind,
+  BastionProviderView,
+  Host,
+  HostGroup,
+  OsKind,
+  SshKey,
+} from "@/components/app/types";
 import { listSshKeys } from "@/lib/api/ssh-keys";
+import {
+  HOSTS_CHANGED_EVENT,
+  listBastionProviders,
+  syncBastionProvider,
+} from "@/lib/api/bastion";
 import {
   getHostPassword,
   listHosts,
@@ -48,14 +61,24 @@ import {
   testHostConnection,
 } from "@/lib/api/hosts";
 
+const PROVIDER_BADGE_LABELS: Record<BastionProviderKind, string> = {
+  jumpserver: "JumpServer",
+  boundary: "Boundary",
+  teleport: "Teleport",
+  cyberark: "CyberArk",
+  ssh_jump_host: "Jump Host",
+};
+
 export function HostsView({
   onNewTerminal,
   onNewSftp,
   onConnectHost,
+  onOpenProviders,
 }: {
   onNewTerminal?: () => void;
   onNewSftp?: (host?: Host) => void;
   onConnectHost: (host: Host) => void;
+  onOpenProviders?: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [viewMode, setViewMode] = useState<"grid" | "list">(() => {
@@ -72,6 +95,9 @@ export function HostsView({
 
   const [hosts, setHosts] = useState<Host[]>([]);
   const [groups, setGroups] = useState<HostGroup[]>([]);
+  const [providers, setProviders] = useState<BastionProviderView[]>([]);
+  const [syncingProviderId, setSyncingProviderId] = useState<string | null>(null);
+  const [syncingAll, setSyncingAll] = useState(false);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [hostsError, setHostsError] = useState<string | null>(null);
@@ -81,28 +107,73 @@ export function HostsView({
   const [groupModal, setGroupModal] = useState<{ open: boolean; parentId: string | null; group?: HostGroup | null }>({ open: false, parentId: null, group: null });
   const [removingHostId, setRemovingHostId] = useState<string | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
-
-    listHosts()
-      .then((vault) => {
-        if (!cancelled) {
-          setHosts(vault.hosts);
-          setGroups(vault.groups);
-          setHostsError(null);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) setHostsError(String(err));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
+  const reloadAll = useCallback(async () => {
+    try {
+      const [vault, providerList] = await Promise.all([
+        listHosts(),
+        listBastionProviders().catch(() => [] as BastionProviderView[]),
+      ]);
+      setHosts(vault.hosts);
+      setGroups(vault.groups);
+      setProviders(providerList);
+      setHostsError(null);
+    } catch (err) {
+      setHostsError(String(err));
+    } finally {
+      setLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void reloadAll();
+    const onHostsChanged = () => void reloadAll();
+    window.addEventListener(HOSTS_CHANGED_EVENT, onHostsChanged);
+    return () => {
+      window.removeEventListener(HOSTS_CHANGED_EVENT, onHostsChanged);
+    };
+  }, [reloadAll]);
+
+  const handleSyncProvider = async (providerId: string) => {
+    if (syncingProviderId || syncingAll) return;
+    setSyncingProviderId(providerId);
+    try {
+      const res = await syncBastionProvider(providerId);
+      await reloadAll();
+      toast.success("Provider synced", {
+        description: `${res.syncedHostCount} host(s) (+${res.diff.added} added, ~${res.diff.updated} updated, -${res.diff.removed} removed)`,
+      });
+    } catch (err) {
+      toast.error("Sync failed", { description: String(err) });
+    } finally {
+      setSyncingProviderId(null);
+    }
+  };
+
+  const handleSyncAllProviders = async () => {
+    const enabled = providers.filter((p) => p.enabled);
+    if (enabled.length === 0 || syncingAll || syncingProviderId) return;
+    setSyncingAll(true);
+    let totalAdded = 0;
+    let totalUpdated = 0;
+    let totalRemoved = 0;
+    try {
+      for (const p of enabled) {
+        const res = await syncBastionProvider(p.id);
+        totalAdded += res.diff.added;
+        totalUpdated += res.diff.updated;
+        totalRemoved += res.diff.removed;
+      }
+      await reloadAll();
+      toast.success(`Synced ${enabled.length} provider(s)`, {
+        description: `+${totalAdded} added, ~${totalUpdated} updated, -${totalRemoved} removed`,
+      });
+    } catch (err) {
+      await reloadAll();
+      toast.error("Provider sync failed", { description: String(err) });
+    } finally {
+      setSyncingAll(false);
+    }
+  };
 
   useEffect(() => {
     localStorage.setItem("hosts-view-mode", viewMode);
@@ -213,6 +284,20 @@ export function HostsView({
           />
           {onNewSftp && <ToolbarButton icon={<Folder className="h-4 w-4" />} label="SFTP" onClick={() => onNewSftp()} />}
           <ToolbarButton icon={<TerminalSquare className="h-4 w-4" />} label="Terminal" onClick={onNewTerminal} />
+          {onOpenProviders && (
+            <ToolbarButton
+              icon={<Shield className="h-4 w-4 text-[var(--color-brand-cyan)]" />}
+              label={providers.length > 0 ? `Providers (${providers.length})` : "Providers"}
+              onClick={onOpenProviders}
+            />
+          )}
+          {providers.some((p) => p.enabled) && (
+            <ToolbarButton
+              icon={<RefreshCw className={`h-3.5 w-3.5 ${syncingAll ? "animate-spin" : ""}`} />}
+              label={syncingAll ? "Syncing..." : "Sync Now"}
+              onClick={() => void handleSyncAllProviders()}
+            />
+          )}
         </div>
         <div className="flex items-center gap-1">
           {/* View mode dropdown */}
@@ -338,6 +423,8 @@ export function HostsView({
                 onDeleteHost={setRemovingHostId}
                 onConnectHost={onConnectHost}
                 onOpenSftp={onNewSftp}
+                onSyncProvider={(providerId) => void handleSyncProvider(providerId)}
+                syncingProviderId={syncingProviderId}
               />
             ))}
 
@@ -350,6 +437,8 @@ export function HostsView({
               onEditHost={setEditingHost}
               onDeleteHost={setRemovingHostId}
               onOpenSftp={onNewSftp}
+              onSyncProvider={(providerId) => void handleSyncProvider(providerId)}
+              syncingProviderId={syncingProviderId}
             />
           </>
         )}
@@ -393,7 +482,7 @@ export function HostsView({
 
 /* ---- Group rendering (recursive) ---- */
 function GroupNode({
-  group, depth, groups, hosts, viewMode, collapsed, onToggle, onAddSubgroup, onAddHost, onEditGroup, onDeleteGroup, onEditHost, onDeleteHost, onConnectHost, onOpenSftp,
+  group, depth, groups, hosts, viewMode, collapsed, onToggle, onAddSubgroup, onAddHost, onEditGroup, onDeleteGroup, onEditHost, onDeleteHost, onConnectHost, onOpenSftp, onSyncProvider, syncingProviderId,
 }: {
   group: HostGroup;
   depth: number;
@@ -410,10 +499,15 @@ function GroupNode({
   onDeleteHost: (id: string) => void;
   onConnectHost: (host: Host) => void;
   onOpenSftp?: (host: Host) => void;
+  onSyncProvider?: (providerId: string) => void;
+  syncingProviderId?: string | null;
 }) {
   const isOpen = !collapsed[group.id];
   const children = groups.filter((g) => g.parentId === group.id);
   const groupHosts = hosts.filter((h) => h.groupId === group.id);
+  const isProviderRoot = group.bastion?.externalNodeId === "__provider_root__";
+  const providerId = group.bastion?.providerId;
+  const isSyncingGroup = Boolean(providerId && syncingProviderId === providerId);
 
   return (
     <div className="mb-2" style={{ marginLeft: depth * 16 }}>
@@ -424,12 +518,31 @@ function GroupNode({
         >
           <ChevronRight className={`h-3.5 w-3.5 transition-transform ${isOpen ? "rotate-90" : ""}`} />
         </button>
-        <Folder className="h-4 w-4 text-[oklch(0.7_0.13_230)]" />
+        {isProviderRoot ? (
+          <Shield className="h-4 w-4 text-[var(--color-brand-cyan)]" />
+        ) : (
+          <Folder className="h-4 w-4 text-[oklch(0.7_0.13_230)]" />
+        )}
         <span className="text-sm font-medium text-foreground">{group.name}</span>
+        {group.bastion && (
+          <span className="rounded border border-[var(--color-brand-cyan)]/35 bg-[var(--color-brand-cyan)]/10 px-1.5 py-0.2 text-[10px] font-medium text-[var(--color-brand-cyan)]">
+            {PROVIDER_BADGE_LABELS[group.bastion.providerKind]}
+          </span>
+        )}
         <span className="text-xs text-muted-foreground">
           ({children.length + groupHosts.length})
         </span>
         <div className="ml-auto flex items-center gap-0.5 opacity-0 group-hover:opacity-100">
+          {isProviderRoot && providerId && onSyncProvider && (
+            <button
+              title="Sync Now"
+              onClick={() => onSyncProvider(providerId)}
+              className="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-muted-foreground hover:bg-[var(--color-surface-2)] hover:text-[var(--color-brand-cyan)]"
+            >
+              <RefreshCw className={`h-3 w-3 ${isSyncingGroup ? "animate-spin" : ""}`} />
+              <span>Sync</span>
+            </button>
+          )}
           <button
             title="New host in this group"
             onClick={() => onAddHost(group.id)}
@@ -481,6 +594,8 @@ function GroupNode({
               onDeleteHost={onDeleteHost}
               onConnectHost={onConnectHost}
               onOpenSftp={onOpenSftp}
+              onSyncProvider={onSyncProvider}
+              syncingProviderId={syncingProviderId}
             />
           ))}
           {groupHosts.length > 0 && (
@@ -492,6 +607,8 @@ function GroupNode({
               onEditHost={onEditHost}
               onDeleteHost={onDeleteHost}
               onOpenSftp={onOpenSftp}
+              onSyncProvider={onSyncProvider}
+              syncingProviderId={syncingProviderId}
             />
           )}
         </div>
@@ -508,6 +625,8 @@ function HostsList({
   onEditHost,
   onDeleteHost,
   onOpenSftp,
+  onSyncProvider,
+  syncingProviderId,
 }: {
   hosts: Host[];
   viewMode: "grid" | "list";
@@ -516,6 +635,8 @@ function HostsList({
   onEditHost: (host: Host) => void;
   onDeleteHost: (id: string) => void;
   onOpenSftp?: (host: Host) => void;
+  onSyncProvider?: (providerId: string) => void;
+  syncingProviderId?: string | null;
 }) {
   if (hosts.length === 0 && query) {
     return (
@@ -541,16 +662,36 @@ function HostsList({
             <OsBadge os={h.os} />
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5 truncate text-sm font-medium text-foreground">
-                {h.name}
+                <span className="truncate">{h.name}</span>
+                {h.bastion && (
+                  <span className="inline-flex shrink-0 items-center gap-0.5 rounded border border-[var(--color-brand-cyan)]/35 bg-[var(--color-brand-cyan)]/10 px-1.5 py-0.2 text-[10px] font-medium text-[var(--color-brand-cyan)]">
+                    <Shield className="h-2.5 w-2.5" />
+                    {PROVIDER_BADGE_LABELS[h.bastion.providerKind]}
+                  </span>
+                )}
+                {h.bastion?.syncState === "stale" && (
+                  <span className="shrink-0 rounded border border-amber-500/40 bg-amber-500/10 px-1 py-0.2 text-[9px] font-medium text-amber-300">
+                    Stale
+                  </span>
+                )}
                 {h.syncServer && (
                   <span title="Sync server">
                     <RefreshCw className="h-3 w-3 shrink-0 text-[var(--color-brand-cyan)]" />
                   </span>
                 )}
               </div>
-              <div className="truncate text-xs text-muted-foreground">ssh, {h.user}</div>
+              <div className="truncate text-xs text-muted-foreground">
+                {h.bastion ? `${h.user}@${h.hostname}` : `ssh, ${h.user}`}
+              </div>
             </div>
             <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 border-l border-border/60 bg-[color-mix(in_oklab,var(--color-surface)_82%,transparent)] px-3 opacity-0 shadow-[-12px_0_20px_-16px_color-mix(in_oklab,var(--background)_80%,transparent)] backdrop-blur-md transition-opacity group-hover:pointer-events-auto group-hover:opacity-100">
+              <button
+                title="Open SSH"
+                onClick={(e) => { e.stopPropagation(); onConnectHost(h); }}
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-[var(--color-surface)] hover:text-[var(--color-brand-orange)]"
+              >
+                <TerminalSquare className="h-3.5 w-3.5" />
+              </button>
               {onOpenSftp && (
                 <button
                   title="Open SFTP"
@@ -558,6 +699,15 @@ function HostsList({
                   className="flex h-7 w-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-[var(--color-surface)] hover:text-[var(--color-brand-cyan)]"
                 >
                   <Folder className="h-3.5 w-3.5" />
+                </button>
+              )}
+              {h.bastion && onSyncProvider && (
+                <button
+                  title="Sync Now"
+                  onClick={(e) => { e.stopPropagation(); onSyncProvider(h.bastion!.providerId); }}
+                  className="flex h-7 w-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-[var(--color-surface)] hover:text-[var(--color-brand-cyan)]"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncingProviderId === h.bastion.providerId ? "animate-spin" : ""}`} />
                 </button>
               )}
               <button
@@ -594,7 +744,18 @@ function HostsList({
           <OsBadge os={h.os} />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 truncate text-sm font-medium text-foreground">
-              {h.name}
+              <span className="truncate">{h.name}</span>
+              {h.bastion && (
+                <span className="inline-flex shrink-0 items-center gap-0.5 rounded border border-[var(--color-brand-cyan)]/35 bg-[var(--color-brand-cyan)]/10 px-1.5 py-0.2 text-[10px] font-medium text-[var(--color-brand-cyan)]">
+                  <Shield className="h-2.5 w-2.5" />
+                  {PROVIDER_BADGE_LABELS[h.bastion.providerKind]}
+                </span>
+              )}
+              {h.bastion?.syncState === "stale" && (
+                <span className="shrink-0 rounded border border-amber-500/40 bg-amber-500/10 px-1 py-0.2 text-[9px] font-medium text-amber-300">
+                  Stale
+                </span>
+              )}
               {h.syncServer && (
                 <span title="Sync server">
                   <RefreshCw className="h-3 w-3 shrink-0 text-[var(--color-brand-cyan)]" />
@@ -604,6 +765,13 @@ function HostsList({
             <div className="truncate text-xs text-muted-foreground">{h.user}@{h.hostname}</div>
           </div>
           <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center gap-2 border-l border-border/60 bg-[color-mix(in_oklab,var(--color-surface)_82%,transparent)] px-3 text-xs text-muted-foreground opacity-0 shadow-[-12px_0_20px_-16px_color-mix(in_oklab,var(--background)_80%,transparent)] backdrop-blur-md transition-opacity group-hover:pointer-events-auto group-hover:opacity-100">
+            <button
+              title="Open SSH"
+              onClick={(e) => { e.stopPropagation(); onConnectHost(h); }}
+              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded hover:bg-[var(--color-surface)] hover:text-[var(--color-brand-orange)]"
+            >
+              <TerminalSquare className="h-3.5 w-3.5" />
+            </button>
             {onOpenSftp && (
               <button
                 title="Open SFTP"
@@ -611,6 +779,15 @@ function HostsList({
                 className="flex h-7 w-7 cursor-pointer items-center justify-center rounded hover:bg-[var(--color-surface)] hover:text-[var(--color-brand-cyan)]"
               >
                 <Folder className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {h.bastion && onSyncProvider && (
+              <button
+                title="Sync Now"
+                onClick={(e) => { e.stopPropagation(); onSyncProvider(h.bastion!.providerId); }}
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded hover:bg-[var(--color-surface)] hover:text-[var(--color-brand-cyan)]"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncingProviderId === h.bastion.providerId ? "animate-spin" : ""}`} />
               </button>
             )}
             <button
@@ -841,6 +1018,26 @@ function HostModal({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto">
+          {host?.bastion && (
+            <div className="mx-4 mt-3 rounded-lg border border-[var(--color-brand-cyan)]/30 bg-[var(--color-brand-cyan)]/10 px-3.5 py-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2 font-medium text-[var(--color-brand-cyan)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <Shield className="h-3.5 w-3.5" />
+                  Synced from {PROVIDER_BADGE_LABELS[host.bastion.providerKind]}
+                </span>
+                <span className="rounded border border-[var(--color-brand-cyan)]/30 px-1.5 py-0.2 text-[10px] uppercase">
+                  {host.bastion.syncState}
+                </span>
+              </div>
+              <div className="mt-1.5 grid grid-cols-2 gap-1 text-[11px] text-muted-foreground">
+                <span className="truncate">Asset ID: <span className="font-mono text-foreground">{host.bastion.externalAssetId}</span></span>
+                <span className="truncate">Account: <span className="font-mono text-foreground">{host.bastion.accountName || host.user}</span></span>
+              </div>
+              <p className="mt-1 text-[10px] text-muted-foreground">
+                SSH & SFTP connect dynamically through the provider gateway. Local changes to Name, Group, Tags, and Paths are preserved on re-sync.
+              </p>
+            </div>
+          )}
           {/* Machine Information */}
           <HostModalSectionTitle icon={<Info className="h-4 w-4" />} title="Machine Information" />
           <div className="border-t border-border">

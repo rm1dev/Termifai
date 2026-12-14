@@ -207,6 +207,7 @@ mod tests {
             name: id.to_string(),
             parent_id: None,
             updated_at: Some(updated_at.to_string()),
+            bastion: None,
         }
     }
 

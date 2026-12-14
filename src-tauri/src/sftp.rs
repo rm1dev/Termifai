@@ -7,6 +7,9 @@ use crate::sftp_transfer::{
 use crate::ssh;
 use serde::{Deserialize, Serialize};
 use ssh2::{OpenFlags, OpenType, Session};
+use termifai_core::bastion::jumpserver::koko::classify_jumpserver_acl_error;
+use termifai_core::bastion::ConnectionProtocol;
+use termifai_core::model::bastion::BastionProviderKind;
 use std::collections::HashMap;
 use std::io::{Seek, SeekFrom};
 use std::sync::{
@@ -30,6 +33,9 @@ pub struct SftpReconnectCreds {
     pub private_key_path: Option<String>,
     #[allow(dead_code)] // برای reconnect آینده به default path نگه داشته می‌شه
     pub default_remote_path: Option<String>,
+    pub provider_kind: Option<BastionProviderKind>,
+    #[allow(dead_code)]
+    pub provider_name: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -41,6 +47,10 @@ pub struct SftpConnectRequest {
     pub password: Option<String>,
     pub private_key_path: Option<String>,
     pub default_remote_path: Option<String>,
+    #[serde(default)]
+    pub provider_kind: Option<BastionProviderKind>,
+    #[serde(default)]
+    pub provider_name: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -368,11 +378,20 @@ fn spawn_sftp_keepalive(entry: Arc<Mutex<SftpEntry>>, stop: Arc<AtomicBool>, ses
 }
 
 impl SftpEntry {
+    pub fn open_sftp(&self) -> Result<ssh2::Sftp, String> {
+        self.session.sftp().map_err(|e| {
+            let raw = format!("SFTP subsystem: {e}");
+            if self.reconnect.provider_kind == Some(BastionProviderKind::Jumpserver) {
+                if let Some(acl) = classify_jumpserver_acl_error(ConnectionProtocol::Sftp, &raw) {
+                    return acl;
+                }
+            }
+            raw
+        })
+    }
+
     pub fn list_remote(&self, path: &str) -> Result<Vec<RemoteFileEntry>, String> {
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
         let dir_entries = sftp
             .readdir(std::path::Path::new(path))
             .map_err(|e| format!("readdir '{}': {}", path, e))?;
@@ -421,10 +440,7 @@ impl SftpEntry {
     {
         use std::io::{Read, Write};
 
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
 
         let remote_p = std::path::Path::new(remote_path);
         let stat = sftp
@@ -576,10 +592,7 @@ impl SftpEntry {
     {
         use std::io::{Read, Write};
 
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
 
         let local_meta = std::fs::metadata(local_path)
             .map_err(|e| format!("stat local '{}': {}", local_path, e))?;
@@ -736,10 +749,7 @@ impl SftpEntry {
     }
 
     pub fn delete_remote(&self, paths: &[String]) -> Result<(), String> {
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
 
         for path in paths {
             let p = std::path::Path::new(path);
@@ -759,10 +769,7 @@ impl SftpEntry {
 
     pub fn rename_remote(&self, from_path: &str, to_path: &str) -> Result<(), String> {
         validate_same_dir_rename(from_path, to_path)?;
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
         sftp.rename(
             std::path::Path::new(from_path),
             std::path::Path::new(to_path),
@@ -778,10 +785,7 @@ impl SftpEntry {
             .ok_or_else(|| "mkdir path has no file name".to_string())?
             .to_string_lossy();
         validate_path_segment(&name)?;
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
         sftp.mkdir(std::path::Path::new(path), 0o755)
             .map_err(|e| format!("mkdir '{}': {}", path, e))
     }
@@ -829,10 +833,7 @@ impl SftpEntry {
         // اگه کانال SFTP هنوز باز باشه و همزمان channel_session باز کنیم،
         // libssh2 گاهی SOCKET_SEND (-7) می‌ده → «Unable to send channel-open request»
         let permissions = {
-            let sftp = self
-                .session
-                .sftp()
-                .map_err(|e| format!("SFTP subsystem: {}", e))?;
+            let sftp = self.open_sftp()?;
             let stat = sftp
                 .stat(std::path::Path::new(path))
                 .map_err(|e| format!("stat '{}': {}", path, e))?;
@@ -953,10 +954,7 @@ impl SftpEntry {
             .map_err(|e| format!("Create temp dir failed: {}", e))?;
         let tmp_path = app_temp_dir.join(&file_name);
 
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
         let mut remote_file = sftp
             .open(std::path::Path::new(remote_path))
             .map_err(|e| format!("Open remote '{}': {}", remote_path, e))?;
@@ -994,10 +992,7 @@ impl SftpEntry {
             Some(format_unix_timestamp(local_mtime)),
         );
         {
-            let sftp = self
-                .session
-                .sftp()
-                .map_err(|e| format!("SFTP subsystem: {}", e))?;
+            let sftp = self.open_sftp()?;
             if let Some((dest_is_dir, dest_size, dest_mtime)) =
                 stat_remote_brief(&sftp, remote_path)
             {
@@ -1063,10 +1058,7 @@ impl SftpEntry {
         )?;
 
         {
-            let sftp = self
-                .session
-                .sftp()
-                .map_err(|e| format!("SFTP subsystem: {}", e))?;
+            let sftp = self.open_sftp()?;
             for dir in &remote_dirs {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Cancelled".to_string());
@@ -1075,10 +1067,7 @@ impl SftpEntry {
             }
         }
 
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
 
         let grand_total: u64 = files.iter().map(|(_, _, size)| size).sum();
         let mut offset = 0u64;
@@ -1171,10 +1160,7 @@ impl SftpEntry {
         F: Fn(TransferProgress),
     {
         let (is_dir, remote_size, remote_mtime_secs) = {
-            let sftp = self
-                .session
-                .sftp()
-                .map_err(|e| format!("SFTP subsystem: {}", e))?;
+            let sftp = self.open_sftp()?;
             let stat = sftp
                 .stat(std::path::Path::new(remote_path))
                 .map_err(|e| format!("stat '{}': {}", remote_path, e))?;
@@ -1229,10 +1215,7 @@ impl SftpEntry {
         let mut local_dirs: Vec<std::path::PathBuf> = Vec::new();
         let mut files: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
         {
-            let sftp = self
-                .session
-                .sftp()
-                .map_err(|e| format!("SFTP subsystem: {}", e))?;
+            let sftp = self.open_sftp()?;
             collect_remote_tree(
                 &sftp,
                 remote_path,
@@ -1260,10 +1243,7 @@ impl SftpEntry {
             // کامل+mtime → skip؛ tmp ناقص با marker رو download_file خودش resume می‌کنه
             let lp_str = lp.to_string_lossy().to_string();
             let remote_mtime = {
-                let sftp = self
-                    .session
-                    .sftp()
-                    .map_err(|e| format!("SFTP subsystem: {}", e))?;
+                let sftp = self.open_sftp()?;
                 sftp.stat(std::path::Path::new(rp))
                     .ok()
                     .and_then(|s| s.mtime)
@@ -1523,52 +1503,24 @@ impl SftpManager {
     where
         F: Fn(&str, &str),
     {
-        let key_path = req.private_key_path.as_deref().map(std::path::Path::new);
-        let cfg = ssh::SshConfig {
-            hostname: &req.hostname,
-            port: req.port,
-            username: &req.username,
-            password: req.password.as_deref(),
-            key_path,
-        };
-        let session = ssh::connect(&cfg, &log)?;
+        let session_id = req.session_id.clone();
+        let (entry, info) = open_sftp_entry(req, log, None)?;
+        self.insert_entry(session_id, entry);
+        Ok(info)
+    }
 
-        let remote_path = req
-            .default_remote_path
-            .clone()
-            .unwrap_or_else(|| "/".to_string());
-
+    pub fn insert_entry(&mut self, session_id: String, entry: SftpEntry) {
         // اگه سشن قبلی با همین id هست، keepaliveش رو قطع کن
-        if let Some(old) = self.sessions.remove(&req.session_id) {
+        if let Some(old) = self.sessions.remove(&session_id) {
             if let Ok(guard) = old.lock() {
                 guard.stop_keepalive();
             }
         }
 
-        let keepalive_stop = Arc::new(AtomicBool::new(false));
-        let entry = Arc::new(Mutex::new(SftpEntry {
-            session,
-            reconnect: SftpReconnectCreds {
-                hostname: req.hostname.clone(),
-                port: req.port,
-                username: req.username.clone(),
-                password: req.password.clone(),
-                private_key_path: req.private_key_path.clone(),
-                default_remote_path: req.default_remote_path.clone(),
-            },
-            keepalive_stop: Arc::clone(&keepalive_stop),
-        }));
-        spawn_sftp_keepalive(Arc::clone(&entry), keepalive_stop, &req.session_id);
-        self.sessions.insert(req.session_id.clone(), entry);
-
-        log(
-            "ready",
-            &format!("Authenticated. Opening {}...", remote_path),
-        );
-        Ok(SftpSessionInfo {
-            session_id: req.session_id,
-            remote_path,
-        })
+        let keepalive_stop = entry.keepalive_stop.clone();
+        let entry = Arc::new(Mutex::new(entry));
+        spawn_sftp_keepalive(Arc::clone(&entry), keepalive_stop, &session_id);
+        self.sessions.insert(session_id, entry);
     }
 
     pub fn disconnect(&mut self, session_id: &str) -> Result<(), String> {
@@ -1589,6 +1541,62 @@ impl SftpManager {
     }
 }
 
+/// Connects and verifies the SFTP subsystem OUTSIDE `SftpManager`'s mutex so
+/// interactive OTP/MFA prompts or slow handshakes never block other SFTP sessions.
+pub fn open_sftp_entry<F>(
+    req: SftpConnectRequest,
+    log: F,
+    interactive_prompt: Option<ssh::InteractivePromptFn<'_>>,
+) -> Result<(SftpEntry, SftpSessionInfo), String>
+where
+    F: Fn(&str, &str),
+{
+    let key_path = req.private_key_path.as_deref().map(std::path::Path::new);
+    let cfg = ssh::SshConfig {
+        hostname: &req.hostname,
+        port: req.port,
+        username: &req.username,
+        password: req.password.as_deref(),
+        key_path,
+        interactive_prompt,
+    };
+    let session = ssh::connect(&cfg, &log)?;
+
+    let remote_path = req
+        .default_remote_path
+        .clone()
+        .unwrap_or_else(|| "/".to_string());
+
+    let keepalive_stop = Arc::new(AtomicBool::new(false));
+    let entry = SftpEntry {
+        session,
+        reconnect: SftpReconnectCreds {
+            hostname: req.hostname,
+            port: req.port,
+            username: req.username,
+            password: req.password,
+            private_key_path: req.private_key_path,
+            default_remote_path: req.default_remote_path,
+            provider_kind: req.provider_kind,
+            provider_name: req.provider_name,
+        },
+        keepalive_stop,
+    };
+
+    // Probe SFTP subsystem right away so JumpServer ACL denials surface on connect.
+    let _sftp = entry.open_sftp()?;
+
+    log(
+        "ready",
+        &format!("Authenticated. Opening {}...", remote_path),
+    );
+    let info = SftpSessionInfo {
+        session_id: req.session_id,
+        remote_path,
+    };
+    Ok((entry, info))
+}
+
 /// Handshake مجدد بیرون از قفل `SftpManager` — فقط قفل خود سشن موقع replace گرفته می‌شه.
 pub fn reconnect_entry(entry: &Arc<Mutex<SftpEntry>>, _session_id: &str) -> Result<(), String> {
     let creds = {
@@ -1604,6 +1612,7 @@ pub fn reconnect_entry(entry: &Arc<Mutex<SftpEntry>>, _session_id: &str) -> Resu
         username: &creds.username,
         password: creds.password.as_deref(),
         key_path,
+        interactive_prompt: None,
     };
     fn silent_log(_stage: &str, _msg: &str) {}
     let session = ssh::connect(&cfg, silent_log)?;

@@ -1318,6 +1318,7 @@ async fn inspect(
                     username: &host.user,
                     password: password.as_deref(),
                     key_path: key_path.as_deref(),
+                    interactive_prompt: None,
                 },
                 |_, _| {},
             )

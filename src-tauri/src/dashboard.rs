@@ -862,6 +862,7 @@ fn ssh_connect(
         username: user,
         password,
         key_path,
+        interactive_prompt: None,
     };
     crate::ssh::connect(&cfg, |_stage, _msg| {}).map_err(String::from)
 }

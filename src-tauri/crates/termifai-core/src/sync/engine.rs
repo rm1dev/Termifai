@@ -566,6 +566,7 @@ mod tests {
             updated_at: Some(updated_at.to_string()),
             sync_server: None,
             resilient_session: None,
+            bastion: None,
         }
     }
 

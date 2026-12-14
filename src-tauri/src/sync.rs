@@ -1268,6 +1268,7 @@ impl SftpSyncBackend {
             username: &self.username,
             password: self.password.as_deref(),
             key_path: self.key_path.as_deref(),
+            interactive_prompt: None,
         };
         crate::ssh::connect(&ssh_cfg, |_, _| {})
             .map_err(|e| format!("Failed to connect to sync server: {}", e))

@@ -30,6 +30,15 @@ pub enum SessionOwner {
     QuickTerminal,
 }
 
+#[derive(Clone)]
+pub struct BastionTerminalContext {
+    pub provider_kind: termifai_core::model::bastion::BastionProviderKind,
+    pub provider_name: String,
+    pub skip_remote_bootstrap: bool,
+    pub app: AppHandle,
+    pub otp_broker: Arc<crate::bastion::otp::OtpBroker>,
+}
+
 pub struct SessionMetadata {
     pub host_id: Option<String>,
     pub shell: termifai_core::homai_shell::TerminalShell,
@@ -191,6 +200,7 @@ impl PtyManager {
         owner: SessionOwner,
         cols: u16,
         rows: u16,
+        bastion_ctx: Option<BastionTerminalContext>,
     ) -> Result<TabInfo, String> {
         let pty_system = native_pty_system();
 
@@ -329,12 +339,29 @@ impl PtyManager {
             let mut buf = [0u8; 4096];
             let mut recent_output = String::new();
             let mut password_sent = false;
+            let otp_in_flight = Arc::new(AtomicBool::new(false));
+            let otp_cancelled = Arc::new(AtomicBool::new(false));
+            let auth_completed_for_otp = Arc::new(AtomicBool::new(false));
+            let active_otp_challenge_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let mut otp_detector = PtyOtpDetector::new();
+            let skip_remote_bootstrap = bastion_ctx
+                .as_ref()
+                .is_some_and(|ctx| ctx.skip_remote_bootstrap);
             let mut ready = ready_marker.is_none();
             let mut pending_output = String::new();
             let mut leftover: Vec<u8> = Vec::new();
+            let cancel_active_otp =
+                |bctx_opt: &Option<BastionTerminalContext>,
+                 active_id: &Arc<Mutex<Option<String>>>| {
+                    let cid = active_id.lock().ok().and_then(|mut guard| guard.take());
+                    if let (Some(bctx), Some(cid)) = (bctx_opt.as_ref(), cid) {
+                        bctx.otp_broker.cancel_challenge(&bctx.app, &cid);
+                    }
+                };
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => {
+                        cancel_active_otp(&bastion_ctx, &active_otp_challenge_id);
                         if !ready {
                             connection_tracker.fail_current(
                                 "Connection failed before the SSH session became ready.",
@@ -374,12 +401,11 @@ impl PtyManager {
                         }
                         if !password_sent && !ready {
                             if let Some(password) = password_for_prompt.as_deref() {
-                                recent_output.push_str(&data.to_lowercase());
-                                if recent_output.len() > 2048 {
-                                    let keep_from = recent_output.len().saturating_sub(2048);
-                                    recent_output = recent_output[keep_from..].to_string();
-                                }
-                                if recent_output.contains("password:") {
+                                push_bounded(&mut recent_output, &data.to_lowercase(), 2048);
+                                if recent_output.contains("password:")
+                                    && !recent_output.contains("one-time password:")
+                                    && detect_ssh_otp_prompt(&data).is_none()
+                                {
                                     if let Ok(mut sessions) = sessions_for_password.lock() {
                                         if let Some(session) =
                                             sessions.get_mut(&password_session_id)
@@ -394,6 +420,121 @@ impl PtyManager {
                                 }
                             }
                         }
+                        if !ready {
+                            if let Some(ref bctx) = bastion_ctx {
+                                match otp_detector.feed(
+                                    &data,
+                                    otp_in_flight.load(Ordering::Acquire),
+                                    otp_cancelled.load(Ordering::Acquire),
+                                ) {
+                                    PtyOtpEvent::AuthCompleted => {
+                                        auth_completed_for_otp.store(true, Ordering::Release);
+                                        cancel_active_otp(&bastion_ctx, &active_otp_challenge_id);
+                                    }
+                                    PtyOtpEvent::Prompt(prompt_line) => {
+                                        otp_in_flight.store(true, Ordering::Release);
+                                        let challenge_id = format!(
+                                            "pty-otp-{}-{}",
+                                            password_session_id,
+                                            otp_detector.attempts()
+                                        );
+                                        if let Ok(mut guard) = active_otp_challenge_id.lock() {
+                                            *guard = Some(challenge_id.clone());
+                                        }
+                                        connection_tracker.advance(
+                                            "authenticating",
+                                            "Waiting for OTP verification...",
+                                        );
+                                        let sessions_otp = sessions_for_password.clone();
+                                        let sid_otp = password_session_id.clone();
+                                        let bctx_clone = bctx.clone();
+                                        let in_flight = Arc::clone(&otp_in_flight);
+                                        let cancelled_flag = Arc::clone(&otp_cancelled);
+                                        let auth_done = Arc::clone(&auth_completed_for_otp);
+                                        let active_id = Arc::clone(&active_otp_challenge_id);
+                                        let cid_for_thread = challenge_id.clone();
+                                        thread::spawn(move || {
+                                            if auth_done.load(Ordering::Acquire) {
+                                                if let Ok(mut guard) = active_id.lock() {
+                                                    if guard.as_deref()
+                                                        == Some(cid_for_thread.as_str())
+                                                    {
+                                                        *guard = None;
+                                                    }
+                                                }
+                                                in_flight.store(false, Ordering::Release);
+                                                return;
+                                            }
+                                            let challenge =
+                                                termifai_core::bastion::InteractiveChallenge {
+                                                    challenge_id,
+                                                    provider_kind: bctx_clone.provider_kind,
+                                                    provider_name: bctx_clone.provider_name.clone(),
+                                                    title: format!(
+                                                        "{} OTP Verification",
+                                                        bctx_clone.provider_name
+                                                    ),
+                                                    prompt: prompt_line,
+                                                    hint: None,
+                                                    echo: false,
+                                                    kind: termifai_core::bastion::InteractiveChallengeKind::Otp,
+                                                    session_id: Some(sid_otp.clone()),
+                                                };
+                                            match bctx_clone.otp_broker.request_challenge(
+                                                &bctx_clone.app,
+                                                challenge,
+                                                std::time::Duration::from_secs(120),
+                                            ) {
+                                                Ok(code) => {
+                                                    if !auth_done.load(Ordering::Acquire) {
+                                                        if let Ok(mut sessions) =
+                                                            sessions_otp.lock()
+                                                        {
+                                                            if let Some(session) =
+                                                                sessions.get_mut(&sid_otp)
+                                                            {
+                                                                if !auth_done
+                                                                    .load(Ordering::Acquire)
+                                                                    && !session
+                                                                        .ready
+                                                                        .load(Ordering::Acquire)
+                                                                    && session
+                                                                        .alive
+                                                                        .load(Ordering::Acquire)
+                                                                {
+                                                                    let _ = session
+                                                                        .writer
+                                                                        .write_all(
+                                                                            format!("{code}\r")
+                                                                                .as_bytes(),
+                                                                        );
+                                                                    let _ = session.writer.flush();
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                Err(_) => {
+                                                    if !auth_done.load(Ordering::Acquire) {
+                                                        cancelled_flag
+                                                            .store(true, Ordering::Release);
+                                                    }
+                                                }
+                                            }
+                                            if let Ok(mut guard) = active_id.lock() {
+                                                if guard.as_deref()
+                                                    == Some(cid_for_thread.as_str())
+                                                {
+                                                    *guard = None;
+                                                }
+                                            }
+                                            in_flight.store(false, Ordering::Release);
+                                        });
+                                    }
+                                    PtyOtpEvent::None => {}
+                                }
+                            }
+                        }
                         if ready {
                             let raw = data.clone();
                             let visible = action_display_output(&display_for_reader, &data);
@@ -404,10 +545,24 @@ impl PtyManager {
                                 let _ = tx.send(visible);
                             }
                         } else if let Some(marker) = ready_marker.as_deref() {
-                            pending_output.push_str(&data);
+                            push_bounded(&mut pending_output, &data, 16_384);
+                            let interactive_tail = if skip_remote_bootstrap {
+                                find_entering_interactive_tail(&pending_output)
+                            } else {
+                                None
+                            };
+                            let has_otp_prompt = bastion_ctx.is_some()
+                                && !otp_cancelled.load(Ordering::Acquire)
+                                && (otp_in_flight.load(Ordering::Acquire)
+                                    || detect_ssh_otp_prompt(&pending_output).is_some());
+                            let allow_otp_fallback =
+                                bastion_ctx.is_none() || otp_cancelled.load(Ordering::Acquire);
+
                             if let Some(marker_end) =
                                 find_ready_marker_line(&pending_output, marker)
                             {
+                                auth_completed_for_otp.store(true, Ordering::Release);
+                                cancel_active_otp(&bastion_ctx, &active_otp_challenge_id);
                                 ready = true;
                                 ready_for_reader.store(true, Ordering::Release);
                                 connection_tracker.complete();
@@ -420,23 +575,40 @@ impl PtyManager {
                                     let _ = tx.send(cleaned);
                                 }
                                 pending_output.clear();
-                            } else if is_password_change_or_interactive_prompt(
-                                &pending_output,
-                                password_sent,
-                                password_for_prompt.is_none(),
-                            ) {
+                            } else if let Some(tail) = interactive_tail {
+                                auth_completed_for_otp.store(true, Ordering::Release);
+                                cancel_active_otp(&bastion_ctx, &active_otp_challenge_id);
+                                ready = true;
+                                ready_for_reader.store(true, Ordering::Release);
+                                connection_tracker.complete();
+                                let mut cleaned = strip_debug_logs(tail);
+                                if !cleaned.is_empty() && tail.ends_with('\n') {
+                                    cleaned.push_str("\r\n");
+                                }
+                                if !cleaned.is_empty() {
+                                    let _ = tx.send(cleaned);
+                                }
+                                pending_output.clear();
+                            } else if !has_otp_prompt
+                                && is_password_change_or_interactive_prompt_ex(
+                                    &pending_output,
+                                    password_sent,
+                                    password_for_prompt.is_none(),
+                                    allow_otp_fallback,
+                                )
+                            {
                                 ready = true;
                                 ready_for_reader.store(true, Ordering::Release);
                                 connection_tracker.complete();
                                 let _ = tx.send(strip_debug_logs(&pending_output));
                                 pending_output.clear();
                             } else if pending_output.len() > 8192 {
-                                let keep_from = pending_output.len().saturating_sub(8192);
-                                pending_output = pending_output[keep_from..].to_string();
+                                push_bounded(&mut pending_output, "", 8192);
                             }
                         }
                     }
                     Err(_) => {
+                        cancel_active_otp(&bastion_ctx, &active_otp_challenge_id);
                         if !ready {
                             connection_tracker.fail_current(
                                 "Connection failed before the SSH session became ready.",
@@ -1098,10 +1270,173 @@ fn find_ready_marker_line(output: &str, marker: &str) -> Option<usize> {
     None
 }
 
+fn push_bounded(buf: &mut String, data: &str, max_len: usize) {
+    buf.push_str(data);
+    if buf.len() > max_len {
+        let mut keep_from = buf.len().saturating_sub(max_len);
+        while keep_from < buf.len() && !buf.is_char_boundary(keep_from) {
+            keep_from += 1;
+        }
+        *buf = buf[keep_from..].to_string();
+    }
+}
+
+pub(crate) fn detect_ssh_auth_completed(text: &str) -> bool {
+    let lower = strip_ansi_escapes(text).to_ascii_lowercase();
+    lower.contains("debug1: authentication succeeded")
+        || lower.contains("authenticated to ")
+        || lower.contains("debug1: entering interactive session")
+}
+
+pub(crate) fn find_entering_interactive_tail(pending: &str) -> Option<&str> {
+    let lower = pending.to_ascii_lowercase();
+    let start = lower.find("debug1: entering interactive session")?;
+    let after = pending.get(start..)?;
+    match after.find('\n') {
+        Some(nl) => Some(&after[nl + 1..]),
+        None => Some(""),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PtyOtpEvent {
+    None,
+    AuthCompleted,
+    Prompt(String),
+}
+
+pub(crate) struct PtyOtpDetector {
+    recent_for_otp: String,
+    auth_tail: String,
+    auth_completed: bool,
+    attempts: u8,
+}
+
+impl PtyOtpDetector {
+    pub(crate) fn new() -> Self {
+        Self {
+            recent_for_otp: String::new(),
+            auth_tail: String::new(),
+            auth_completed: false,
+            attempts: 0,
+        }
+    }
+
+    pub(crate) fn attempts(&self) -> u8 {
+        self.attempts
+    }
+
+    pub(crate) fn feed(&mut self, chunk: &str, in_flight: bool, cancelled: bool) -> PtyOtpEvent {
+        push_bounded(&mut self.auth_tail, chunk, 1024);
+        if !self.auth_completed && detect_ssh_auth_completed(&self.auth_tail) {
+            self.auth_completed = true;
+            self.recent_for_otp.clear();
+            return PtyOtpEvent::AuthCompleted;
+        }
+        if self.auth_completed || cancelled || self.attempts >= 3 {
+            self.recent_for_otp.clear();
+            return PtyOtpEvent::None;
+        }
+        if in_flight {
+            // Drop any trailing sub-prompts or echoed bytes belonging to the
+            // currently-active challenge (for instance "[MFA auth]: " followed
+            // by "\r\nOPT> ") so they cannot fire a second modal after submit.
+            self.recent_for_otp.clear();
+            return PtyOtpEvent::None;
+        }
+
+        push_bounded(&mut self.recent_for_otp, chunk, 1024);
+        if let Some(prompt) = detect_ssh_otp_prompt(&self.recent_for_otp) {
+            self.attempts += 1;
+            self.recent_for_otp.clear();
+            return PtyOtpEvent::Prompt(prompt);
+        }
+        PtyOtpEvent::None
+    }
+}
+
+pub(crate) fn detect_ssh_otp_prompt(text: &str) -> Option<String> {
+    let stripped = strip_ansi_escapes(text);
+    let (preceding, current_line) = match stripped.rfind(['\r', '\n']) {
+        Some(idx) => (&stripped[..idx], &stripped[idx + 1..]),
+        None => ("", stripped.as_str()),
+    };
+    let candidate = current_line.trim();
+    if candidate.is_empty() {
+        return None;
+    }
+    let lower = candidate.to_ascii_lowercase();
+    if lower.starts_with("debug1:")
+        || lower.starts_with("debug2:")
+        || lower.starts_with("debug3:")
+    {
+        return None;
+    }
+    if !(candidate.ends_with(':')
+        || candidate.ends_with('>')
+        || candidate.ends_with('：')
+        || candidate.ends_with('?'))
+    {
+        return None;
+    }
+    let otp_markers = [
+        "[mfa",
+        "mfa auth",
+        "opt>",
+        "otp>",
+        "otp:",
+        "otp：",
+        "otp code",
+        "mfa code",
+        "one-time password",
+        "passcode",
+        "verification code",
+        "google authenticator",
+        "two-factor",
+        "2fa",
+    ];
+    if otp_markers.iter().any(|m| lower.contains(m)) {
+        return Some(candidate.to_string());
+    }
+    if candidate == ">" || candidate == ":" || candidate == "：" {
+        if let Some(prev_line) = preceding
+            .split(['\r', '\n'])
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+        {
+            let prev_lower = prev_line.to_ascii_lowercase();
+            if !prev_lower.starts_with("debug1:")
+                && !prev_lower.starts_with("debug2:")
+                && !prev_lower.starts_with("debug3:")
+                && otp_markers.iter().any(|m| prev_lower.contains(m))
+            {
+                return Some(prev_line.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 fn is_password_change_or_interactive_prompt(
     pending: &str,
     password_sent: bool,
     password_for_prompt_is_none: bool,
+) -> bool {
+    is_password_change_or_interactive_prompt_ex(
+        pending,
+        password_sent,
+        password_for_prompt_is_none,
+        true,
+    )
+}
+
+fn is_password_change_or_interactive_prompt_ex(
+    pending: &str,
+    password_sent: bool,
+    password_for_prompt_is_none: bool,
+    allow_otp_fallback: bool,
 ) -> bool {
     let lower = pending.to_lowercase();
     let cleaned = strip_ansi_escapes(&lower);
@@ -1131,16 +1466,18 @@ fn is_password_change_or_interactive_prompt(
         }
     }
 
-    let otp_prompts = [
-        "passcode:",
-        "verification code:",
-        "otp:",
-        "two-factor",
-        "2fa",
-    ];
-    for prompt in &otp_prompts {
-        if cleaned.contains(prompt) {
-            return true;
+    if allow_otp_fallback {
+        let otp_prompts = [
+            "passcode:",
+            "verification code:",
+            "otp:",
+            "two-factor",
+            "2fa",
+        ];
+        for prompt in &otp_prompts {
+            if cleaned.contains(prompt) {
+                return true;
+            }
         }
     }
 
@@ -2103,6 +2440,152 @@ mod tests {
             recovered,
             "Ctrl-C must interrupt the real Homai payload and return control to the shell"
         );
+    }
+
+    #[test]
+    fn detect_ssh_otp_prompt_matches_koko_and_openssh_mfa_only() {
+        assert_eq!(
+            detect_ssh_otp_prompt("debug1: Next authentication method: keyboard-interactive\r\n[MFA auth]: ").as_deref(),
+            Some("[MFA auth]:")
+        );
+        assert_eq!(
+            detect_ssh_otp_prompt("\x1b[32mOPT>\x1b[0m ").as_deref(),
+            Some("OPT>")
+        );
+        assert_eq!(
+            detect_ssh_otp_prompt("Verification code: ").as_deref(),
+            Some("Verification code:")
+        );
+        assert_eq!(
+            detect_ssh_otp_prompt("[MFA auth]\r\n> ").as_deref(),
+            Some("[MFA auth]")
+        );
+        assert_eq!(
+            detect_ssh_otp_prompt("[MFA 认证]: ").as_deref(),
+            Some("[MFA 认证]:")
+        );
+        assert!(detect_ssh_otp_prompt("[MFA auth]\r\n").is_none());
+        assert!(detect_ssh_otp_prompt("OPT> \r\n").is_none());
+        assert!(detect_ssh_otp_prompt("OPT> 123456").is_none());
+        assert!(detect_ssh_otp_prompt("[MFA auth] succeeded").is_none());
+        assert!(detect_ssh_otp_prompt("debug1: Authenticating to jms:2222 as alice").is_none());
+        assert!(detect_ssh_otp_prompt("alice@jms's password: ").is_none());
+        assert!(detect_ssh_otp_prompt("[user@prod-web ~]$ ").is_none());
+    }
+
+    #[test]
+    fn pty_otp_detector_two_chunk_koko_prompt_triggers_only_once() {
+        let mut detector = PtyOtpDetector::new();
+
+        // Chunk 1: keyboard-interactive primary prompt arrives.
+        assert_eq!(
+            detector.feed(
+                "debug1: Next authentication method: keyboard-interactive\r\n[MFA auth]: ",
+                false,
+                false,
+            ),
+            PtyOtpEvent::Prompt("[MFA auth]:".to_string())
+        );
+
+        // Chunk 2 arrives while modal #1 is open (in_flight = true). Must be ignored.
+        assert_eq!(
+            detector.feed("\r\nOPT> ", true, false),
+            PtyOtpEvent::None
+        );
+
+        // User submits OTP #1 (in_flight becomes false); OpenSSH echoes newline / code.
+        assert_eq!(detector.feed("\r\n", false, false), PtyOtpEvent::None);
+        assert_eq!(detector.feed("123456\r\n", false, false), PtyOtpEvent::None);
+
+        // Auth completes and shell banner opens; must fire AuthCompleted and never another Prompt.
+        assert_eq!(
+            detector.feed(
+                "debug1: Authentication succeeded (keyboard-interactive).\r\n",
+                false,
+                false,
+            ),
+            PtyOtpEvent::AuthCompleted
+        );
+        assert_eq!(
+            detector.feed(
+                "debug1: Entering interactive session.\r\n[2026-12-14 17:41:00] root@seacup-backend ~ # ",
+                false,
+                false,
+            ),
+            PtyOtpEvent::None
+        );
+        assert_eq!(detector.attempts(), 1);
+    }
+
+    #[test]
+    fn pty_otp_detector_instruction_then_opt_prompt_triggers_only_once() {
+        let mut detector = PtyOtpDetector::new();
+
+        assert_eq!(
+            detector.feed("[MFA auth]\r\n", false, false),
+            PtyOtpEvent::None
+        );
+        assert_eq!(
+            detector.feed("OPT> ", false, false),
+            PtyOtpEvent::Prompt("OPT>".to_string())
+        );
+
+        assert_eq!(detector.feed("\r\n", false, false), PtyOtpEvent::None);
+        assert_eq!(
+            detector.feed(
+                "debug1: Authenticated to jms.example.com ([10.0.0.10]:2222) using \"keyboard-interactive\".\r\n",
+                false,
+                false,
+            ),
+            PtyOtpEvent::AuthCompleted
+        );
+        assert_eq!(detector.attempts(), 1);
+    }
+
+    #[test]
+    fn pty_otp_detector_allows_genuine_retry_after_failed_otp() {
+        let mut detector = PtyOtpDetector::new();
+
+        // OpenSSH partial success after pubkey/password must NOT mark auth completed.
+        assert_eq!(
+            detector.feed("Authenticated with partial success.\r\n", false, false),
+            PtyOtpEvent::None
+        );
+        assert_eq!(
+            detector.feed(
+                "debug1: Next authentication method: keyboard-interactive\r\n[MFA auth]: ",
+                false,
+                false,
+            ),
+            PtyOtpEvent::Prompt("[MFA auth]:".to_string())
+        );
+
+        // Wrong OTP rejected; OpenSSH retries keyboard-interactive.
+        assert_eq!(detector.feed("\r\n", false, false), PtyOtpEvent::None);
+        assert_eq!(
+            detector.feed(
+                "Permission denied, please try again.\r\ndebug1: Next authentication method: keyboard-interactive\r\n[MFA auth]: ",
+                false,
+                false,
+            ),
+            PtyOtpEvent::Prompt("[MFA auth]:".to_string())
+        );
+        assert_eq!(detector.attempts(), 2);
+    }
+
+    #[test]
+    fn find_entering_interactive_tail_extracts_post_session_output() {
+        let raw = concat!(
+            "debug1: Next authentication method: keyboard-interactive\r\n",
+            "[MFA auth]: \r\n",
+            "debug1: Authentication succeeded (keyboard-interactive).\r\n",
+            "debug1: Entering interactive session.\r\n",
+            "debug1: pledge: filesystem\r\n",
+            "[2026-12-14 17:41:00] root@seacup-backend ~ # ",
+        );
+        let tail = find_entering_interactive_tail(raw).expect("interactive tail");
+        let cleaned = strip_debug_logs(tail);
+        assert_eq!(cleaned, "[2026-12-14 17:41:00] root@seacup-backend ~ # ");
     }
 
     #[test]

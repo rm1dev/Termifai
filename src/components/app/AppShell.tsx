@@ -16,9 +16,12 @@ import { posixShellQuote } from "@/lib/shell-quote";
 import { subscribe } from "@/lib/api/transport";
 import { forceQuitApp, openSettingsWindow, quitApp, takePendingOpenFolders } from "@/lib/api/terminal";
 import { listSshKeys } from "@/lib/api/ssh-keys";
+import { prepareBastionSshLaunch } from "@/lib/api/bastion";
 import { pushSyncSettingsCache } from "@/lib/sync-settings-cache";
+import { toast } from "sonner";
 import {
   Server,
+  Shield,
   Network,
   Braces,
   KeyRound,
@@ -81,6 +84,8 @@ import { EmptyState } from "@/components/shared/modal-primitives";
 import { PortForwardingView } from "@/features/port-forwarding/PortForwardingView";
 import { SshKeysView } from "@/features/ssh-keys/SshKeysView";
 import { HostsView } from "@/features/hosts/HostsView";
+import { ProvidersView } from "@/features/providers/ProvidersView";
+import { OtpChallengeModal } from "./OtpChallengeModal";
 import { SftpView } from "@/features/sftp/SftpView";
 import { DashboardView } from "@/features/dashboard/DashboardView";
 import { SnippetsView } from "@/features/snippets/SnippetsView";
@@ -88,6 +93,7 @@ import { SnippetsView } from "@/features/snippets/SnippetsView";
 const sidebarItems: { key: SidebarKey; label: string; icon: typeof Server }[] = [
   { key: "dashboard", label: "Dashboard", icon: LayoutDashboard },
   { key: "hosts", label: "Hosts", icon: Server },
+  { key: "providers", label: "Providers", icon: Shield },
   { key: "port-forwarding", label: "Port Forwarding", icon: Network },
   { key: "snippets", label: "Snippets", icon: Braces },
   { key: "ssh-keys", label: "SSH Keys", icon: KeyRound },
@@ -170,6 +176,37 @@ export function AppShell({
 
   const openSshTerminal = async (host: Host) => {
     const id = `t-ssh-${host.id}-${Date.now()}`;
+    const readyMarker = `__TERMIFAI_CONNECTED_${Date.now()}__`;
+
+    if (host.bastion) {
+      try {
+        const prepared = await prepareBastionSshLaunch(host.id, readyMarker);
+        const baseTitle = prepared.connectionTitle || host.name || host.hostname;
+        setTabs((currentTabs) => {
+          const existingCount = currentTabs.filter((t) => t.hostId === host.id).length;
+          const title = existingCount > 0 ? `${baseTitle} (${existingCount + 1})` : baseTitle;
+          return [
+            ...currentTabs,
+            {
+              id,
+              kind: "terminal",
+              title,
+              closable: true,
+              initialCommand: prepared.command,
+              readyMarker,
+              connectionLabel: prepared.connectionLabel,
+              connectionTitle: baseTitle,
+              hostId: host.id,
+            },
+          ];
+        });
+        setActiveTab(id);
+      } catch (err) {
+        toast.error("SSH connection failed", { description: String(err) });
+      }
+      return;
+    }
+
     let keyArg = "";
     if (host.sshKeyId) {
       try {
@@ -181,7 +218,6 @@ export function AppShell({
       }
     }
     const portArg = host.port && host.port !== 22 ? ` -p ${host.port}` : "";
-    const readyMarker = `__TERMIFAI_CONNECTED_${Date.now()}__`;
     // مسیر working dir رو quote کن وگرنه فاصله/متاکاراکتر شل ریموت رو می‌شکنه یا تزریق می‌کنه
     const cdPart = host.workingDirectory?.trim()
       ? `cd ${posixShellQuote(host.workingDirectory.trim())} 2>/dev/null; `
@@ -626,7 +662,15 @@ export function AppShell({
                       <Sidebar active={activeSidebar} onChange={setActiveSidebar} variant={variant} />
                       <main className="flex min-w-0 flex-1 flex-col">
                         {activeSidebar === "dashboard" && <DashboardView />}
-                        {activeSidebar === "hosts" && <HostsView onNewTerminal={() => newTab("terminal")} onNewSftp={(host?) => openSftpSession(host)} onConnectHost={(host) => void openSshTerminal(host)} />}
+                        {activeSidebar === "hosts" && (
+                          <HostsView
+                            onNewTerminal={() => newTab("terminal")}
+                            onNewSftp={(host?) => openSftpSession(host)}
+                            onConnectHost={(host) => void openSshTerminal(host)}
+                            onOpenProviders={() => setActiveSidebar("providers")}
+                          />
+                        )}
+                        {activeSidebar === "providers" && <ProvidersView />}
                         {activeSidebar === "port-forwarding" && <PortForwardingView />}
                         {activeSidebar === "snippets" && <SnippetsView />}
                         {activeSidebar === "ssh-keys" && <SshKeysView />}
@@ -653,6 +697,7 @@ export function AppShell({
         )}
       </div>
 
+      <OtpChallengeModal />
     </div>
   );
 }

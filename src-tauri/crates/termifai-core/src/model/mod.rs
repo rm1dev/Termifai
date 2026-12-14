@@ -1,3 +1,4 @@
+pub mod bastion;
 pub mod forwards;
 pub mod hosts;
 pub mod homai;

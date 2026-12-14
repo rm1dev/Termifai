@@ -1,3 +1,4 @@
+pub mod bastion;
 pub mod crypto;
 pub mod homai_actions;
 pub mod homai_api;

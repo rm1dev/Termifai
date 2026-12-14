@@ -5453,6 +5453,7 @@ dependencies = [
  "argon2",
  "base64 0.22.1",
  "chacha20poly1305",
+ "hmac",
  "oauth2",
  "rand 0.8.6",
  "reqwest 0.12.28",
