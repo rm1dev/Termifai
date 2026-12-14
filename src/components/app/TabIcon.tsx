@@ -1,4 +1,4 @@
-import { Folder, LayoutGrid, Server, TerminalSquare } from "lucide-react";
+import { Folder, LayoutDashboard, LayoutGrid, Server, TerminalSquare } from "lucide-react";
 import { HomaiIcon } from "@/features/homai/HomaiIcon";
 import type { AppTab } from "./types";
 
@@ -11,6 +11,8 @@ export function TabIcon({ tab, homaiOpen = false }: { tab: AppTab; homaiOpen?: b
       <TerminalSquare className="h-3.5 w-3.5 shrink-0 text-[var(--color-brand-green)]" />
     ) : tab.kind === "sftp" ? (
       <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--color-brand-cyan)]" />
+    ) : tab.kind === "dashboard" ? (
+      <LayoutDashboard className="h-3.5 w-3.5 shrink-0 text-[var(--color-brand-cyan)]" />
     ) : (
       <LayoutGrid className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
     );

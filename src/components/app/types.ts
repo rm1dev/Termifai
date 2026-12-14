@@ -38,7 +38,7 @@ export type SidebarKey =
   | "ssh-keys"
   | "logs";
 
-export type TabKind = "vaults" | "sftp" | "terminal";
+export type TabKind = "vaults" | "sftp" | "terminal" | "dashboard";
 
 export interface AppTab {
   id: string;
@@ -56,6 +56,9 @@ export interface AppTab {
   // SFTP-specific fields
   sftpSessionId?: string;     // backend SFTP session ID once connected
   sftpHostId?: string;        // which host this SFTP tab is for
+  // Dashboard-specific fields
+  dashboardHostId?: string;   // which host this dashboard tab is for
+  dashboardHost?: Host;       // initial host snapshot for instant render
 }
 
 export type SnippetKind = "text" | "command" | "script";

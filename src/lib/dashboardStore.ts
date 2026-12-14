@@ -99,13 +99,21 @@ const OVERVIEW_INTERVAL_INACTIVE_MS = 120_000;
 // slower interval anymore.
 const DETAIL_INTERVAL_MS = 5_000;
 
+export interface DashboardTransport {
+  call: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  subscribe: <T>(event: string, handler: (event: { payload: T }) => void) => Promise<() => void>;
+}
+
 /**
  * Module-level singleton so dashboard polling and connection state survive the
  * DashboardView component being unmounted (e.g. when the user switches sidebar tabs).
  * Sessions are only torn down on app quit (backend-side reset) or when a host is
- * explicitly dropped from the tracked set via reconcile().
+ * explicitly dropped from both overview reconciliation and active detail views.
  */
-class DashboardStore {
+export class DashboardStore {
+  private overviewHostIds = new Set<string>();
+  private detailRefCounts = new Map<string, number>();
+  private detailIntervals = new Map<string, ReturnType<typeof setInterval>>();
   private trackedHostIds = new Set<string>();
   private stats: Record<string, HostPollResult> = {};
   private status: Record<string, HostStatusEntry> = {};
@@ -115,6 +123,11 @@ class DashboardStore {
   private subscribed = false;
   private overviewInterval: ReturnType<typeof setInterval> | null = null;
   private visible = false;
+
+  constructor(
+    private readonly transport: DashboardTransport = { call, subscribe },
+    private readonly detailIntervalMs = DETAIL_INTERVAL_MS,
+  ) {}
 
   subscribe = (fn: () => void): (() => void) => {
     this.listeners.add(fn);
@@ -127,7 +140,14 @@ class DashboardStore {
 
   getStats = (): Record<string, HostPollResult> => this.stats;
   getStatus = (): Record<string, HostStatusEntry> => this.status;
+  getHostStatus = (hostId: string): HostStatusEntry | undefined => this.status[hostId];
   getDetailCache = (hostId: string): HostPollResult | null => this.detailCache[hostId] ?? null;
+
+  pollHostDetail = (hostId: string): void => {
+    this.transport
+      .call("dashboard_poll", { wantProcesses: true, wantContainers: true, hostId })
+      .catch(console.error);
+  };
 
   setVisible(visible: boolean) {
     if (this.visible === visible) return;
@@ -141,14 +161,71 @@ class DashboardStore {
   }
 
   /** Connects any host in `hostIds` not yet tracked, and disconnects tracked hosts no
-   *  longer present. Call only with an authoritative (post-load) host list — an empty
-   *  array during a transient loading state should not be passed here. */
+   *  longer present in either the overview list or any open detail view. Call only with
+   *  an authoritative (post-load) host list — an empty array during a transient loading
+   *  state should not be passed here. */
   reconcile(hostIds: string[]) {
-    const next = new Set(hostIds);
-    const toAdd = hostIds.filter((id) => !this.trackedHostIds.has(id));
-    const toRemove = [...this.trackedHostIds].filter((id) => !next.has(id));
+    this.overviewHostIds = new Set(hostIds);
+    this.syncTrackedHosts();
+  }
 
-    if (toAdd.length === 0 && toRemove.length === 0) return;
+  /**
+   * Acquires ref-counted detail polling & container watching for `hostId`.
+   * Keeps the host actor connected even if `hostId` is absent from the overview list
+   * (e.g. standalone host dashboard tab before overview opens or with overview hidden).
+   */
+  acquireDetail(hostId: string): () => void {
+    this.ensureSubscribed();
+    const wasTracked = this.trackedHostIds.has(hostId);
+    const prevCount = this.detailRefCounts.get(hostId) ?? 0;
+    this.detailRefCounts.set(hostId, prevCount + 1);
+    this.syncTrackedHosts();
+
+    if (prevCount === 0) {
+      if (wasTracked) {
+        this.pollHostDetail(hostId);
+        this.transport
+          .call("dashboard_watch_containers", { hostId, watch: true })
+          .catch(console.error);
+      }
+      const timer = setInterval(() => this.pollHostDetail(hostId), this.detailIntervalMs);
+      this.detailIntervals.set(hostId, timer);
+    }
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+
+      const current = this.detailRefCounts.get(hostId) ?? 0;
+      if (current <= 1) {
+        this.detailRefCounts.delete(hostId);
+        const timer = this.detailIntervals.get(hostId);
+        if (timer !== undefined) {
+          clearInterval(timer);
+          this.detailIntervals.delete(hostId);
+        }
+        this.syncTrackedHosts();
+        if (this.trackedHostIds.has(hostId)) {
+          this.transport
+            .call("dashboard_watch_containers", { hostId, watch: false })
+            .catch(console.error);
+        }
+      } else {
+        this.detailRefCounts.set(hostId, current - 1);
+      }
+    };
+  }
+
+  private syncTrackedHosts() {
+    const desired = new Set<string>([...this.overviewHostIds, ...this.detailRefCounts.keys()]);
+    const toAdd = [...desired].filter((id) => !this.trackedHostIds.has(id));
+    const toRemove = [...this.trackedHostIds].filter((id) => !desired.has(id));
+
+    if (toAdd.length === 0 && toRemove.length === 0) {
+      this.startOverviewInterval();
+      return;
+    }
 
     this.ensureSubscribed();
 
@@ -165,12 +242,40 @@ class DashboardStore {
     this.notify();
 
     if (toAdd.length > 0) {
-      call("dashboard_connect", { hostIds: toAdd })
-        .then(() => call("dashboard_poll", { wantProcesses: false, wantContainers: false, hostId: null }))
+      this.transport
+        .call("dashboard_connect", { hostIds: toAdd })
+        .then(() => {
+          const staleIds = toAdd.filter((id) => !this.trackedHostIds.has(id));
+          if (staleIds.length > 0) {
+            this.transport
+              .call("dashboard_disconnect", { hostIds: staleIds })
+              .catch(console.error);
+          }
+
+          const activeOverviewOnly = toAdd.filter(
+            (id) => this.trackedHostIds.has(id) && (this.detailRefCounts.get(id) ?? 0) === 0,
+          );
+          if (activeOverviewOnly.length > 0) {
+            this.transport
+              .call("dashboard_poll", { wantProcesses: false, wantContainers: false, hostId: null })
+              .catch(console.error);
+          }
+
+          for (const id of toAdd) {
+            if (this.trackedHostIds.has(id) && (this.detailRefCounts.get(id) ?? 0) > 0) {
+              this.transport
+                .call("dashboard_watch_containers", { hostId: id, watch: true })
+                .catch(console.error);
+              this.pollHostDetail(id);
+            }
+          }
+        })
         .catch(console.error);
     }
     if (toRemove.length > 0) {
-      call("dashboard_disconnect", { hostIds: toRemove }).catch(console.error);
+      this.transport
+        .call("dashboard_disconnect", { hostIds: toRemove })
+        .catch(console.error);
     }
 
     this.startOverviewInterval();
@@ -180,55 +285,70 @@ class DashboardStore {
     if (this.subscribed) return;
     this.subscribed = true;
 
-    subscribe<HostPollResult>("dash:stat", ({ payload }) => {
-      if (!this.trackedHostIds.has(payload.hostId)) return;
-      this.stats = { ...this.stats, [payload.hostId]: payload };
+    this.transport
+      .subscribe<HostPollResult>("dash:stat", ({ payload }) => {
+        if (!this.trackedHostIds.has(payload.hostId)) return;
+        this.stats = { ...this.stats, [payload.hostId]: payload };
 
-      // Merge into the detail cache too, preserving whichever of processes/containers
-      // this particular poll didn't request — every dash:stat (overview or detail poll)
-      // updates the same per-host snapshot so re-opening a host's detail view is instant.
-      const prevDetail = this.detailCache[payload.hostId];
-      this.detailCache = {
-        ...this.detailCache,
-        [payload.hostId]: {
-          ...payload,
-          processes: payload.processes ?? prevDetail?.processes ?? null,
-          containers: payload.containers ?? prevDetail?.containers ?? null,
-        },
-      };
+        // Merge into the detail cache too, preserving whichever of processes/containers
+        // this particular poll didn't request — every dash:stat (overview or detail poll)
+        // updates the same per-host snapshot so re-opening a host's detail view is instant.
+        const prevDetail = this.detailCache[payload.hostId];
+        this.detailCache = {
+          ...this.detailCache,
+          [payload.hostId]: {
+            ...payload,
+            processes: payload.processes ?? prevDetail?.processes ?? null,
+            containers: payload.containers ?? prevDetail?.containers ?? null,
+          },
+        };
 
-      // A successful poll implies the host is online — keep status in sync even if a
-      // dash:status "online" event was coalesced, and carry the fresh ping value.
-      const prevStatus = this.status[payload.hostId];
-      this.status = {
-        ...this.status,
-        [payload.hostId]: {
-          phase: payload.ok ? "online" : prevStatus?.phase ?? "offline",
-          latencyMs: payload.ok ? payload.latencyMs : prevStatus?.latencyMs ?? null,
-          error: payload.error,
-        },
-      };
-      this.notify();
-    });
+        // A successful poll implies the host is online — keep status in sync even if a
+        // dash:status "online" event was coalesced, and carry the fresh ping value.
+        const prevStatus = this.status[payload.hostId];
+        this.status = {
+          ...this.status,
+          [payload.hostId]: {
+            phase: payload.ok ? "online" : prevStatus?.phase ?? "offline",
+            latencyMs: payload.ok ? payload.latencyMs : prevStatus?.latencyMs ?? null,
+            error: payload.error,
+          },
+        };
+        this.notify();
+      })
+      .catch(console.error);
 
-    subscribe<DashStatusEvent>("dash:status", ({ payload }) => {
-      if (!this.trackedHostIds.has(payload.hostId)) return;
-      const prev = this.status[payload.hostId];
-      this.status = {
-        ...this.status,
-        [payload.hostId]: {
-          phase: payload.phase,
-          latencyMs: payload.phase === "online" ? prev?.latencyMs ?? null : null,
-          error: payload.error,
-        },
-      };
-      this.notify();
-    });
+    this.transport
+      .subscribe<DashStatusEvent>("dash:status", ({ payload }) => {
+        if (!this.trackedHostIds.has(payload.hostId)) return;
+        const prev = this.status[payload.hostId];
+        this.status = {
+          ...this.status,
+          [payload.hostId]: {
+            phase: payload.phase,
+            latencyMs: payload.phase === "online" ? prev?.latencyMs ?? null : null,
+            error: payload.error,
+          },
+        };
+        this.notify();
+
+        if (
+          payload.phase === "online" &&
+          prev?.phase !== "online" &&
+          (this.detailRefCounts.get(payload.hostId) ?? 0) > 0
+        ) {
+          this.transport
+            .call("dashboard_watch_containers", { hostId: payload.hostId, watch: true })
+            .catch(console.error);
+          this.pollHostDetail(payload.hostId);
+        }
+      })
+      .catch(console.error);
   }
 
   private startOverviewInterval() {
     if (this.overviewInterval !== null) clearInterval(this.overviewInterval);
-    if (this.trackedHostIds.size === 0) {
+    if (this.overviewHostIds.size === 0) {
       this.overviewInterval = null;
       return;
     }
@@ -237,8 +357,10 @@ class DashboardStore {
   }
 
   private pollOverview() {
-    if (this.trackedHostIds.size === 0) return;
-    call("dashboard_poll", { wantProcesses: false, wantContainers: false, hostId: null }).catch(console.error);
+    if (this.overviewHostIds.size === 0) return;
+    this.transport
+      .call("dashboard_poll", { wantProcesses: false, wantContainers: false, hostId: null })
+      .catch(console.error);
   }
 }
 

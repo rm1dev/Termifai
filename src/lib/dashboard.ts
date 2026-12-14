@@ -1,8 +1,6 @@
-import { call } from "./api/transport";
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import {
   dashboardStore,
-  DETAIL_INTERVAL_MS,
   type HostPollResult,
   type HostStatusEntry,
   type HostPhase,
@@ -79,41 +77,27 @@ export function useDashboard(hostIds: string[] | null): {
 /** For detail view of a specific host */
 export function useHostDetail(hostId: string | null): {
   detail: HostPollResult | null;
+  status: HostStatusEntry | undefined;
   refresh: () => void;
 } {
   const detail = useSyncExternalStore(dashboardStore.subscribe, () =>
     hostId ? dashboardStore.getDetailCache(hostId) : null,
+  );
+  const status = useSyncExternalStore(dashboardStore.subscribe, () =>
+    hostId ? dashboardStore.getHostStatus(hostId) : undefined,
   );
   const hostIdRef = useRef(hostId);
   hostIdRef.current = hostId;
 
   const refreshDetail = () => {
     if (!hostIdRef.current) return;
-    call("dashboard_poll", { wantProcesses: true, wantContainers: true, hostId: hostIdRef.current }).catch(
-      console.error,
-    );
+    dashboardStore.pollHostDetail(hostIdRef.current);
   };
 
   useEffect(() => {
     if (!hostId) return;
-
-    refreshDetail();
-    // Tells the actor to start a docker-events watcher for near-1s container state changes
-    // (a container dying between two 5s polls shouldn't take up to 5s to show up).
-    call("dashboard_watch_containers", { hostId, watch: true }).catch(console.error);
-
-    // Processes and containers are requested together on the same 5s cadence. The batched
-    // docker collection (single exec regardless of container count) makes this cheap enough
-    // that container state — often more important than host-level CPU/RAM — doesn't lag
-    // 30s behind everything else.
-    const interval = setInterval(refreshDetail, DETAIL_INTERVAL_MS);
-
-    return () => {
-      clearInterval(interval);
-      call("dashboard_watch_containers", { hostId, watch: false }).catch(console.error);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return dashboardStore.acquireDetail(hostId);
   }, [hostId]);
 
-  return { detail, refresh: refreshDetail };
+  return { detail, status, refresh: refreshDetail };
 }
