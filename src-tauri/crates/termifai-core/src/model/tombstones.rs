@@ -9,6 +9,7 @@ pub enum EntityKind {
     SnippetGroup,
     PortForward,
     SshKey,
+    HomaiMemory,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]

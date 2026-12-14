@@ -99,6 +99,9 @@ interface Props {
   connectionTitle?: string;
   isActive?: boolean;
   onClose?: () => void;
+  onAskHomai?: (text: string) => void;
+  focusRequest?: number;
+  suppressAutoFocus?: boolean;
   onSessionCreated?: (sessionId: string) => void;
   /**
    * Quick Terminal glass mode: xterm paints its own opaque background canvas,
@@ -239,7 +242,7 @@ function EnumDropdown({
   );
 }
 
-export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker, connectionLabel, connectionTitle, isActive, onClose, onSessionCreated, transparentBackground, owner }: Props) {
+export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker, connectionLabel, connectionTitle, isActive, onClose, onSessionCreated, onAskHomai, focusRequest, suppressAutoFocus, transparentBackground, owner }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const [isConnecting, setIsConnecting] = useState(Boolean(readyMarker && !sessionId));
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatusPayload>(initialConnectionStatus);
@@ -288,6 +291,15 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   };
   const shortcutsRefLocal = useRef<ShortcutMap>(loadShortcuts());
   const termRef = useRef<Terminal | null>(null);
+  useEffect(() => {
+    const focus = (event: Event) => {
+      const target = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
+      if (target === sessionId && isActive) termRef.current?.focus();
+    };
+    window.addEventListener("homai:focus-terminal", focus);
+    return () => window.removeEventListener("homai:focus-terminal", focus);
+  }, [sessionId, isActive]);
+
   const sessionRef = useRef<string | null>(sessionId ?? null);
   const unlistenOutputRef = useRef<UnlistenFn | null>(null);
   const unlistenExitRef = useRef<UnlistenFn | null>(null);
@@ -306,9 +318,11 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   const appThemeRef = useRef<AppTheme>(loadAppTheme());
   // Cmd+K / Clear menu — created inside effect because it needs term and highlighter
   const clearTerminalRef = useRef<(() => void) | null>(null);
+  const contextMenuFocusRef = useRef<"terminal" | "homai">("terminal");
   const isInitializedRef = useRef(false);
   const mountCountRef = useRef(0);
   const notifiedSessionRef = useRef<string | null>(sessionId ?? null);
+  const confirmedSessionRef = useRef<string | null>(null);
   const appearanceRequestRef = useRef(0);
   const reconnectAttemptRef = useRef(0);
   const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -320,6 +334,11 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   // every tab's XTerminal (including hidden ones) mounts this listener — so
   // handlers read isActive from a ref to ignore drops over background tabs.
   const isActiveRef = useRef(isActive);
+  const suppressAutoFocusRef = useRef(suppressAutoFocus);
+  suppressAutoFocusRef.current = suppressAutoFocus;
+  const focusTerminalIfAllowed = useCallback(() => {
+    if (isActiveRef.current && !suppressAutoFocusRef.current) termRef.current?.focus();
+  }, []);
   useEffect(() => {
     isActiveRef.current = isActive;
   }, [isActive]);
@@ -429,6 +448,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       // live session — otherwise it stays pinned to the pre-reconnect id and
       // any later resync of sessionRef.current from that stale prop makes
       // every keystroke write into a dead/nonexistent session.
+      confirmedSessionRef.current = info.id;
       notifiedSessionRef.current = info.id;
       onSessionCreated?.(info.id);
       if (staleSid && staleSid !== info.id) {
@@ -530,6 +550,11 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       })
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!focusRequest || !isActive) return;
+    focusTerminalIfAllowed();
+  }, [focusRequest, isActive, focusTerminalIfAllowed]);
 
   const refocusTerminal = useCallback(() => {
     setTimeout(() => termRef.current?.focus(), 50);
@@ -907,7 +932,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
     });
     term.open(ref.current);
     termRef.current = term;
-    requestAnimationFrame(() => term.focus());
+    requestAnimationFrame(focusTerminalIfAllowed);
 
     // Semantic highlighting (URLs, IPs, paths, emails, ids, timestamps, log
     // keywords), colored from the active theme's own xterm palette so each
@@ -1073,11 +1098,25 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
     // transient, too-small intermediate size rather than the final one.
     const waitForLayoutAndFit = (): Promise<void> =>
       new Promise((resolve) => {
+        let completed = false;
+        let frame = 0;
+        const finish = () => {
+          if (completed) return;
+          completed = true;
+          clearTimeout(deadline);
+          cancelAnimationFrame(frame);
+          safeFit();
+          resolve();
+        };
+        // Background WKWebViews can suspend animation frames. Startup still
+        // needs a bounded path; normal foreground sessions use settled frames.
+        const deadline = setTimeout(finish, 1200);
         let attempts = 0;
         let lastW = -1;
         let lastH = -1;
         let stableFrames = 0;
         const tick = () => {
+          if (completed) return;
           const el = ref.current;
           const w = el?.clientWidth ?? 0;
           const h = el?.clientHeight ?? 0;
@@ -1091,22 +1130,22 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
               } catch {
                 /* element not visible yet */
               }
-              resolve();
+              finish();
               return;
             }
           }
           if (++attempts < 60) {
-            requestAnimationFrame(tick);
+            frame = requestAnimationFrame(tick);
           } else {
             try {
               fit.fit();
             } catch {
               /* element not visible yet */
             }
-            resolve();
+            finish();
           }
         };
-        requestAnimationFrame(tick);
+        frame = requestAnimationFrame(tick);
       });
 
     const ro = new ResizeObserver(safeFit);
@@ -1391,7 +1430,13 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
           // Character-cell measurements (and therefore fit()'s cols/rows)
           // depend on the terminal font actually being loaded — fitting
           // against a fallback font can under/over-count columns.
-          await ensureTerminalFontLoaded(appearance).catch(() => {});
+          await new Promise<void>(resolve => {
+            const deadline = setTimeout(resolve, 1500);
+            void ensureTerminalFontLoaded(appearance).catch(() => {}).finally(() => {
+              clearTimeout(deadline);
+              resolve();
+            });
+          });
           await waitForLayoutAndFit();
 
           if (destroyed) return abort();
@@ -1410,6 +1455,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
           if (destroyed) return abort(info.id);
 
           sessionRef.current = info.id;
+          confirmedSessionRef.current = info.id;
           notifiedSessionRef.current = info.id;
           lineTrackerRef.current = emptyLineTracker();
           onSessionCreated?.(info.id);
@@ -1557,7 +1603,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   const failedIndex = connectionStatus.status === "failed" ? safeActiveIndex : -1;
   // Notify parent when session is created
   useEffect(() => {
-    const sid = sessionRef.current;
+    const sid = confirmedSessionRef.current;
     if (sid && onSessionCreated && notifiedSessionRef.current !== sid) {
       notifiedSessionRef.current = sid;
       onSessionCreated(sid);
@@ -1603,15 +1649,15 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   // Re-fit and focus when this tab becomes active
   useEffect(() => {
     if (!isActive || isConnecting) return;
-    fitWhenLaidOut(() => requestAnimationFrame(() => termRef.current?.focus()));
-  }, [isActive, isConnecting, fitWhenLaidOut]);
+    fitWhenLaidOut(() => requestAnimationFrame(focusTerminalIfAllowed));
+  }, [isActive, isConnecting, fitWhenLaidOut, focusTerminalIfAllowed]);
 
   // Focus terminal when connection overlay is dismissed
   useEffect(() => {
     if (!isConnecting && termRef.current) {
-      fitWhenLaidOut(() => requestAnimationFrame(() => termRef.current?.focus()));
+      fitWhenLaidOut(() => requestAnimationFrame(focusTerminalIfAllowed));
     }
-  }, [isConnecting, fitWhenLaidOut]);
+  }, [isConnecting, fitWhenLaidOut, focusTerminalIfAllowed]);
 
   // ── Snippet Palette Logic ──────────────────────────────────────────────────
 
@@ -1739,8 +1785,10 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   // Reset index when query changes
   useEffect(() => { setSnippetIndex(0); }, [snippetQuery]);
 
+  // Canvas width must not become this flex item's minimum/basis: that creates
+  // repeated fit/resize feedback when the assistant takes space beside it.
   return (
-    <div className="relative h-full w-full bg-background">
+    <div className="relative h-full w-full min-w-0 flex-1 bg-background">
       {findOpen && (
         <TerminalFindBar
           options={findOptions}
@@ -2013,9 +2061,12 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
               className="z-50 min-w-[180px] overflow-hidden rounded-lg border border-border bg-popover p-1 shadow-xl"
               onCloseAutoFocus={(e) => {
                 e.preventDefault();
-                refocusTerminal();
+                const target = contextMenuFocusRef.current;
+                contextMenuFocusRef.current = "terminal";
+                if (target === "terminal") refocusTerminal();
               }}
             >
+              {onAskHomai && <ContextMenu.Item className={menuItemCls} disabled={!hasSelection} onSelect={() => { const term = termRef.current; if (term) { contextMenuFocusRef.current = "homai"; onAskHomai(getRtlAwareSelection(term)); } }}>Ask Homai about selection</ContextMenu.Item>}
               <ContextMenu.Item className={menuItemCls} disabled={!hasSelection} onSelect={copySelection}>
                 <span className="flex-1">Copy</span>
                 <MenuShortcut binding={shortcutsRefLocal.current["terminal-copy"]} />

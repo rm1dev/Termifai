@@ -18,12 +18,17 @@ export const terminalFonts = [
   "Vazir Code",
 ] as const;
 
+export const textFonts = ["System", "Vazirmatn", "Vazir", "Inter", "Tahoma", "Arial"] as const;
+export type TextFont = (typeof textFonts)[number];
+
 export type TerminalFont = (typeof terminalFonts)[number];
 
 export interface TerminalAppearance {
   fontFamily: TerminalFont;
   fontSize: number;
   lineHeight: number;
+  textFontFamily?: TextFont;
+  textFontSize?: number;
 }
 
 export const terminalAppearanceChangedEvent = "termifai:terminal-appearance-changed";
@@ -33,6 +38,8 @@ export const defaultTerminalAppearance: TerminalAppearance = {
   fontFamily: "Vazir Code",
   fontSize: 12,
   lineHeight: 1.1,
+  textFontFamily: "System",
+  textFontSize: 14,
 };
 
 const fallbackFontFamily = "ui-monospace, monospace";
@@ -123,7 +130,7 @@ export function loadTerminalAppearance(): TerminalAppearance {
         ? clampTerminalLineHeight(parsed.lineHeight)
         : defaultTerminalAppearance.lineHeight;
 
-    return { fontFamily, fontSize, lineHeight };
+    return { fontFamily, fontSize, lineHeight, textFontFamily: textFonts.includes(parsed.textFontFamily as TextFont) ? parsed.textFontFamily : "System", textFontSize: typeof parsed.textFontSize === "number" && Number.isFinite(parsed.textFontSize) ? Math.max(10, Math.min(24, parsed.textFontSize)) : 14 };
   } catch {
     return defaultTerminalAppearance;
   }

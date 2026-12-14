@@ -1,0 +1,12 @@
+{
+  "repository": "https://github.com/hashicorp/agent-skills",
+  "revision": "5e30fa5c867ba6777c37e4206babfd08049c396f",
+  "license": "MPL-2.0",
+  "upstreamPath": "plugins/terraform/skills/terraform-style-guide",
+  "modified": false,
+  "sha256": {
+    "LICENSE": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04",
+    "terraform-style-guide/SKILL.md": "3a5c2e06a1daa07600d03f48328d1479284e7a9d59d66b2663693ca972080e22",
+    "terraform-style-guide/SECURITY.md": "3dc8ffa10139e9772c5c102fee6377f66f5167bd043a7c43e6e5df682dc75f92"
+  }
+}

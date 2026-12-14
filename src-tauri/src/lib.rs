@@ -1,5 +1,19 @@
 pub mod dashboard;
 mod global_hotkey;
+mod homai;
+mod homai_approval;
+mod homai_claude;
+mod homai_cli;
+mod homai_codex;
+mod homai_dispatch;
+mod homai_environment;
+mod homai_kiro;
+mod homai_models;
+mod homai_process;
+mod homai_requests;
+mod homai_rpc;
+mod homai_stream;
+mod homai_transfer;
 mod hosts;
 mod port_forwarding;
 mod pty_manager;
@@ -103,6 +117,15 @@ struct AppState {
     hosts_store: store::JsonStore<hosts::HostsVault>,
     port_forward_store: store::JsonStore<port_forwarding::PortForwardVault>,
     snippets_store: store::JsonStore<snippets::SnippetsVault>,
+    homai_approvals: std::sync::Mutex<
+        std::collections::HashMap<(String, String), tokio::sync::oneshot::Sender<bool>>,
+    >,
+    homai_requests: std::sync::Mutex<homai_requests::Requests>,
+    homai_cache: homai::HomaiRuntimeCache,
+    homai_api_store: store::JsonStore<termifai_core::model::homai::CompatibleApiConfig>,
+    homai_memory_store: store::JsonStore<Vec<termifai_core::model::homai::HomaiMemory>>,
+    /// Local memory mutations and normal sync finalization share this gate.
+    homai_memory_mutations: std::sync::Mutex<()>,
     vault_settings_store: store::JsonStore<vault::VaultSettings>,
     vault_crypto_store: store::JsonStore<vault::CryptoVault>,
     tombstones_store: store::JsonStore<tombstones::TombstonesVault>,
@@ -331,8 +354,13 @@ fn get_platform() -> &'static str {
 }
 
 #[tauri::command]
-fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
-    open_settings_window_inner(&app)
+fn open_settings_window(app: tauri::AppHandle, tab: Option<String>) -> Result<(), String> {
+    open_settings_window_inner(&app)?;
+    if let Some(tab) = tab.filter(|tab| tab == "ai") {
+        app.emit_to("settings", "settings:tab", tab)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -573,6 +601,154 @@ fn get_tunnel_statuses(state: State<AppState>, rule_ids: Vec<String>) -> Vec<Tun
 #[tauri::command]
 fn list_snippets(app: tauri::AppHandle) -> Result<snippets::SnippetsListResult, String> {
     snippets::list_snippets(&app)
+}
+
+#[tauri::command]
+async fn homai_list_models(
+    app: tauri::AppHandle,
+    provider: termifai_core::model::homai::HomaiProvider,
+    available: Option<bool>,
+    refresh: Option<bool>,
+) -> Result<Vec<homai_models::Model>, String> {
+    homai::list_models(
+        app,
+        provider,
+        available.unwrap_or(false),
+        refresh.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn homai_api_chat(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    request: homai::ChatRequest,
+) -> Result<String, String> {
+    homai::run_api_chat(app, window.label().to_string(), request).await
+}
+
+#[tauri::command]
+async fn homai_author_snippet(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    request: homai::SnippetAuthorRequest,
+) -> Result<homai::SnippetAuthorResponse, String> {
+    homai::run_snippet_author(app, window.label().to_string(), request).await
+}
+
+#[tauri::command]
+fn homai_resolve_approval(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    action_id: String,
+    approved: bool,
+) -> Result<(), String> {
+    homai_approval::resolve(&app, window.label(), action_id, approved)
+}
+
+#[tauri::command]
+async fn homai_terminal_input_revision(
+    app: tauri::AppHandle,
+    session_id: String,
+) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || {
+        app.state::<AppState>()
+            .pty_manager
+            .lock()
+            .map_err(|e| e.to_string())?
+            .input_revision(&session_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_reset_terminal_state(
+    app: tauri::AppHandle,
+    session_id: String,
+) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || {
+        app.state::<AppState>()
+            .pty_manager
+            .lock()
+            .map_err(|e| e.to_string())?
+            .reset_homai_uncertain(&session_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn homai_cancel_request(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    request_id: String,
+) -> Result<(), String> {
+    homai::cancel_request(&app, window.label(), &request_id)
+}
+
+#[tauri::command]
+async fn homai_get_api_config(
+    app: tauri::AppHandle,
+) -> Result<termifai_core::model::homai::CompatibleApiConfig, String> {
+    tokio::task::spawn_blocking(move || homai::api_config(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_save_api_config(
+    app: tauri::AppHandle,
+    config: termifai_core::model::homai::CompatibleApiConfig,
+    api_key: Option<String>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || homai::save_api_config(&app, config, api_key))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_has_api_key(app: tauri::AppHandle) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        homai::api_key(&homai::api_config(&app)?).map(|key| key.is_some())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_discover_clis(
+    app: tauri::AppHandle,
+    force: Option<bool>,
+) -> Result<Vec<homai::CliDiagnostic>, String> {
+    Ok(homai::discover_clis_cached(&app, force.unwrap_or(false)).await)
+}
+
+#[tauri::command]
+async fn homai_list_memories(
+    app: tauri::AppHandle,
+) -> Result<Vec<termifai_core::model::homai::HomaiMemory>, String> {
+    tokio::task::spawn_blocking(move || homai::list_memories(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_save_memory(
+    app: tauri::AppHandle,
+    request: homai::SaveMemoryRequest,
+) -> Result<termifai_core::model::homai::HomaiMemory, String> {
+    tokio::task::spawn_blocking(move || homai::save_memory(&app, request))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_remove_memory(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || homai::remove_memory(&app, id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2706,6 +2882,20 @@ pub fn run() {
             stop_tunnel,
             get_tunnel_statuses,
             list_snippets,
+            homai_api_chat,
+            homai_author_snippet,
+            homai_list_models,
+            homai_cancel_request,
+            homai_terminal_input_revision,
+            homai_reset_terminal_state,
+            homai_resolve_approval,
+            homai_get_api_config,
+            homai_save_api_config,
+            homai_has_api_key,
+            homai_discover_clis,
+            homai_list_memories,
+            homai_save_memory,
+            homai_remove_memory,
             save_snippet,
             remove_snippets,
             reorder_snippets,
@@ -2860,6 +3050,12 @@ pub fn run() {
                 hosts_store: store::JsonStore::new(vault_dir.join("hosts.json")),
                 port_forward_store: store::JsonStore::new(vault_dir.join("port_forwards.json")),
                 snippets_store: store::JsonStore::new(vault_dir.join("snippets.json")),
+                homai_approvals: Default::default(),
+                homai_requests: Default::default(),
+                homai_cache: Default::default(),
+                homai_api_store: store::JsonStore::new(vault_dir.join("homai-api.json")),
+                homai_memory_store: store::JsonStore::new(vault_dir.join("homai-memory.json")),
+                homai_memory_mutations: Default::default(),
                 vault_settings_store: store::JsonStore::new(vault_dir.join("vault_settings.json")),
                 vault_crypto_store: store::JsonStore::new(vault_dir.join("vault.json")),
                 tombstones_store: store::JsonStore::new(vault_dir.join("tombstones.json")),

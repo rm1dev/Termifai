@@ -2,7 +2,7 @@ use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use tauri::{AppHandle, Emitter};
@@ -30,11 +30,141 @@ pub enum SessionOwner {
     QuickTerminal,
 }
 
+pub struct SessionMetadata {
+    pub host_id: Option<String>,
+    pub shell: termifai_core::homai_shell::TerminalShell,
+    pub initial_directory: Option<String>,
+}
+
 struct Session {
+    homai_shell: termifai_core::homai_shell::TerminalShell,
+    homai_state: Arc<crate::homai_dispatch::SessionState>,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     host_id: Option<String>,
+    shell_pid: Option<u32>,
+    input_revision: u64,
+    initial_directory: Option<String>,
+    action_display: Arc<Mutex<Option<termifai_core::homai_display::ActionDisplay>>>,
+    alive: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     owner: SessionOwner,
+    output: tokio::sync::broadcast::Sender<Option<String>>,
+}
+
+fn action_display_output(
+    filter: &Mutex<Option<termifai_core::homai_display::ActionDisplay>>,
+    data: &str,
+) -> String {
+    if let Ok(mut filter) = filter.lock() {
+        if let Some(display) = filter.as_mut() {
+            let visible = display.feed(data);
+            if display.finished() {
+                *filter = None;
+            }
+            return visible;
+        }
+    }
+    data.to_string()
+}
+
+fn parse_protocol_report_prefix(rest: &str) -> Option<usize> {
+    if rest.starts_with("\x1b[I") || rest.starts_with("\x1b[O") {
+        return Some(3);
+    }
+    if rest.starts_with("\x1b[0n") {
+        return Some(4);
+    }
+    if let Some(after) = rest.strip_prefix("\x1b[") {
+        if let Some(da_body) = after
+            .strip_prefix('?')
+            .or_else(|| after.strip_prefix('>'))
+            .or_else(|| after.strip_prefix('='))
+        {
+            if let Some(c_pos) = da_body.find('c') {
+                let params = &da_body[..c_pos];
+                if !params.is_empty()
+                    && params.len() <= 64
+                    && params.bytes().all(|b| b.is_ascii_digit() || b == b';')
+                    && params.bytes().any(|b| b.is_ascii_digit())
+                {
+                    return Some(3 + c_pos + 1);
+                }
+            }
+        }
+        let (q_len, body) = match after.strip_prefix('?') {
+            Some(b) => (1usize, b),
+            None => (0usize, after),
+        };
+        if let Some(r_pos) = body.find('R') {
+            let params = &body[..r_pos];
+            if let Some((row, column)) = params.split_once(';') {
+                if [row, column].iter().all(|value| {
+                    !value.is_empty()
+                        && value.bytes().all(|byte| byte.is_ascii_digit())
+                        && value.parse::<u16>().is_ok_and(|number| number > 0)
+                }) {
+                    return Some(2 + q_len + r_pos + 1);
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(after) = rest.strip_prefix("\x1b]") {
+        let payload = after
+            .strip_prefix("10;rgb:")
+            .or_else(|| after.strip_prefix("11;rgb:"))
+            .or_else(|| after.strip_prefix("12;rgb:"))?;
+        let len = payload
+            .bytes()
+            .take_while(|b| b.is_ascii_hexdigit() || *b == b'/')
+            .count();
+        if len == 0 || len > 64 || !payload[..len].bytes().any(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let tail = &payload[len..];
+        let terminator_len = if tail.starts_with('\x07') {
+            1
+        } else if tail.starts_with("\x1b\\") {
+            2
+        } else {
+            return None;
+        };
+        return Some(2 + 7 + len + terminator_len);
+    }
+    None
+}
+
+/// xterm answers cursor/device/color queries and reports focus through onData too.
+/// Only messages consisting solely of known protocol replies are exempt from revoking consent.
+fn is_terminal_protocol_report(data: &str) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    let mut offset = 0;
+    while offset < data.len() {
+        let Some(consumed) = parse_protocol_report_prefix(&data[offset..]) else {
+            return false;
+        };
+        offset += consumed;
+    }
+    true
+}
+
+fn check_local_foreground(session: &Session) -> Result<(), String> {
+    if session.host_id.is_some() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        let foreground = session.master.process_group_leader().map(|pid| pid as u32);
+        if foreground.is_none() || foreground != session.shell_pid {
+            return Err(
+                "Local terminal has a foreground job; return to an empty shell prompt".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 pub struct PtyManager {
@@ -76,6 +206,10 @@ impl PtyManager {
             .map_err(|e| format!("Failed to open PTY: {}", e))?;
 
         let mut cmd = build_shell_command(initial_command);
+        let homai_shell = termifai_core::homai_shell::TerminalShell::from_executable(
+            &cmd.get_argv()[0].to_string_lossy(),
+            host_id.is_some(),
+        );
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
 
@@ -86,11 +220,12 @@ impl PtyManager {
                 .ok()
                 .or_else(|| std::env::var("USERPROFILE").ok())
         };
-        if let Some(path) = cwd_path {
+        if let Some(path) = cwd_path.as_ref() {
             cmd.cwd(path);
         }
 
-        pair.slave
+        let child = pair
+            .slave
             .spawn_command(cmd)
             .map_err(|e| format!("Failed to spawn shell: {}", e))?;
 
@@ -119,11 +254,30 @@ impl PtyManager {
             .master
             .take_writer()
             .map_err(|e| format!("Failed to take writer: {}", e))?;
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_for_reader = alive.clone();
+        let ready = Arc::new(AtomicBool::new(ready_marker.is_none()));
+        let ready_for_reader = ready.clone();
+        let (output, _) = tokio::sync::broadcast::channel(4096);
+        let output_for_reader = output.clone();
+        let action_display = Arc::new(Mutex::new(
+            None::<termifai_core::homai_display::ActionDisplay>,
+        ));
+        let display_for_reader = action_display.clone();
         let session = Session {
+            homai_shell,
+            homai_state: Default::default(),
+            action_display,
+            input_revision: 0,
+            initial_directory: cwd_path,
             master: pair.master,
             writer,
             host_id: host_id.map(|s| s.to_string()),
+            shell_pid: child.process_id(),
+            alive,
+            ready,
             owner,
+            output,
         };
 
         self.sessions
@@ -190,6 +344,8 @@ impl PtyManager {
                                     .to_string(),
                             );
                         }
+                        alive_for_reader.store(false, Ordering::Release);
+                        let _ = output_for_reader.send(None);
                         let _ = app_handle.emit(&exit_event, true);
                         break;
                     }
@@ -239,13 +395,21 @@ impl PtyManager {
                             }
                         }
                         if ready {
-                            let _ = tx.send(data);
+                            let raw = data.clone();
+                            let visible = action_display_output(&display_for_reader, &data);
+                            // Finish presentation framing before waking the tool
+                            // loop, which may immediately dispatch its next action.
+                            let _ = output_for_reader.send(Some(raw));
+                            if !visible.is_empty() {
+                                let _ = tx.send(visible);
+                            }
                         } else if let Some(marker) = ready_marker.as_deref() {
                             pending_output.push_str(&data);
                             if let Some(marker_end) =
                                 find_ready_marker_line(&pending_output, marker)
                             {
                                 ready = true;
+                                ready_for_reader.store(true, Ordering::Release);
                                 connection_tracker.complete();
                                 let _ = tx.send("\x1b[2J\x1b[H".to_string());
                                 let cleaned = pending_output[marker_end..]
@@ -262,6 +426,7 @@ impl PtyManager {
                                 password_for_prompt.is_none(),
                             ) {
                                 ready = true;
+                                ready_for_reader.store(true, Ordering::Release);
                                 connection_tracker.complete();
                                 let _ = tx.send(strip_debug_logs(&pending_output));
                                 pending_output.clear();
@@ -281,6 +446,8 @@ impl PtyManager {
                                     .to_string(),
                             );
                         }
+                        alive_for_reader.store(false, Ordering::Release);
+                        let _ = output_for_reader.send(None);
                         let _ = app_handle.emit(&exit_event, true);
                         break;
                     }
@@ -294,23 +461,261 @@ impl PtyManager {
         })
     }
 
+    pub fn input_revision(&self, session_id: &str) -> Result<u64, String> {
+        let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get(session_id)
+            .ok_or("Terminal session no longer exists")?;
+        if !session.alive.load(Ordering::Acquire) {
+            return Err("Terminal session has disconnected".into());
+        }
+        if !session.ready.load(Ordering::Acquire) {
+            return Err("Terminal is still connecting; wait for the shell prompt".into());
+        }
+        session.homai_shell.description()?;
+        Ok(session.input_revision)
+    }
+
+    pub fn reset_homai_uncertain(&self, session_id: &str) -> Result<u64, String> {
+        let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get(session_id)
+            .ok_or("Terminal session no longer exists")?;
+        if !session.alive.load(Ordering::Acquire) {
+            return Err("Terminal session has disconnected".into());
+        }
+        if !session.ready.load(Ordering::Acquire) {
+            return Err("Terminal is still connecting; wait for the shell prompt".into());
+        }
+        session.homai_shell.description()?;
+        check_local_foreground(session)?;
+        if let Ok(mut display) = session.action_display.lock() {
+            if let Some(d) = display.as_mut() {
+                d.cancel();
+            }
+            *display = None;
+        }
+        session
+            .homai_state
+            .uncertain
+            .store(false, Ordering::Release);
+        Ok(session.input_revision)
+    }
+
+    pub fn homai_shell(
+        &self,
+        session_id: &str,
+    ) -> Result<termifai_core::homai_shell::TerminalShell, String> {
+        let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get(session_id)
+            .ok_or("Terminal session no longer exists")?;
+        if !session.alive.load(Ordering::Acquire) {
+            return Err("Terminal session has disconnected".into());
+        }
+        Ok(session.homai_shell)
+    }
+
+    pub fn session_metadata(&self, session_id: &str) -> Result<SessionMetadata, String> {
+        let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get(session_id)
+            .ok_or("Terminal session no longer exists")?;
+        if !session.alive.load(Ordering::Acquire) {
+            return Err("Terminal session has disconnected".into());
+        }
+        Ok(SessionMetadata {
+            host_id: session.host_id.clone(),
+            shell: session.homai_shell,
+            initial_directory: session.initial_directory.clone(),
+        })
+    }
+
+    pub fn homai_state(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<crate::homai_dispatch::SessionState>, String> {
+        let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get(session_id)
+            .ok_or("Terminal session no longer exists")?;
+        if !session.alive.load(Ordering::Acquire) {
+            return Err("Terminal session has disconnected".into());
+        }
+        Ok(session.homai_state.clone())
+    }
+
     pub fn write_to_session(&self, session_id: &str, data: &str) -> Result<(), String> {
-        let mut sessions = self.sessions.lock().unwrap();
+        self.write_checked(session_id, data, None, None, None)
+    }
+
+    /// Compare and dispatch under the same session lock. Any user input since
+    /// consent invalidates Homai's right to inject into that shell prompt.
+    #[cfg(test)]
+    pub fn write_homai_action(
+        &self,
+        session_id: &str,
+        command: &str,
+        token: &str,
+        revision: u64,
+        dispatched: &mut bool,
+    ) -> Result<(), String> {
+        let payload = self.homai_shell(session_id)?.payload(token, command)?;
+        self.write_homai_action_start(session_id, command, token, &payload, revision, dispatched)
+    }
+
+    pub fn write_homai_action_start(
+        &self,
+        session_id: &str,
+        command: &str,
+        token: &str,
+        payload: &str,
+        revision: u64,
+        dispatched: &mut bool,
+    ) -> Result<(), String> {
+        let display = termifai_core::homai_display::ActionDisplay::new(token, command)?;
+        self.write_checked(
+            session_id,
+            payload,
+            Some(revision),
+            Some(dispatched),
+            Some(display),
+        )
+    }
+
+    pub fn write_homai_transfer_chunk(
+        &self,
+        session_id: &str,
+        payload: &str,
+        revision: u64,
+    ) -> Result<(), String> {
+        self.write_checked(session_id, payload, Some(revision), None, None)
+    }
+
+    pub fn dispatch_interactive_session(
+        &self,
+        session_id: &str,
+        command: &str,
+        revision: u64,
+    ) -> Result<u64, String> {
+        if command.trim().is_empty() || command.len() > 4096 || command.contains(['\0', '\n', '\r'])
+        {
+            return Err("Invalid interactive session command".into());
+        }
+        let mut sessions = self.sessions.lock().map_err(|e| e.to_string())?;
         let session = sessions
             .get_mut(session_id)
-            .ok_or_else(|| format!("Session not found: {}", session_id))?;
+            .ok_or("Terminal session no longer exists")?;
+        if !session.alive.load(Ordering::Acquire) {
+            return Err("Terminal session has disconnected".into());
+        }
+        check_local_foreground(session)?;
+        if session.input_revision != revision {
+            return Err("Terminal input changed since Homai was enabled; return to an empty shell prompt and enable actions again".into());
+        }
+        session.input_revision = session
+            .input_revision
+            .checked_add(1)
+            .ok_or("Terminal input counter exhausted; reconnect")?;
+        let next_revision = session.input_revision;
+        session
+            .writer
+            .write_all(format!("{command}\r").as_bytes())
+            .map_err(|e| format!("Write failed: {}", e))?;
+        Ok(next_revision)
+    }
+
+    /// Do not interrupt a user's subsequent input/program after Homai lost consent.
+    pub fn interrupt_homai_action(&self, session_id: &str, revision: u64) -> Result<(), String> {
+        self.write_checked(session_id, "\u{3}", Some(revision), None, None)
+    }
+
+    pub fn cancel_homai_display(&self, session_id: &str) {
+        if let Ok(sessions) = self.sessions.lock() {
+            if let Some(session) = sessions.get(session_id) {
+                if let Ok(mut display) = session.action_display.lock() {
+                    if let Some(display) = display.as_mut() {
+                        display.cancel();
+                    }
+                }
+            }
+        }
+    }
+
+    fn write_checked(
+        &self,
+        session_id: &str,
+        data: &str,
+        revision: Option<u64>,
+        dispatched: Option<&mut bool>,
+        display: Option<termifai_core::homai_display::ActionDisplay>,
+    ) -> Result<(), String> {
+        let mut sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or("Terminal session no longer exists")?;
+        if !session.alive.load(Ordering::Acquire) {
+            return Err("Terminal session has disconnected".into());
+        }
+        if let Some(revision) = revision {
+            if session.input_revision != revision {
+                return Err("Terminal input changed since Homai was enabled; return to an empty shell prompt and enable actions again".into());
+            }
+        } else if !is_terminal_protocol_report(data) {
+            session.input_revision = session
+                .input_revision
+                .checked_add(1)
+                .ok_or("Terminal input counter exhausted; reconnect")?;
+        }
+        if let Some(display) = display {
+            *session.action_display.lock().map_err(|e| e.to_string())? = Some(display);
+        }
+        if let Some(dispatched) = dispatched {
+            *dispatched = true;
+        }
         session
             .writer
             .write_all(data.as_bytes())
-            .map_err(|e| format!("Write failed: {}", e))?;
-        Ok(())
+            .map_err(|e| format!("Write failed: {}", e))
+    }
+
+    /// For a local terminal, reject commands when a child job owns the PTY.
+    /// SSH remote foreground state cannot be inferred from the local SSH PID.
+    pub fn ensure_local_shell_foreground(&self, session_id: &str) -> Result<(), String> {
+        let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get(session_id)
+            .ok_or("Terminal session no longer exists")?;
+        if !session.alive.load(Ordering::Acquire) {
+            return Err("Terminal session has disconnected".into());
+        }
+        check_local_foreground(session)
+    }
+
+    /// Subscribe before sending an action. Lagged output is an explicit error:
+    /// callers must not infer a complete result after dropping terminal data.
+    pub fn subscribe_output(
+        &self,
+        session_id: &str,
+    ) -> Result<tokio::sync::broadcast::Receiver<Option<String>>, String> {
+        let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get(session_id)
+            .ok_or("Terminal session no longer exists")?;
+        if !session.alive.load(Ordering::Acquire) {
+            return Err("Terminal session has disconnected".into());
+        }
+        Ok(session.output.subscribe())
     }
 
     pub fn get_host_id(&self, session_id: &str) -> Result<Option<String>, String> {
-        let sessions = self.sessions.lock().unwrap();
+        let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
         let session = sessions
             .get(session_id)
             .ok_or_else(|| format!("Session not found: {}", session_id))?;
+        if !session.alive.load(Ordering::Acquire) {
+            return Err("Terminal session has disconnected".into());
+        }
         Ok(session.host_id.clone())
     }
 
@@ -795,7 +1200,49 @@ fn strip_ansi_escapes(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    const SSH_PROBE_COMMAND: &str = "printf '%s\\n' \"$HOMAI_SSH_SIDE\"; pwd; uname -s; exit 9";
+
     use super::*;
+
+    #[test]
+    fn only_exact_protocol_reports_are_exempt_from_input_revision() {
+        for data in [
+            "\x1b[1;1R",
+            "\x1b[24;160R",
+            "\x1b[?1;1R",
+            "\x1b[I",
+            "\x1b[O",
+            "\x1b[0n",
+            "\x1b[?62;1;2;6;7;8c",
+            "\x1b[>1;10;0c",
+            "\x1b]10;rgb:ffff/ffff/ffff\x07",
+            "\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\",
+            "\x1b[I\x1b[24;80R\x1b[0n\x1b[?62;1c\x1b]11;rgb:0000/0000/0000\x07",
+        ] {
+            assert!(is_terminal_protocol_report(data), "{data:?}");
+        }
+        for data in [
+            "",
+            "\x1b[6n",
+            "\x1b[0;1R",
+            "\x1b[1;999999R",
+            "\x1b[1;1R\n",
+            "command\x1b[1;1R",
+            "\x1b[Icommand",
+            "\x1b[O\n",
+            "\x1b[A",
+            "\x1b[1;1Rcommand",
+            "\x1b[1;2;3R",
+            "\x1b[?c",
+            "\x1b[?;c",
+            "\x1b]11;rgb:\x07",
+            "\x1b]11;rgb:1234;rm\x07",
+            "\x1b]11;rgb:1234/5678\x07ls\r",
+        ] {
+            assert!(!is_terminal_protocol_report(data), "{data:?}");
+        }
+    }
 
     #[test]
     fn detects_password_change_prompts() {
@@ -838,6 +1285,826 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn homai_captures_real_pty_output_and_exit_code() {
+        exercise_posix_pty("printf 'Homai result'; exit 7", "Homai result", 7, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn homai_long_file_write_survives_canonical_and_interactive_pty_input() {
+        let root = std::env::temp_dir().join(format!("homai-long-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("همای 'literal' $value.txt");
+        let content = "همای '$HOME' $(literal) \\path\r\n".repeat(300);
+        let write = termifai_core::homai_shell::TerminalShell::Posix
+            .file_write(path.to_str().unwrap(), &content)
+            .unwrap();
+        assert!(write.len() > 8192);
+        let action = format!("{write}; printf 'Long file ready'; #");
+        let action = format!("{action}{}", "x".repeat(32_768 - action.len()));
+        assert_eq!(action.len(), 32_768);
+        for canonical in [true, false] {
+            exercise_posix_pty(&action, "Long file ready", 0, canonical).await;
+            assert_eq!(std::fs::read(&path).unwrap(), content.as_bytes());
+        }
+        let actual = std::fs::read(path);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(actual.unwrap(), content.as_bytes());
+    }
+
+    #[cfg(unix)]
+    async fn exercise_posix_pty(command: &str, expected: &str, status: i32, canonical: bool) {
+        exercise_shell_pty(
+            command,
+            expected,
+            status,
+            canonical,
+            termifai_core::homai_shell::TerminalShell::Posix,
+            false,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "Requires official Fish and HOMAI_TEST_FISH; no model request"]
+    async fn homai_stages_long_commands_on_real_fish_pty() {
+        let command = format!("printf 'Fish staged result'; exit 7; #{}", "x".repeat(8192));
+        exercise_shell_pty(
+            &command,
+            "Fish staged result",
+            7,
+            false,
+            termifai_core::homai_shell::TerminalShell::Fish,
+            false,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn homai_input_change_before_transfer_commit_prevents_file_write() {
+        let root = std::env::temp_dir().join(format!("homai-revoked-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("must-not-exist");
+        let command = termifai_core::homai_shell::TerminalShell::Posix
+            .file_write(file.to_str().unwrap(), "must not execute")
+            .unwrap();
+        exercise_shell_pty(
+            &command,
+            "",
+            0,
+            false,
+            termifai_core::homai_shell::TerminalShell::Posix,
+            true,
+        )
+        .await;
+        let executed = file.exists();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            !executed,
+            "Changed user input must prevent the final DONE record"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn exercise_shell_pty(
+        command: &str,
+        expected: &str,
+        status: i32,
+        canonical: bool,
+        homai_shell: termifai_core::homai_shell::TerminalShell,
+        revoke_before_commit: bool,
+    ) {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut shell_command = if homai_shell == termifai_core::homai_shell::TerminalShell::Fish {
+            let mut builder =
+                CommandBuilder::new(std::env::var_os("HOMAI_TEST_FISH").expect("Fish executable"));
+            builder.args([
+                "--no-config",
+                "--init-command",
+                "function fish_prompt; printf 'HOMAI_PROMPT> '; end",
+            ]);
+            builder
+        } else {
+            CommandBuilder::new("sh")
+        };
+        shell_command.env("PS1", "HOMAI_PROMPT> ");
+        shell_command.env("ENV", "/dev/null");
+        if canonical {
+            shell_command.arg("/dev/stdin");
+        }
+        let mut shell = pair.slave.spawn_command(shell_command).unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let writer = pair.master.take_writer().unwrap();
+        let (output, _) = tokio::sync::broadcast::channel(64);
+        let read_output = output.clone();
+        let mgr = PtyManager::new();
+        mgr.sessions.lock().unwrap().insert(
+            "homai-capture".into(),
+            Session {
+                homai_shell,
+                homai_state: Default::default(),
+                input_revision: 0,
+                initial_directory: None,
+                action_display: Default::default(),
+                master: pair.master,
+                writer,
+                host_id: None,
+                shell_pid: shell.process_id(),
+                alive: Arc::new(AtomicBool::new(true)),
+                ready: Arc::new(AtomicBool::new(true)),
+                owner: SessionOwner::Main,
+                output,
+            },
+        );
+        let display = mgr
+            .sessions
+            .lock()
+            .unwrap()
+            .get("homai-capture")
+            .unwrap()
+            .action_display
+            .clone();
+        let (visible_tx, visible_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buffer = [0; 4096];
+            while let Ok(count) = reader.read(&mut buffer) {
+                if count == 0 {
+                    break;
+                }
+                let raw = String::from_utf8_lossy(&buffer[..count]).to_string();
+                let _ = visible_tx.send(action_display_output(&display, &raw));
+                let _ = read_output.send(Some(raw));
+            }
+        });
+        let mut receiver = mgr.subscribe_output("homai-capture").unwrap();
+        let session_state = mgr.homai_state("homai-capture").unwrap();
+        let same_session = mgr.homai_state("homai-capture").unwrap();
+        let execution = session_state.execution.try_lock().unwrap();
+        assert!(
+            same_session.execution.try_lock().is_err(),
+            "One terminal must share its execution gate"
+        );
+        drop(execution);
+        mgr.write_to_session("homai-capture", "printf '%s%s' HOMAI_ FIXTURE_READY\r")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut ready = String::new();
+            loop {
+                if let Some(text) = receiver.recv().await.unwrap() {
+                    ready.push_str(&text);
+                    if let Some(start) = ready.find("HOMAI_FIXTURE_READY") {
+                        if canonical || ready[start..].contains("HOMAI_PROMPT> ") {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("Shell fixture initialized");
+        #[cfg(target_os = "macos")]
+        if !canonical {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let raw = mgr
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .get("homai-capture")
+                        .unwrap()
+                        .master
+                        .get_termios()
+                        .unwrap()
+                        .local_flags
+                        .bits()
+                        & libc::ICANON
+                        == 0;
+                    if raw {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("Interactive shell input initialized");
+        }
+        if canonical {
+            let sessions = mgr.sessions.lock().unwrap();
+            let settings = sessions
+                .get("homai-capture")
+                .unwrap()
+                .master
+                .get_termios()
+                .unwrap();
+            assert_ne!(
+                settings.local_flags.bits() & libc::ICANON,
+                0,
+                "Long-input fixture must exercise canonical mode"
+            );
+        }
+        let token = "1234567890abcdef1234567890abcdef";
+        let original_revision = mgr.input_revision("homai-capture").unwrap();
+        mgr.write_to_session("homai-capture", "\x1b[I").unwrap();
+        mgr.write_to_session("homai-capture", "\x1b[O").unwrap();
+        assert_eq!(
+            mgr.input_revision("homai-capture").unwrap(),
+            original_revision,
+            "Focus reports must not revoke Homai consent"
+        );
+        mgr.write_to_session("homai-capture", "printf ").unwrap();
+        let mut dispatched = false;
+        assert!(mgr
+            .write_homai_action(
+                "homai-capture",
+                "printf 'Homai result'; exit 7",
+                token,
+                original_revision,
+                &mut dispatched
+            )
+            .is_err());
+        assert!(
+            !dispatched,
+            "Stale consent must fail before writing or scheduling an interrupt"
+        );
+        // Clear the user's partial line explicitly, then authorize a new action.
+        mgr.write_to_session("homai-capture", "\u{15}").unwrap();
+        let revision = mgr.input_revision("homai-capture").unwrap();
+        let transfer = mgr
+            .homai_shell("homai-capture")
+            .unwrap()
+            .transfer(token, command)
+            .unwrap();
+        let mut initial = true;
+        let finish_write = match &transfer {
+            termifai_core::homai_shell::TerminalTransfer::Staged { chunks, .. } => chunks.len() + 2,
+            _ => 1,
+        };
+        let mut writes = 0;
+        let writer = |payload: String| {
+            writes += 1;
+            let revoke = revoke_before_commit && writes == finish_write;
+            let first = std::mem::replace(&mut initial, false);
+            let write_manager = PtyManager {
+                sessions: mgr.sessions.clone(),
+            };
+            let command = command.to_string();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    if revoke {
+                        write_manager.write_to_session("homai-capture", "user typed")?;
+                    }
+                    if first {
+                        let mut sent = false;
+                        write_manager.write_homai_action_start(
+                            "homai-capture",
+                            &command,
+                            token,
+                            &payload,
+                            revision,
+                            &mut sent,
+                        )?;
+                        assert!(sent);
+                        Ok(())
+                    } else {
+                        write_manager.write_homai_transfer_chunk(
+                            "homai-capture",
+                            &payload,
+                            revision,
+                        )
+                    }
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            crate::homai_transfer::run(transfer, token, receiver, writer),
+        )
+        .await;
+        assert_eq!(
+            mgr.input_revision("homai-capture").unwrap(),
+            revision + u64::from(revoke_before_commit)
+        );
+        if revoke_before_commit {
+            assert!(mgr
+                .interrupt_homai_action("homai-capture", revision)
+                .is_err());
+            assert_eq!(
+                mgr.input_revision("homai-capture").unwrap(),
+                revision + 1,
+                "A stale cleanup must not write an interrupt"
+            );
+            mgr.cancel_homai_display("homai-capture");
+            mgr.write_to_session("homai-capture", "\u{3}").unwrap();
+        }
+        let _ = shell.kill();
+        mgr.kill_all();
+        assert!(mgr.homai_state("homai-capture").is_err());
+        let result = result.unwrap_or_else(|_| {
+            let trace: String = visible_rx.try_iter().collect();
+            panic!(
+                "PTY completion marker; fixture display tail: {:?}",
+                trace
+                    .chars()
+                    .rev()
+                    .take(2000)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+            );
+        });
+        if revoke_before_commit {
+            assert!(result.unwrap_err().contains("Terminal input changed"));
+            return;
+        }
+        let result = result.expect("PTY transfer result");
+        assert_eq!(result.output, expected);
+        assert_eq!(result.exit_code, status);
+        let visible: String = visible_rx.try_iter().collect();
+        assert!(visible.contains("[Homai] "));
+        assert!(visible.contains(expected));
+        assert!(
+            !visible.contains(token),
+            "Capture markers and shell wrapper echo must not reach the display"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "Requires official PowerShell and HOMAI_TEST_PWSH; no model request"]
+    async fn homai_captures_real_powershell_pty_and_preserves_parent() {
+        exercise_powershell_pty(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "Requires official PowerShell and HOMAI_TEST_PWSH; no model request"]
+    async fn homai_captures_powershell_pty_without_psreadline() {
+        exercise_powershell_pty(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn exercise_powershell_pty(without_psreadline: bool) {
+        let program = std::env::var_os("HOMAI_TEST_PWSH").expect("PowerShell test executable");
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 160,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut command = CommandBuilder::new(program);
+        let startup_script = if without_psreadline {
+            "Remove-Module PSReadLine -ErrorAction SilentlyContinue; [Console]::Write('HOMAI_PS_READY')"
+        } else {
+            "[Console]::Write('HOMAI_PS_READY')"
+        };
+        command.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NoExit",
+            "-Command",
+            startup_script,
+        ]);
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let writer = pair.master.take_writer().unwrap();
+        let (output, _) = tokio::sync::broadcast::channel(64);
+        let read_output = output.clone();
+        let display = Arc::new(Mutex::new(None));
+        let reader_display = display.clone();
+        let raw_trace = Arc::new(Mutex::new(String::new()));
+        let reader_trace = raw_trace.clone();
+        let (visible_tx, visible_rx) = std::sync::mpsc::channel();
+        let mgr = PtyManager::new();
+        mgr.sessions.lock().unwrap().insert(
+            "homai-powershell".into(),
+            Session {
+                homai_shell: termifai_core::homai_shell::TerminalShell::PowerShell,
+                homai_state: Default::default(),
+                input_revision: 0,
+                initial_directory: None,
+                action_display: display,
+                master: pair.master,
+                writer,
+                host_id: None,
+                shell_pid: child.process_id(),
+                alive: Arc::new(AtomicBool::new(true)),
+                ready: Arc::new(AtomicBool::new(true)),
+                owner: SessionOwner::Main,
+                output,
+            },
+        );
+        let mut receiver = mgr.subscribe_output("homai-powershell").unwrap();
+        let query_manager = PtyManager {
+            sessions: mgr.sessions.clone(),
+        };
+        std::thread::spawn(move || {
+            let mut buffer = [0; 4096];
+            let mut terminal = vt100::Parser::new(24, 160, 0);
+            let mut query_tail = Vec::new();
+            while let Ok(count) = reader.read(&mut buffer) {
+                if count == 0 {
+                    break;
+                }
+                let raw = String::from_utf8_lossy(&buffer[..count]).to_string();
+                let mut trace = reader_trace.lock().unwrap();
+                trace.push_str(&raw);
+                if trace.len() > 8192 {
+                    let mut start = trace.len() - 8192;
+                    while !trace.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    trace.drain(..start);
+                }
+                drop(trace);
+                for byte in &buffer[..count] {
+                    terminal.process(&[*byte]);
+                    query_tail.push(*byte);
+                    if query_tail.ends_with(b"\x1b[6n") {
+                        let (row, column) = terminal.screen().cursor_position();
+                        let report = format!("\x1b[{};{}R", row + 1, column + 1);
+                        let _ = query_manager.write_to_session("homai-powershell", &report);
+                    }
+                    if query_tail.len() > 4 {
+                        query_tail.remove(0);
+                    }
+                }
+                let _ = visible_tx.send(action_display_output(&reader_display, &raw));
+                let _ = read_output.send(Some(raw));
+            }
+        });
+        let run = async {
+            let mut startup = String::new();
+            while !startup.contains("HOMAI_PS_READY") || !startup.contains("PS ") {
+                if let Some(raw) = receiver.recv().await.map_err(|e| e.to_string())? {
+                    startup.push_str(&raw);
+                }
+            }
+            // The startup script's marker precedes the interactive reader.
+            // Wait for character input mode before sending CR-terminated text.
+            loop {
+                let ready = {
+                    let sessions = mgr.sessions.lock().unwrap();
+                    sessions
+                        .get("homai-powershell")
+                        .unwrap()
+                        .master
+                        .get_termios()
+                        .is_some_and(|settings| settings.local_flags.bits() & libc::ICANON == 0)
+                };
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            for (token, command, expected, status) in [
+                (
+                    "1234567890abcdef",
+                    "Write-Output 'Homai PowerShell'; exit 7",
+                    "Homai PowerShell",
+                    7,
+                ),
+                (
+                    "abcdef1234567890",
+                    "Write-Output 'Parent still ready'",
+                    "Parent still ready",
+                    0,
+                ),
+            ] {
+                mgr.ensure_local_shell_foreground("homai-powershell")?;
+                if mgr.input_revision("homai-powershell")? != 0 {
+                    return Err("Terminal protocol replies must not count as user input".into());
+                }
+                let mut dispatched = false;
+                mgr.write_homai_action(
+                    "homai-powershell",
+                    command,
+                    token,
+                    mgr.input_revision("homai-powershell")?,
+                    &mut dispatched,
+                )?;
+                if !dispatched {
+                    return Err("PowerShell action was not dispatched".into());
+                }
+                let mut capture = termifai_core::homai_output::OutputCapture::new(token, 4096)?;
+                loop {
+                    if let Some(raw) = receiver.recv().await.map_err(|e| e.to_string())? {
+                        if let Some(result) = capture.feed(&raw) {
+                            if result.exit_code != status || !result.output.contains(expected) {
+                                return Err("Unexpected PowerShell fixture result".into());
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok::<_, String>(())
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), run).await;
+        let _ = child.kill();
+        mgr.kill_all();
+        result
+            .unwrap_or_else(|_| {
+                panic!(
+                    "PowerShell PTY completion; fixture-only trace: {:?}",
+                    raw_trace.lock().unwrap()
+                )
+            })
+            .expect("PowerShell PTY action");
+        let visible: String = visible_rx.try_iter().collect();
+        assert!(visible.contains("[Homai] Write-Output"));
+        assert!(!visible.contains("1234567890abcdef"));
+        assert!(!visible.contains("abcdef1234567890"));
+    }
+
+    #[cfg(unix)]
+    async fn observe_bound_ssh_server() -> termifai_core::homai_output::CommandOutput {
+        let root = std::path::PathBuf::from(
+            std::env::var("HOMAI_SSH_FIXTURE_ROOT").expect("isolated SSH fixture directory"),
+        );
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 30,
+                cols: 100,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut command = CommandBuilder::new("ssh");
+        command.args([
+            "-F",
+            "/dev/null",
+            "-tt",
+            "-p",
+            "18762",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+        ]);
+        command.arg("-i");
+        command.arg(root.join("client_key"));
+        command.arg("-o");
+        command.arg(format!(
+            "UserKnownHostsFile={}",
+            root.join("known_hosts").display()
+        ));
+        command.arg("homai@127.0.0.1");
+        command.arg("printf '\\036SSH_READY\\037'; exec /bin/sh -i");
+        command.env("HOMAI_SSH_SIDE", "client");
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let writer = pair.master.take_writer().unwrap();
+        let (output, _) = tokio::sync::broadcast::channel(64);
+        let raw_output = output.clone();
+        let display = Arc::new(Mutex::new(None));
+        let read_display = display.clone();
+        let (visible_tx, visible_rx) = std::sync::mpsc::channel();
+        let mgr = PtyManager::new();
+        mgr.sessions.lock().unwrap().insert(
+            "homai-ssh".into(),
+            Session {
+                homai_shell: termifai_core::homai_shell::TerminalShell::Posix,
+                homai_state: Default::default(),
+                input_revision: 0,
+                initial_directory: None,
+                action_display: display,
+                master: pair.master,
+                writer,
+                host_id: Some("fixture-server".into()),
+                shell_pid: child.process_id(),
+                alive: Arc::new(AtomicBool::new(true)),
+                ready: Arc::new(AtomicBool::new(true)),
+                owner: SessionOwner::Main,
+                output,
+            },
+        );
+        let mut receiver = mgr.subscribe_output("homai-ssh").unwrap();
+        std::thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            while let Ok(count) = reader.read(&mut bytes) {
+                if count == 0 {
+                    break;
+                }
+                let raw = String::from_utf8_lossy(&bytes[..count]).to_string();
+                let _ = visible_tx.send(action_display_output(&read_display, &raw));
+                let _ = raw_output.send(Some(raw));
+            }
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut preamble = String::new();
+            loop {
+                if let Some(text) = receiver.recv().await.unwrap() {
+                    preamble.push_str(&text);
+                    if preamble.contains("\x1eSSH_READY\x1f") {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(
+                mgr.get_host_id("homai-ssh").unwrap().as_deref(),
+                Some("fixture-server")
+            );
+            mgr.ensure_local_shell_foreground("homai-ssh").unwrap();
+            let token = "abcdef1234567890abcdef1234567890";
+            let transfer = mgr
+                .homai_shell("homai-ssh")
+                .unwrap()
+                .transfer(token, SSH_PROBE_COMMAND)
+                .unwrap();
+            let mut initial = true;
+            let writer = |payload: String| {
+                let first = std::mem::replace(&mut initial, false);
+                let manager = PtyManager {
+                    sessions: mgr.sessions.clone(),
+                };
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        if first {
+                            let mut dispatched = false;
+                            manager.write_homai_action_start(
+                                "homai-ssh",
+                                SSH_PROBE_COMMAND,
+                                token,
+                                &payload,
+                                0,
+                                &mut dispatched,
+                            )?;
+                            assert!(dispatched);
+                            Ok(())
+                        } else {
+                            manager.write_homai_transfer_chunk("homai-ssh", &payload, 0)
+                        }
+                    })
+                    .await
+                    .unwrap()
+                }
+            };
+            crate::homai_transfer::run(transfer, token, receiver, writer)
+                .await
+                .unwrap()
+        })
+        .await;
+        let _ = child.kill();
+        mgr.kill_all();
+        let result = result.expect("SSH action must complete");
+        assert_eq!(result.exit_code, 9);
+        let lines: Vec<_> = result.output.lines().collect();
+        assert_eq!(lines.first().copied(), Some("server"));
+        assert!(lines
+            .iter()
+            .any(|line| line.ends_with("termifai-ssh-validation/remote")));
+        assert!(lines
+            .iter()
+            .any(|line| *line == "Darwin" || *line == "Linux"));
+        let visible: String = visible_rx.try_iter().collect();
+        assert!(!visible.contains("abcdef1234567890"));
+        assert!(visible.contains("[Homai]"));
+        result
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "Requires the authenticated loopback SSH fixture and HOMAI_SSH_FIXTURE_ROOT"]
+    async fn homai_executes_on_bound_ssh_server() {
+        observe_bound_ssh_server().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "Requires loopback SSH fixture and authenticated Codex; makes one model request"]
+    async fn homai_answers_in_persian_from_observed_ssh_host() {
+        use termifai_core::homai_api::{ChatMessage, HOMAI_INSTRUCTIONS};
+        let observed = observe_bound_ssh_server().await;
+        let os = observed
+            .output
+            .lines()
+            .find(|line| *line == "Darwin" || *line == "Linux")
+            .unwrap()
+            .to_string();
+        let messages = vec![
+            ChatMessage { role: "system".into(), content: Some(HOMAI_INSTRUCTIONS.into()), tool_calls: None, tool_call_id: None },
+            ChatMessage { role: "user".into(), content: Some("خودت را به فارسی معرفی کن و سیستم‌عامل هاست جاری را فقط بر اساس نتیجهٔ ابزار بگو. نام دقیق خروجی uname را حفظ کن. پاسخ حداکثر دو جمله باشد؛ ابزار دیگری اجرا نکن.".into()), tool_calls: None, tool_call_id: None },
+            ChatMessage { role: "assistant".into(), content: None, tool_calls: Some(vec![serde_json::json!({"id":"observed-ssh","type":"function","function":{"name":"terminal_command","arguments":serde_json::json!({"command":SSH_PROBE_COMMAND}).to_string()}})]), tool_call_id: None },
+            ChatMessage { role: "tool".into(), content: Some(serde_json::json!({"output":observed.output,"exitCode":observed.exit_code,"truncated":observed.truncated}).to_string()), tool_calls: None, tool_call_id: Some("observed-ssh".into()) },
+        ];
+        let answer = crate::homai_codex::complete(&messages, &[]).await.unwrap();
+        assert!(answer.tool_calls.unwrap_or_default().is_empty());
+        let text = answer.content.unwrap();
+        assert!(text.contains("همای"));
+        assert!(text.contains(&os));
+        assert!(
+            text.chars().count() <= 400,
+            "Host answer should remain concise"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn homai_rejects_local_foreground_jobs() {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut shell = pair.slave.spawn_command(CommandBuilder::new("sh")).unwrap();
+        let pid = shell.process_id().unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut pending = String::new();
+            let mut buffer = [0; 4096];
+            while let Ok(count) = reader.read(&mut buffer) {
+                if count == 0 {
+                    break;
+                }
+                pending.push_str(&String::from_utf8_lossy(&buffer[..count]));
+                if pending.contains("\x1eREADY\x1f") {
+                    let _ = ready_tx.send(());
+                    break;
+                }
+            }
+        });
+        let writer = pair.master.take_writer().unwrap();
+        let mgr = PtyManager::new();
+        mgr.sessions.lock().unwrap().insert(
+            "homai-test".into(),
+            Session {
+                homai_shell: termifai_core::homai_shell::TerminalShell::Posix,
+                homai_state: Default::default(),
+                input_revision: 0,
+                initial_directory: None,
+                action_display: Default::default(),
+                master: pair.master,
+                writer,
+                host_id: None,
+                shell_pid: Some(pid),
+                alive: Arc::new(AtomicBool::new(true)),
+                ready: Arc::new(AtomicBool::new(true)),
+                owner: SessionOwner::Main,
+                output: tokio::sync::broadcast::channel(64).0,
+            },
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mgr.ensure_local_shell_foreground("homai-test").is_err()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(mgr.ensure_local_shell_foreground("homai-test").is_ok());
+        let payload = termifai_core::homai_output::shell_payload(
+            "1234567890abcdef",
+            "printf '\\036READY\\037'; sleep 30",
+        )
+        .unwrap();
+        mgr.write_to_session("homai-test", &payload).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while mgr.ensure_local_shell_foreground("homai-test").is_ok()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(mgr.ensure_local_shell_foreground("homai-test").is_err());
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("child shell must start before testing interrupt delivery");
+        let revision = mgr.input_revision("homai-test").unwrap();
+        mgr.interrupt_homai_action("homai-test", revision).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while mgr.ensure_local_shell_foreground("homai-test").is_err()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let recovered = mgr.ensure_local_shell_foreground("homai-test").is_ok();
+        let _ = shell.kill();
+        mgr.kill_all();
+        assert!(
+            recovered,
+            "Ctrl-C must interrupt the real Homai payload and return control to the shell"
+        );
+    }
+
     #[test]
     fn kill_all_empties_sessions() {
         let mgr = PtyManager::new();
@@ -862,13 +2129,33 @@ mod tests {
         mgr.sessions.lock().unwrap().insert(
             "t1".into(),
             Session {
+                homai_shell: termifai_core::homai_shell::TerminalShell::Posix,
+                homai_state: Default::default(),
+                input_revision: 0,
+                initial_directory: None,
+                action_display: Default::default(),
                 master: pair.master,
                 writer,
                 host_id: None,
+                shell_pid: None,
+                alive: Arc::new(AtomicBool::new(true)),
+                ready: Arc::new(AtomicBool::new(true)),
                 owner: SessionOwner::Main,
+                output: tokio::sync::broadcast::channel(64).0,
             },
         );
         assert_eq!(mgr.sessions.lock().unwrap().len(), 1);
+        mgr.sessions
+            .lock()
+            .unwrap()
+            .get("t1")
+            .unwrap()
+            .alive
+            .store(false, Ordering::Release);
+        assert!(mgr.get_host_id("t1").is_err());
+        assert!(mgr.subscribe_output("t1").is_err());
+        assert!(mgr.ensure_local_shell_foreground("t1").is_err());
+        assert!(mgr.write_to_session("t1", "must-not-run\r").is_err());
         mgr.kill_all();
         assert!(mgr.sessions.lock().unwrap().is_empty());
     }
