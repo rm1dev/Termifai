@@ -7,6 +7,7 @@ pub enum HomaiProvider {
     Codex,
     Claude,
     KiroCli,
+    OpenCode,
     OpenAiCompatible,
 }
 
@@ -163,6 +164,7 @@ fn all_providers() -> Vec<HomaiProvider> {
         HomaiProvider::Codex,
         HomaiProvider::Claude,
         HomaiProvider::KiroCli,
+        HomaiProvider::OpenCode,
     ]
 }
 
@@ -319,7 +321,11 @@ mod provider_selection_tests {
                 .unwrap();
         let config = config.normalized().unwrap();
         assert_eq!(config.configured_models(), vec!["legacy"]);
-        assert_eq!(config.enabled_providers.len(), 4);
+        assert_eq!(config.enabled_providers.len(), 5);
+        assert_eq!(
+            serde_json::to_string(&HomaiProvider::OpenCode).unwrap(),
+            "\"openCode\""
+        );
     }
 
     #[test]
