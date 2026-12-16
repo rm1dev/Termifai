@@ -1,5 +1,6 @@
 import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import { listHosts } from "@/lib/api/hosts";
+import { HOSTS_CHANGED_EVENT } from "@/lib/api/bastion";
 import {
   Activity,
   ArrowDownToLine,
@@ -1571,19 +1572,24 @@ export function HostDashboardTabView({
 
   useEffect(() => {
     let cancelled = false;
-    listHosts()
-      .then((v) => {
-        if (cancelled) return;
-        const found = v.hosts.find((h) => h.id === hostId) ?? null;
-        setHost(found);
-        setLoaded(true);
-      })
-      .catch((err) => {
-        console.error(err);
-        if (!cancelled) setLoaded(true);
-      });
+    const loadHost = () => {
+      listHosts()
+        .then((v) => {
+          if (cancelled) return;
+          const found = v.hosts.find((h) => h.id === hostId) ?? null;
+          setHost(found);
+          setLoaded(true);
+        })
+        .catch((err) => {
+          console.error(err);
+          if (!cancelled) setLoaded(true);
+        });
+    };
+    loadHost();
+    window.addEventListener(HOSTS_CHANGED_EVENT, loadHost);
     return () => {
       cancelled = true;
+      window.removeEventListener(HOSTS_CHANGED_EVENT, loadHost);
     };
   }, [hostId]);
 

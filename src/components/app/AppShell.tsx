@@ -9,14 +9,16 @@ import {
   type HomaiTabPanels,
 } from "@/features/homai/panel-tabs";
 import { TabIcon } from "./TabIcon";
+import * as ContextMenu from "@radix-ui/react-context-menu";
 import { useState, useRef, useEffect, useCallback, forwardRef } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { platform } from "@/lib/platform";
 import { posixShellQuote } from "@/lib/shell-quote";
 import { subscribe } from "@/lib/api/transport";
 import { forceQuitApp, openSettingsWindow, quitApp, takePendingOpenFolders } from "@/lib/api/terminal";
+import { listHosts, saveHost } from "@/lib/api/hosts";
 import { listSshKeys } from "@/lib/api/ssh-keys";
-import { prepareBastionSshLaunch } from "@/lib/api/bastion";
+import { HOSTS_CHANGED_EVENT, prepareBastionSshLaunch } from "@/lib/api/bastion";
 import { pushSyncSettingsCache } from "@/lib/sync-settings-cache";
 import { toast } from "sonner";
 import {
@@ -24,6 +26,7 @@ import {
   Shield,
   Network,
   Braces,
+  Copy,
   KeyRound,
   ClipboardList,
   Plus,
@@ -36,6 +39,7 @@ import {
   X,
   LayoutDashboard,
   Minus,
+  Settings,
   Square,
   Menu,
   Maximize2,
@@ -51,10 +55,18 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import type { AppTab, Host, SidebarKey, TabKind } from "./types";
+import type { AppTab, Host, HostGroup, SidebarKey, TabKind } from "./types";
+import {
+  canDuplicateTab,
+  canOpenTabDashboard,
+  resolveDuplicateTabAction,
+  resolveTabDashboardAction,
+  resolveTabSettingsAction,
+} from "./tab-actions";
 import { XTerminal } from "./XTerminal";
 import type { QuickTerminalEdge } from "@/lib/api/quick-terminal";
 import {
+  formatShortcutLabel,
   isShortcutMatch,
   loadShortcuts,
   shortcutsChangedEvent,
@@ -83,7 +95,7 @@ import type { VaultStatus } from "@/lib/api/vault";
 import { EmptyState } from "@/components/shared/modal-primitives";
 import { PortForwardingView } from "@/features/port-forwarding/PortForwardingView";
 import { SshKeysView } from "@/features/ssh-keys/SshKeysView";
-import { HostsView } from "@/features/hosts/HostsView";
+import { HostModal, HostsView } from "@/features/hosts/HostsView";
 import { ProvidersView } from "@/features/providers/ProvidersView";
 import { OtpChallengeModal } from "./OtpChallengeModal";
 import { SftpView } from "@/features/sftp/SftpView";
@@ -139,11 +151,19 @@ export function AppShell({
   // Cached vault status; the Hosts view is gated by VaultGate until the vault
   // is unlocked, rather than prompting with a modal on app startup.
   const [vaultInfo, setVaultInfo] = useState<{ initialized: boolean; unlocked: boolean } | null>(null);
-  const shortcutsRef = useRef<ShortcutMap>(loadShortcuts());
+  const [editingHostModal, setEditingHostModal] = useState<{
+    host: Host;
+    groups: HostGroup[];
+    existingTags: string[];
+  } | null>(null);
+  const [shortcuts, setShortcuts] = useState<ShortcutMap>(() => loadShortcuts());
+  const shortcutsRef = useRef<ShortcutMap>(shortcuts);
   const newTabRef = useRef<(kind: TabKind) => void>(null!);
+  const duplicateTabRef = useRef<(tabId: string) => Promise<void>>(null!);
 
   const newTab = (kind: TabKind) => {
-    const id = `t-${kind}-${Date.now()}`;
+    const suffix = Math.random().toString(36).slice(2, 6);
+    const id = `t-${kind}-${Date.now()}-${suffix}`;
     const title =
       kind === "terminal"
         ? "Local Terminal"
@@ -182,8 +202,9 @@ export function AppShell({
   }, [variant]);
 
   const openSshTerminal = async (host: Host) => {
-    const id = `t-ssh-${host.id}-${Date.now()}`;
-    const readyMarker = `__TERMIFAI_CONNECTED_${Date.now()}__`;
+    const suffix = Math.random().toString(36).slice(2, 6);
+    const id = `t-ssh-${host.id}-${Date.now()}-${suffix}`;
+    const readyMarker = `__TERMIFAI_CONNECTED_${Date.now()}_${suffix}__`;
 
     if (host.bastion) {
       try {
@@ -204,6 +225,7 @@ export function AppShell({
               connectionLabel: prepared.connectionLabel,
               connectionTitle: baseTitle,
               hostId: host.id,
+              isBastion: true,
             },
           ];
         });
@@ -319,7 +341,8 @@ export function AppShell({
   };
 
   const openSftpSession = (host?: Host) => {
-    const id = host ? `t-sftp-${host.id}-${Date.now()}` : `t-sftp-${Date.now()}`;
+    const suffix = Math.random().toString(36).slice(2, 6);
+    const id = host ? `t-sftp-${host.id}-${Date.now()}-${suffix}` : `t-sftp-${Date.now()}-${suffix}`;
     const baseTitle = host ? (host.name || host.hostname) : "SFTP";
     setTabs((currentTabs) => {
       const existingCount = host ? currentTabs.filter((t) => t.sftpHostId === host.id).length : 0;
@@ -345,6 +368,127 @@ export function AppShell({
       setTabs(result.tabs);
     }
     setActiveTab(result.activeTabId);
+  };
+
+  const duplicateTab = async (tabId: string) => {
+    const tab = tabsRef.current.find((t) => t.id === tabId);
+    if (!tab) return;
+
+    const action = resolveDuplicateTabAction(tab);
+    switch (action.kind) {
+      case "none":
+        return;
+      case "local-terminal":
+        if (action.cwd) openFolderTab(action.cwd);
+        else newTab("terminal");
+        return;
+      case "ssh":
+        try {
+          const { hosts } = await listHosts();
+          const host = hosts.find((h) => h.id === action.hostId);
+          if (!host) {
+            toast.error("Host not found", { description: "This host is no longer in your vault." });
+            return;
+          }
+          await openSshTerminal(host);
+        } catch (err) {
+          toast.error("Failed to duplicate tab", { description: String(err) });
+        }
+        return;
+      case "sftp":
+        if (!action.hostId) {
+          openSftpSession();
+          return;
+        }
+        try {
+          const { hosts } = await listHosts();
+          const host = hosts.find((h) => h.id === action.hostId);
+          if (!host) {
+            toast.error("Host not found", { description: "This host is no longer in your vault." });
+            return;
+          }
+          openSftpSession(host);
+        } catch (err) {
+          toast.error("Failed to duplicate tab", { description: String(err) });
+        }
+    }
+  };
+
+  const openDashboardForTab = async (tabId: string) => {
+    const tab = tabsRef.current.find((t) => t.id === tabId);
+    if (!tab) return;
+
+    const action = resolveTabDashboardAction(tab);
+    switch (action.kind) {
+      case "none":
+        return;
+      case "overview-dashboard":
+        setActiveTab("t-vaults");
+        setActiveSidebar("dashboard");
+        return;
+      case "host-dashboard":
+        try {
+          const { hosts } = await listHosts();
+          const host = hosts.find((h) => h.id === action.hostId);
+          if (!host) {
+            toast.error("Host not found", { description: "This host is no longer in your vault." });
+            return;
+          }
+          openHostDashboardTab(host);
+        } catch (err) {
+          toast.error("Failed to open dashboard", { description: String(err) });
+        }
+    }
+  };
+
+  const openSettingsForTab = async (tabId: string) => {
+    const tab = tabsRef.current.find((t) => t.id === tabId);
+    if (!tab) return;
+
+    const action = resolveTabSettingsAction(tab);
+    if (action.kind === "app-settings") {
+      void openSettingsWindow().catch((err) =>
+        console.error("open_settings_window failed:", err)
+      );
+      return;
+    }
+
+    try {
+      const vault = await listHosts();
+      const host = vault.hosts.find((h) => h.id === action.hostId);
+      if (!host) {
+        toast.error("Host not found", { description: "This host is no longer in your vault." });
+        return;
+      }
+      const existingTags = Array.from(
+        new Set(vault.hosts.flatMap((item) => item.tags ?? []))
+      ).sort();
+      setEditingHostModal({ host, groups: vault.groups, existingTags });
+    } catch (err) {
+      toast.error("Failed to open host settings", { description: String(err) });
+    }
+  };
+
+  const handleSaveEditedHost = async (data: Omit<Host, "id">) => {
+    if (!editingHostModal) return;
+    try {
+      const saved = await saveHost(data, editingHostModal.host.id);
+      setTabs((curr) =>
+        curr.map((t) =>
+          t.dashboardHostId === saved.id
+            ? {
+                ...t,
+                dashboardHost: saved,
+                connectionLabel: `${saved.user}@${saved.hostname}:${saved.port}`,
+              }
+            : t
+        )
+      );
+      window.dispatchEvent(new Event(HOSTS_CHANGED_EVENT));
+      setEditingHostModal(null);
+    } catch (err) {
+      toast.error("Failed to save host", { description: String(err) });
+    }
   };
 
   const closeTab = (id: string) => {
@@ -457,6 +601,7 @@ export function AppShell({
 
   useEffect(() => {
     newTabRef.current = newTab;
+    duplicateTabRef.current = duplicateTab;
   });
 
   const activeTabRef = useRef(activeTab);
@@ -471,8 +616,9 @@ export function AppShell({
     let unlistenShortcuts: (() => void) | null = null;
     let unlistenMenuNewTerminal: (() => void) | null = null;
 
-    const applyShortcuts = (shortcuts: ShortcutMap) => {
-      shortcutsRef.current = shortcuts;
+    const applyShortcuts = (next: ShortcutMap) => {
+      shortcutsRef.current = next;
+      setShortcuts(next);
     };
     const onStorageChanged = (event: StorageEvent) => {
       if (event.key === shortcutsStorageKey) {
@@ -494,6 +640,11 @@ export function AppShell({
       if (isShortcutMatch(event, shortcuts["new-terminal"])) {
         event.preventDefault();
         newTabRef.current("terminal");
+      } else if (isShortcutMatch(event, shortcuts["duplicate-tab"])) {
+        event.preventDefault();
+        if (!event.repeat) {
+          void duplicateTabRef.current(activeTabRef.current);
+        }
       } else if (isShortcutMatch(event, shortcuts["close-tab"])) {
         event.preventDefault();
         closeTab(activeTabRef.current);
@@ -600,6 +751,10 @@ export function AppShell({
         onSelect={setActiveTab}
         onClose={closeTab}
         onNew={newTab}
+        onDuplicate={(tabId) => void duplicateTab(tabId)}
+        onOpenDashboard={(tabId) => void openDashboardForTab(tabId)}
+        onOpenSettings={(tabId) => void openSettingsForTab(tabId)}
+        shortcuts={shortcuts}
         onRename={renameTab}
         onReorder={reorderTab}
         platform={platform}
@@ -630,6 +785,7 @@ export function AppShell({
                 readyMarker={t.readyMarker}
                 connectionLabel={t.connectionLabel}
                 connectionTitle={t.connectionTitle}
+                isBastion={t.isBastion}
                 isActive={t.id === activeTab}
                 onClose={() => closeTab(t.id)}
                 onSessionCreated={(sid) => updateTabSession(t.id, sid)}
@@ -721,6 +877,17 @@ export function AppShell({
         )}
       </div>
 
+      {editingHostModal && (
+        <HostModal
+          groups={editingHostModal.groups}
+          existingTags={editingHostModal.existingTags}
+          defaultGroupId={editingHostModal.host.groupId ?? null}
+          host={editingHostModal.host}
+          onClose={() => setEditingHostModal(null)}
+          onSubmit={(h) => void handleSaveEditedHost(h)}
+        />
+      )}
+
       <OtpChallengeModal />
     </div>
   );
@@ -733,9 +900,13 @@ function TitleBar({
   tabs,
   activeTab,
   homaiPanels,
+  shortcuts,
   onSelect,
   onClose,
   onNew,
+  onDuplicate,
+  onOpenDashboard,
+  onOpenSettings,
   onRename,
   onReorder,
   platform,
@@ -749,9 +920,13 @@ function TitleBar({
   tabs: AppTab[];
   activeTab: string;
   homaiPanels: HomaiTabPanels;
+  shortcuts: ShortcutMap;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
   onNew: (kind: TabKind) => void;
+  onDuplicate: (id: string) => void;
+  onOpenDashboard: (id: string) => void;
+  onOpenSettings: (id: string) => void;
   onRename: (id: string, title: string) => void;
   onReorder: (fromId: string, toId: string) => void;
   platform: string;
@@ -937,7 +1112,11 @@ function TitleBar({
                 tab={t}
                 active={t.id === activeTab}
                 homaiOpen={isHomaiTabOpen(homaiPanels, t.id)}
+                shortcuts={shortcuts}
                 onClick={() => onSelect(t.id)}
+                onDuplicate={() => onDuplicate(t.id)}
+                onOpenDashboard={() => onOpenDashboard(t.id)}
+                onOpenSettings={() => onOpenSettings(t.id)}
                 onClose={() => onClose(t.id)}
                 onRename={(title) => onRename(t.id, title)}
               />
@@ -958,7 +1137,11 @@ function TitleBar({
                       tab={t}
                       active={t.id === activeTab}
                       homaiOpen={isHomaiTabOpen(homaiPanels, t.id)}
+                      shortcuts={shortcuts}
                       onClick={() => onSelect(t.id)}
+                      onDuplicate={() => onDuplicate(t.id)}
+                      onOpenDashboard={() => onOpenDashboard(t.id)}
+                      onOpenSettings={() => onOpenSettings(t.id)}
                       onClose={() => onClose(t.id)}
                       onRename={(title) => onRename(t.id, title)}
                     />
@@ -1278,11 +1461,18 @@ function WindowControls() {
 }
 
 /* ---------- Base tab chip (no DnD) ---------- */
+const tabMenuItemCls =
+  "flex cursor-pointer select-none items-center gap-2 rounded px-2.5 py-1.5 text-xs text-foreground outline-none data-[highlighted]:bg-[var(--color-surface-2)] data-[disabled]:pointer-events-none data-[disabled]:opacity-40";
+
 interface BaseTabChipProps {
   tab: AppTab;
   active: boolean;
   homaiOpen?: boolean;
+  shortcuts: ShortcutMap;
   onClick: () => void;
+  onDuplicate: () => void;
+  onOpenDashboard: () => void;
+  onOpenSettings: () => void;
   onClose: () => void;
   onRename: (title: string) => void;
   style?: React.CSSProperties;
@@ -1292,7 +1482,22 @@ interface BaseTabChipProps {
 }
 
 const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTabChip(
-  { tab, active, homaiOpen = false, onClick, onClose, onRename, style, dragAttributes, dragListeners, setNodeRef },
+  {
+    tab,
+    active,
+    homaiOpen = false,
+    shortcuts,
+    onClick,
+    onDuplicate,
+    onOpenDashboard,
+    onOpenSettings,
+    onClose,
+    onRename,
+    style,
+    dragAttributes,
+    dragListeners,
+    setNodeRef,
+  },
   ref
 ) {
   const [editing, setEditing] = useState(false);
@@ -1314,72 +1519,127 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
   };
 
   return (
-    <div
-      data-tab-id={tab.id}
-      data-homai-open={homaiOpen ? "true" : undefined}
-      ref={(node) => {
-        setNodeRef?.(node);
-        if (typeof ref === "function") ref(node);
-        else if (ref) (ref as React.MutableRefObject<HTMLElement | null>).current = node;
-      }}
-      style={style}
-      {...(dragAttributes ?? {})}
-      {...(tab.closable && !editing ? dragListeners : {})}
-      onClick={onClick}
-      onDoubleClick={(e) => {
-        e.stopPropagation();
-        if (!tab.closable) return;
-        setDraft(tab.title);
-        setEditing(true);
-      }}
-      onAuxClick={(e) => {
-        if (e.button === 1 && tab.closable) {
-          e.preventDefault();
-          onClose();
-        }
-      }}
-      className={[
-        "group relative flex h-9 shrink-0 cursor-pointer items-center gap-2 rounded-t-md px-3 text-xs font-medium outline-none border-t-2 transition-colors",
-        active
-          ? "bg-[var(--color-tab-active)] text-foreground border-primary"
-          : "bg-[var(--color-tab-inactive)] text-muted-foreground hover:text-foreground border-transparent",
-      ].join(" ")}
-    >
-      <TabIcon tab={tab} homaiOpen={homaiOpen} />
-      {editing ? (
-        <input
-          ref={inputRef}
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onBlur={commit}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") commit();
-            else if (e.key === "Escape") {
-              setDraft(tab.title);
-              setEditing(false);
+    <ContextMenu.Root>
+      <ContextMenu.Trigger asChild disabled={editing}>
+        <div
+          data-tab-id={tab.id}
+          data-homai-open={homaiOpen ? "true" : undefined}
+          ref={(node) => {
+            setNodeRef?.(node);
+            if (typeof ref === "function") ref(node);
+            else if (ref) (ref as React.MutableRefObject<HTMLElement | null>).current = node;
+          }}
+          style={style}
+          {...(dragAttributes ?? {})}
+          {...(tab.closable && !editing ? dragListeners : {})}
+          onClick={onClick}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            if (!tab.closable) return;
+            setDraft(tab.title);
+            setEditing(true);
+          }}
+          onAuxClick={(e) => {
+            if (e.button === 1 && tab.closable) {
+              e.preventDefault();
+              onClose();
             }
           }}
-          onClick={(e) => e.stopPropagation()}
-          onDoubleClick={(e) => e.stopPropagation()}
-          onPointerDown={(e) => e.stopPropagation()}
-          className="h-5 w-24 rounded bg-[var(--color-surface-2)] px-1 text-xs text-foreground outline-none ring-1 ring-ring/40"
-        />
-      ) : (
-        <span className="whitespace-nowrap">{tab.title}</span>
-      )}
-      {tab.closable && (
-        <button
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.stopPropagation();
-            onClose();
-          }}
-          className="flex h-4 w-4 items-center justify-center rounded text-muted-foreground opacity-0 group-hover:opacity-100 hover:bg-[var(--color-surface-2)] hover:text-foreground"
+          className={[
+            "group relative flex h-9 shrink-0 cursor-pointer items-center gap-2 rounded-t-md px-3 text-xs font-medium outline-none border-t-2 transition-colors",
+            active
+              ? "bg-[var(--color-tab-active)] text-foreground border-primary"
+              : "bg-[var(--color-tab-inactive)] text-muted-foreground hover:text-foreground border-transparent",
+          ].join(" ")}
         >
-          <X className="h-3 w-3" />
-        </button>
-      )}
-    </div>
+          <TabIcon tab={tab} homaiOpen={homaiOpen} />
+          {editing ? (
+            <input
+              ref={inputRef}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onBlur={commit}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") commit();
+                else if (e.key === "Escape") {
+                  setDraft(tab.title);
+                  setEditing(false);
+                }
+              }}
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => e.stopPropagation()}
+              className="h-5 w-24 rounded bg-[var(--color-surface-2)] px-1 text-xs text-foreground outline-none ring-1 ring-ring/40"
+            />
+          ) : (
+            <span className="whitespace-nowrap">{tab.title}</span>
+          )}
+          {tab.closable && (
+            <button
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onClose();
+              }}
+              className="flex h-4 w-4 items-center justify-center rounded text-muted-foreground opacity-0 group-hover:opacity-100 hover:bg-[var(--color-surface-2)] hover:text-foreground"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+      </ContextMenu.Trigger>
+      <ContextMenu.Portal>
+        <ContextMenu.Content
+          className="z-50 min-w-[180px] overflow-hidden rounded-lg border border-border bg-popover p-1 shadow-xl"
+          onFocusOutside={(e) => e.preventDefault()}
+          onCloseAutoFocus={(e) => e.preventDefault()}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <ContextMenu.Item
+            className={tabMenuItemCls}
+            disabled={!canDuplicateTab(tab)}
+            onSelect={onDuplicate}
+          >
+            <Copy className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+            <span className="flex-1">Duplicate</span>
+            {canDuplicateTab(tab) && (
+              <span className="text-[10px] text-muted-foreground">
+                {formatShortcutLabel(shortcuts["duplicate-tab"])}
+              </span>
+            )}
+          </ContextMenu.Item>
+          <ContextMenu.Item
+            className={tabMenuItemCls}
+            disabled={!canOpenTabDashboard(tab)}
+            onSelect={onOpenDashboard}
+          >
+            <LayoutDashboard className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+            <span className="flex-1">Dashboard</span>
+          </ContextMenu.Item>
+          <ContextMenu.Item
+            className={tabMenuItemCls}
+            onSelect={onOpenSettings}
+          >
+            <Settings className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+            <span className="flex-1">Settings</span>
+          </ContextMenu.Item>
+          <ContextMenu.Separator className="my-1 h-px bg-border" />
+          <ContextMenu.Item
+            className={tabMenuItemCls}
+            disabled={!tab.closable}
+            onSelect={onClose}
+          >
+            <X className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+            <span className="flex-1">Close</span>
+            {tab.closable && (
+              <span className="text-[10px] text-muted-foreground">
+                {formatShortcutLabel(shortcuts["close-tab"])}
+              </span>
+            )}
+          </ContextMenu.Item>
+        </ContextMenu.Content>
+      </ContextMenu.Portal>
+    </ContextMenu.Root>
   );
 });
 

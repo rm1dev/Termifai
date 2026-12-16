@@ -43,6 +43,7 @@ export function formStateToDraft(form: SnippetFormState): HomaiSnippetDraft | nu
       type: v.type,
       ...(v.defaultValue?.trim() ? { defaultValue: v.defaultValue.trim() } : {}),
       ...(v.type === "enum" && v.options?.length ? { options: v.options } : {}),
+      ...(v.type === "host" && v.hostField ? { hostField: v.hostField } : {}),
     }));
 
   const trimmedKeyword = form.kind === "text" ? form.keyword.trim() : "";
@@ -77,6 +78,7 @@ export function applyHomaiDraftToForm(
     type: v.type,
     defaultValue: v.defaultValue ?? "",
     options: v.type === "enum" ? [...(v.options ?? [])] : [],
+    ...(v.type === "host" ? { hostField: v.hostField ?? "userAtHost" } : {}),
   }));
 
   return {
