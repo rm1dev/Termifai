@@ -55,6 +55,7 @@ struct Session {
     input_revision: u64,
     initial_directory: Option<String>,
     action_display: Arc<Mutex<Option<termifai_core::homai_display::ActionDisplay>>>,
+    snippet_display: Arc<Mutex<Option<crate::snippet_exec::SnippetOutputFilter>>>,
     alive: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     owner: SessionOwner,
@@ -63,6 +64,22 @@ struct Session {
 
 fn action_display_output(
     filter: &Mutex<Option<termifai_core::homai_display::ActionDisplay>>,
+    data: &str,
+) -> String {
+    if let Ok(mut filter) = filter.lock() {
+        if let Some(display) = filter.as_mut() {
+            let visible = display.feed(data);
+            if display.finished() {
+                *filter = None;
+            }
+            return visible;
+        }
+    }
+    data.to_string()
+}
+
+fn snippet_display_output(
+    filter: &Mutex<Option<crate::snippet_exec::SnippetOutputFilter>>,
     data: &str,
 ) -> String {
     if let Ok(mut filter) = filter.lock() {
@@ -274,10 +291,14 @@ impl PtyManager {
             None::<termifai_core::homai_display::ActionDisplay>,
         ));
         let display_for_reader = action_display.clone();
+        let snippet_display =
+            Arc::new(Mutex::new(None::<crate::snippet_exec::SnippetOutputFilter>));
+        let snippet_display_for_reader = snippet_display.clone();
         let session = Session {
             homai_shell,
             homai_state: Default::default(),
             action_display,
+            snippet_display,
             input_revision: 0,
             initial_directory: cwd_path,
             master: pair.master,
@@ -343,6 +364,7 @@ impl PtyManager {
             let otp_cancelled = Arc::new(AtomicBool::new(false));
             let auth_completed_for_otp = Arc::new(AtomicBool::new(false));
             let active_otp_challenge_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let otp_abort_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let mut otp_detector = PtyOtpDetector::new();
             let skip_remote_bootstrap = bastion_ctx
                 .as_ref()
@@ -363,13 +385,18 @@ impl PtyManager {
                     Ok(0) => {
                         cancel_active_otp(&bastion_ctx, &active_otp_challenge_id);
                         if !ready {
-                            connection_tracker.fail_current(
-                                "Connection failed before the SSH session became ready.",
-                            );
-                            let _ = tx.send(
-                                "\r\n\x1b[31mConnection failed before SSH session became ready.\x1b[0m\r\n"
-                                    .to_string(),
-                            );
+                            let abort_msg = otp_abort_reason.lock().ok().and_then(|mut g| g.take());
+                            if let Some(msg) = abort_msg.as_deref() {
+                                connection_tracker.fail("authenticating", msg);
+                            } else {
+                                connection_tracker.fail_current(
+                                    "Connection failed before the SSH session became ready.",
+                                );
+                            }
+                            let display_msg = abort_msg
+                                .as_deref()
+                                .unwrap_or("Connection failed before SSH session became ready.");
+                            let _ = tx.send(format!("\r\n\x1b[31m{display_msg}\x1b[0m\r\n"));
                         }
                         alive_for_reader.store(false, Ordering::Release);
                         let _ = output_for_reader.send(None);
@@ -396,7 +423,13 @@ impl PtyManager {
                                 s
                             }
                         };
-                        if !ready {
+                        if !ready
+                            && otp_abort_reason
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.clone())
+                                .is_none()
+                        {
                             connection_tracker.handle_output(&data, ready_marker.as_deref());
                         }
                         if !password_sent && !ready {
@@ -452,6 +485,7 @@ impl PtyManager {
                                         let cancelled_flag = Arc::clone(&otp_cancelled);
                                         let auth_done = Arc::clone(&auth_completed_for_otp);
                                         let active_id = Arc::clone(&active_otp_challenge_id);
+                                        let abort_reason = Arc::clone(&otp_abort_reason);
                                         let cid_for_thread = challenge_id.clone();
                                         thread::spawn(move || {
                                             if auth_done.load(Ordering::Acquire) {
@@ -513,10 +547,41 @@ impl PtyManager {
                                                         }
                                                     }
                                                 }
-                                                Err(_) => {
+                                                Err(err) => {
                                                     if !auth_done.load(Ordering::Acquire) {
                                                         cancelled_flag
                                                             .store(true, Ordering::Release);
+                                                        let reason = match err {
+                                                            termifai_core::bastion::BastionError::OtpCancelled => {
+                                                                "OTP verification cancelled.".to_string()
+                                                            }
+                                                            other => other.to_string(),
+                                                        };
+                                                        if let Ok(mut guard) = abort_reason.lock() {
+                                                            *guard = Some(reason);
+                                                        }
+                                                        if let Ok(mut sessions) =
+                                                            sessions_otp.lock()
+                                                        {
+                                                            if let Some(session) =
+                                                                sessions.get_mut(&sid_otp)
+                                                            {
+                                                                if !auth_done
+                                                                    .load(Ordering::Acquire)
+                                                                    && !session
+                                                                        .ready
+                                                                        .load(Ordering::Acquire)
+                                                                    && session
+                                                                        .alive
+                                                                        .load(Ordering::Acquire)
+                                                                {
+                                                                    let _ = session
+                                                                        .writer
+                                                                        .write_all(b"\x03");
+                                                                    let _ = session.writer.flush();
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -536,6 +601,8 @@ impl PtyManager {
                         if ready {
                             let raw = data.clone();
                             let visible = action_display_output(&display_for_reader, &data);
+                            let visible =
+                                snippet_display_output(&snippet_display_for_reader, &visible);
                             // Finish presentation framing before waking the tool
                             // loop, which may immediately dispatch its next action.
                             let _ = output_for_reader.send(Some(raw));
@@ -608,13 +675,18 @@ impl PtyManager {
                     Err(_) => {
                         cancel_active_otp(&bastion_ctx, &active_otp_challenge_id);
                         if !ready {
-                            connection_tracker.fail_current(
-                                "Connection failed before the SSH session became ready.",
-                            );
-                            let _ = tx.send(
-                                "\r\n\x1b[31mConnection failed before SSH session became ready.\x1b[0m\r\n"
-                                    .to_string(),
-                            );
+                            let abort_msg = otp_abort_reason.lock().ok().and_then(|mut g| g.take());
+                            if let Some(msg) = abort_msg.as_deref() {
+                                connection_tracker.fail("authenticating", msg);
+                            } else {
+                                connection_tracker.fail_current(
+                                    "Connection failed before the SSH session became ready.",
+                                );
+                            }
+                            let display_msg = abort_msg
+                                .as_deref()
+                                .unwrap_or("Connection failed before SSH session became ready.");
+                            let _ = tx.send(format!("\r\n\x1b[31m{display_msg}\x1b[0m\r\n"));
                         }
                         alive_for_reader.store(false, Ordering::Release);
                         let _ = output_for_reader.send(None);
@@ -810,6 +882,22 @@ impl PtyManager {
                 }
             }
         }
+    }
+
+    pub fn set_snippet_display(
+        &self,
+        session_id: &str,
+        filter: Option<crate::snippet_exec::SnippetOutputFilter>,
+    ) -> Result<(), String> {
+        let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get(session_id)
+            .ok_or("Terminal session no longer exists")?;
+        if !session.alive.load(Ordering::Acquire) {
+            return Err("Terminal session has disconnected".into());
+        }
+        *session.snippet_display.lock().map_err(|e| e.to_string())? = filter;
+        Ok(())
     }
 
     fn write_checked(
@@ -1095,72 +1183,12 @@ impl ConnectionTracker {
         }
 
         let lower = data.to_lowercase();
-        if lower.contains("could not resolve hostname")
-            || lower.contains("name or service not known")
-            || lower.contains("nodename nor servname provided")
-        {
-            self.fail("connecting", "Hostname could not be resolved.");
-        } else if lower.contains("connection refused") {
-            self.fail("connecting", "SSH connection was refused by the server.");
-        } else if lower.contains("operation timed out")
-            || lower.contains("connection timed out")
-            || lower.contains("no route to host")
-            || lower.contains("network is unreachable")
-        {
-            self.fail("connecting", "SSH connection timed out.");
-        } else if lower.contains("are you sure you want to continue connecting") {
-            // Host key not yet in known_hosts — accept-new flag should handle this automatically,
-            // but if it doesn't (older SSH), surface it as a handshake failure
-            self.fail(
-                "handshaking",
-                "Host key not verified. Check SSH client version.",
-            );
-        } else if lower.contains("remote host identification has changed")
-            || (lower.contains("host key for") && lower.contains("has changed"))
-            || (lower.contains("host key verification failed") && lower.contains("offending"))
-        {
-            self.fail(
-                "handshaking",
-                "Host key verification failed: Remote host key has changed.",
-            );
-        } else if lower.contains("host key verification failed")
-            || lower.contains("no matching host key type")
-            || lower.contains("no matching key exchange method")
-            || lower.contains("kex_exchange_identification")
-        {
-            self.fail("handshaking", "SSH handshake failed.");
-        } else if lower.contains("permission denied")
-            || lower.contains("too many authentication failures")
-            || lower.contains("authentication failed")
-        {
-            self.fail("authenticating", "SSH authentication failed.");
-        } else if lower.contains("connection closed")
-            || lower.contains("connection reset")
-            || lower.contains("broken pipe")
-        {
-            self.fail(self.stage, "SSH connection closed before the shell opened.");
-        } else if lower.contains("authenticated to")
-            || lower.contains("authentication succeeded")
-            || lower.contains("debug1: entering interactive session")
-        {
-            self.advance("shell", "Opening remote shell...");
-        } else if lower.contains("authenticating to")
-            || lower.contains("authentications that can continue")
-            || lower.contains("next authentication method")
-            || lower.contains("password:")
-        {
-            self.advance("authenticating", "Authenticating with SSH server...");
-        } else if lower.contains("connection established")
-            || lower.contains("remote protocol version")
-            || lower.contains("local version string")
-            || lower.contains("ssh2_msg_kexinit")
-            || lower.contains("expecting ssh2_msg")
-            || lower.contains("server host key")
-            || lower.contains("kex:")
-        {
-            self.advance("handshaking", "Handshaking with SSH server...");
-        } else if lower.contains("connecting to ") {
-            self.advance("connecting", "Opening TCP connection to SSH server...");
+        match classify_connection_output(&lower, self.stage) {
+            Some(ConnectionOutputUpdate::Fail { stage, message }) => self.fail(stage, message),
+            Some(ConnectionOutputUpdate::Advance { stage, message }) => {
+                self.advance(stage, message)
+            }
+            None => {}
         }
     }
 
@@ -1224,6 +1252,129 @@ fn stage_order(stage: &str) -> u8 {
         "authenticating" => 2,
         "shell" => 3,
         _ => 0,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ConnectionOutputUpdate {
+    Fail {
+        stage: &'static str,
+        message: &'static str,
+    },
+    Advance {
+        stage: &'static str,
+        message: &'static str,
+    },
+}
+
+fn has_fatal_permission_denied(lower: &str) -> bool {
+    lower.split(['\r', '\n']).any(|line| {
+        line.contains("permission denied") && !line.contains("permission denied, please try again")
+    })
+}
+
+fn classify_connection_output(
+    lower: &str,
+    current_stage: &'static str,
+) -> Option<ConnectionOutputUpdate> {
+    if lower.contains("could not resolve hostname")
+        || lower.contains("name or service not known")
+        || lower.contains("nodename nor servname provided")
+    {
+        Some(ConnectionOutputUpdate::Fail {
+            stage: "connecting",
+            message: "Hostname could not be resolved.",
+        })
+    } else if lower.contains("connection refused") {
+        Some(ConnectionOutputUpdate::Fail {
+            stage: "connecting",
+            message: "SSH connection was refused by the server.",
+        })
+    } else if lower.contains("operation timed out")
+        || lower.contains("connection timed out")
+        || lower.contains("no route to host")
+        || lower.contains("network is unreachable")
+    {
+        Some(ConnectionOutputUpdate::Fail {
+            stage: "connecting",
+            message: "SSH connection timed out.",
+        })
+    } else if lower.contains("are you sure you want to continue connecting") {
+        // Host key not yet in known_hosts — accept-new flag should handle this automatically,
+        // but if it doesn't (older SSH), surface it as a handshake failure
+        Some(ConnectionOutputUpdate::Fail {
+            stage: "handshaking",
+            message: "Host key not verified. Check SSH client version.",
+        })
+    } else if lower.contains("remote host identification has changed")
+        || (lower.contains("host key for") && lower.contains("has changed"))
+        || (lower.contains("host key verification failed") && lower.contains("offending"))
+    {
+        Some(ConnectionOutputUpdate::Fail {
+            stage: "handshaking",
+            message: "Host key verification failed: Remote host key has changed.",
+        })
+    } else if lower.contains("host key verification failed")
+        || lower.contains("no matching host key type")
+        || lower.contains("no matching key exchange method")
+        || lower.contains("kex_exchange_identification")
+    {
+        Some(ConnectionOutputUpdate::Fail {
+            stage: "handshaking",
+            message: "SSH handshake failed.",
+        })
+    } else if has_fatal_permission_denied(lower)
+        || lower.contains("too many authentication failures")
+        || lower.contains("authentication failed")
+    {
+        Some(ConnectionOutputUpdate::Fail {
+            stage: "authenticating",
+            message: "SSH authentication failed.",
+        })
+    } else if lower.contains("connection closed")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+    {
+        Some(ConnectionOutputUpdate::Fail {
+            stage: current_stage,
+            message: "SSH connection closed before the shell opened.",
+        })
+    } else if lower.contains("authenticated to")
+        || lower.contains("authentication succeeded")
+        || lower.contains("debug1: entering interactive session")
+    {
+        Some(ConnectionOutputUpdate::Advance {
+            stage: "shell",
+            message: "Opening remote shell...",
+        })
+    } else if lower.contains("authenticating to")
+        || lower.contains("authentications that can continue")
+        || lower.contains("next authentication method")
+        || lower.contains("password:")
+    {
+        Some(ConnectionOutputUpdate::Advance {
+            stage: "authenticating",
+            message: "Authenticating with SSH server...",
+        })
+    } else if lower.contains("connection established")
+        || lower.contains("remote protocol version")
+        || lower.contains("local version string")
+        || lower.contains("ssh2_msg_kexinit")
+        || lower.contains("expecting ssh2_msg")
+        || lower.contains("server host key")
+        || lower.contains("kex:")
+    {
+        Some(ConnectionOutputUpdate::Advance {
+            stage: "handshaking",
+            message: "Handshaking with SSH server...",
+        })
+    } else if lower.contains("connecting to ") {
+        Some(ConnectionOutputUpdate::Advance {
+            stage: "connecting",
+            message: "Opening TCP connection to SSH server...",
+        })
+    } else {
+        None
     }
 }
 
@@ -1618,6 +1769,44 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn connection_tracker_ignores_retryable_permission_denied_but_fails_final_auth_error() {
+        assert_eq!(
+            classify_connection_output(
+                "permission denied, please try again.\r\ndebug1: next authentication method: keyboard-interactive",
+                "authenticating",
+            ),
+            Some(ConnectionOutputUpdate::Advance {
+                stage: "authenticating",
+                message: "Authenticating with SSH server...",
+            })
+        );
+        assert_eq!(
+            classify_connection_output("permission denied, please try again.", "authenticating"),
+            None
+        );
+        assert_eq!(
+            classify_connection_output(
+                "permission denied (publickey,keyboard-interactive).",
+                "authenticating",
+            ),
+            Some(ConnectionOutputUpdate::Fail {
+                stage: "authenticating",
+                message: "SSH authentication failed.",
+            })
+        );
+        assert_eq!(
+            classify_connection_output(
+                "permission denied, please try again.\r\npermission denied (publickey,keyboard-interactive).",
+                "authenticating",
+            ),
+            Some(ConnectionOutputUpdate::Fail {
+                stage: "authenticating",
+                message: "SSH authentication failed.",
+            })
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn homai_captures_real_pty_output_and_exit_code() {
@@ -1750,6 +1939,7 @@ mod tests {
                 input_revision: 0,
                 initial_directory: None,
                 action_display: Default::default(),
+                snippet_display: Default::default(),
                 master: pair.master,
                 writer,
                 host_id: None,
@@ -2032,6 +2222,7 @@ mod tests {
                 input_revision: 0,
                 initial_directory: None,
                 action_display: display,
+                snippet_display: Default::default(),
                 master: pair.master,
                 writer,
                 host_id: None,
@@ -2219,6 +2410,7 @@ mod tests {
                 input_revision: 0,
                 initial_directory: None,
                 action_display: display,
+                snippet_display: Default::default(),
                 master: pair.master,
                 writer,
                 host_id: Some("fixture-server".into()),
@@ -2388,6 +2580,7 @@ mod tests {
                 input_revision: 0,
                 initial_directory: None,
                 action_display: Default::default(),
+                snippet_display: Default::default(),
                 master: pair.master,
                 writer,
                 host_id: None,
@@ -2613,6 +2806,7 @@ mod tests {
                 input_revision: 0,
                 initial_directory: None,
                 action_display: Default::default(),
+                snippet_display: Default::default(),
                 master: pair.master,
                 writer,
                 host_id: None,

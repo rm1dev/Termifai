@@ -4,7 +4,8 @@ use crate::{
     homai_context::{memory_context, validate_input},
     homai_skills::select_context,
     model::snippets::{
-        SnippetGroup, SnippetKind, SnippetOsTarget, SnippetVariable, SnippetVariableType,
+        SnippetGroup, SnippetHostField, SnippetKind, SnippetOsTarget, SnippetVariable,
+        SnippetVariableType,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -46,7 +47,9 @@ macro_rules! snippet_capabilities_doc {
    - Variable schema fields:
      * `name` (required): concise, unique identifier without spaces or `{`/`}`.
      * `label` (optional): human-friendly wizard prompt title shown to the user (defaults to `name` when omitted).
-     * `type`: `\"text\"` (free-text input with optional `defaultValue`) or `\"enum\"` (dropdown choice with non-empty `options: string[]` and optional `defaultValue` matching one of `options`; defaults to the first option).
+     * `type`: `\"text\"` (free-text input with optional `defaultValue`), `\"enum\"` (dropdown choice with non-empty `options: string[]` and optional `defaultValue` matching one of `options`; defaults to the first option), or `\"host\"` (searchable picker of the user's saved Termifai hosts).
+     * `hostField` (optional, only for `\"host\"` variables): controls what `{{name}}` expands to — `\"userAtHost\"` (default, e.g. `user@hostname`), `\"hostname\"`, `\"hostPort\"` (`hostname:port`), `\"userAtHostPort\"` (`user@hostname:port`), `\"sshUri\"` (`ssh://user@hostname:port`), `\"sshCommand\"` (`ssh` with `-p <port>` when non-22 and `-i <keyPath>` on local terminals), `\"user\"`, `\"port\"`, or `\"name\"` (host display name).
+     * Host dot-properties: any `\"host\"` variable `name` also exposes `{{name.target}}`, `{{name.userAtHost}}`, `{{name.hostname}}`/`{{name.host}}`, `{{name.user}}`, `{{name.port}}`, `{{name.hostPort}}`, `{{name.userAtHostPort}}`, `{{name.sshUri}}`, `{{name.ssh}}`/`{{name.sshCommand}}`, `{{name.keyPath}}`, `{{name.name}}`, `{{name.workingDir}}`, and `{{name.sftpPath}}` from a single host selection. Host passwords are never exposed. Prefer `\"host\"` variables whenever a snippet targets a saved server (`rsync`, `scp`, `ssh`, `ping`, `curl`, database clients).
    - Substitution & Bash safety:
      * Termifai performs literal string replacement (no automatic shell escaping) for `{{name}}`, `${name}`, and `{name}` for every declared variable `name`.
      * Always write snippet placeholders using `{{name}}` syntax.
@@ -84,7 +87,7 @@ pub const SNIPPET_AUTHOR_INSTRUCTIONS: &str = concat!(
     snippet_capabilities_doc!(),
     "\n\nAuthoring Workflow Rules:\n",
     "- Choose the most appropriate `kind` (`text`, `command`, or `script`) for the task instead of defaulting everything to `script`.\n",
-    "- Proactively use `variables` (`text` or `enum`, with clear `label` values and sensible `defaultValue` or `options`) whenever dynamic inputs are requested or clearly helpful.\n",
+    "- Proactively use `variables` (`text`, `enum`, or `host`, with clear `label` values and sensible `defaultValue`, `options`, or `hostField`) whenever dynamic inputs or saved host targets are requested or clearly helpful.\n",
     "- Call the `propose_snippet` tool to populate or update the snippet editor form whenever enough information is available; pick sensible defaults rather than over-asking.\n",
     "- Only reply in plain text without calling `propose_snippet` if the user asks a pure question about snippets or the request is genuinely too ambiguous to draft.\n",
     "- When refining an existing snippet draft provided in context, preserve fields the user did not ask to change."
@@ -242,7 +245,7 @@ pub fn tool_definitions() -> Vec<Value> {
                                 },
                                 "type": {
                                     "type": "string",
-                                    "enum": ["text", "enum"]
+                                    "enum": ["text", "enum", "host"]
                                 },
                                 "defaultValue": {
                                     "type": ["string", "null"],
@@ -252,6 +255,22 @@ pub fn tool_definitions() -> Vec<Value> {
                                     "type": "array",
                                     "items": { "type": "string" },
                                     "description": "Required non-empty options list when type is 'enum'"
+                                },
+                                "hostField": {
+                                    "type": ["string", "null"],
+                                    "enum": [
+                                        "userAtHost",
+                                        "hostname",
+                                        "hostPort",
+                                        "userAtHostPort",
+                                        "sshUri",
+                                        "sshCommand",
+                                        "user",
+                                        "port",
+                                        "name",
+                                        null
+                                    ],
+                                    "description": "Output format for type 'host' (defaults to 'userAtHost'); omit or null for text/enum"
                                 }
                             },
                             "required": ["name", "type"],
@@ -352,6 +371,8 @@ struct ProposeVariableArgs {
     default_value: Option<String>,
     #[serde(default)]
     options: Option<Vec<String>>,
+    #[serde(default)]
+    host_field: Option<SnippetHostField>,
 }
 
 #[derive(Deserialize)]
@@ -497,7 +518,11 @@ pub fn parse_proposal(
                 }
                 deduped
             }
-            SnippetVariableType::Text => Vec::new(),
+            SnippetVariableType::Text | SnippetVariableType::Host => Vec::new(),
+        };
+        let host_field = match raw.var_type {
+            SnippetVariableType::Host => raw.host_field,
+            SnippetVariableType::Text | SnippetVariableType::Enum => None,
         };
 
         variables.push(SnippetVariable {
@@ -506,6 +531,7 @@ pub fn parse_proposal(
             var_type: raw.var_type,
             default_value,
             options,
+            host_field,
         });
     }
 
@@ -661,6 +687,8 @@ mod tests {
                 "{{var_name}}",
                 "${name}",
                 "`\"enum\"`",
+                "`\"host\"`",
+                "`hostField`",
                 "`options",
                 "`osTargets`",
                 "`groupId`",
@@ -964,5 +992,61 @@ mod tests {
                 "Expected rejection for case: {case}"
             );
         }
+    }
+
+    #[test]
+    fn parse_proposal_handles_host_variables_and_strips_mismatched_fields() {
+        let valid_groups: HashSet<String> = HashSet::new();
+
+        let (_, prop) = parse_proposal(
+            tool_call(json!({
+                "name": "Rsync Upload",
+                "kind": "command",
+                "command": "rsync -az -e \"{{dstserver.ssh}}\" {{localpath}} {{dstserver}}:{{dstpath}}",
+                "variables": [
+                    {
+                        "name": "localpath",
+                        "label": "Local Path",
+                        "type": "text",
+                        "options": ["ignored"],
+                        "hostField": "hostname"
+                    },
+                    {
+                        "name": "dstserver",
+                        "label": "Destination Server",
+                        "type": "host",
+                        "options": ["ignored"],
+                        "hostField": "userAtHost"
+                    },
+                    {
+                        "name": "jump",
+                        "type": "host"
+                    },
+                    {
+                        "name": "mode",
+                        "type": "enum",
+                        "options": ["dry-run", "apply"],
+                        "hostField": "hostname"
+                    }
+                ],
+                "summary": "Rsync files to a saved host."
+            })),
+            &valid_groups,
+        )
+        .unwrap();
+
+        assert_eq!(prop.draft.variables.len(), 4);
+        assert!(prop.draft.variables[0].options.is_empty());
+        assert!(prop.draft.variables[0].host_field.is_none());
+        assert_eq!(prop.draft.variables[1].var_type, SnippetVariableType::Host);
+        assert!(prop.draft.variables[1].options.is_empty());
+        assert_eq!(
+            prop.draft.variables[1].host_field,
+            Some(SnippetHostField::UserAtHost)
+        );
+        assert_eq!(prop.draft.variables[2].var_type, SnippetVariableType::Host);
+        assert_eq!(prop.draft.variables[2].host_field, None);
+        assert_eq!(prop.draft.variables[3].var_type, SnippetVariableType::Enum);
+        assert!(prop.draft.variables[3].host_field.is_none());
     }
 }

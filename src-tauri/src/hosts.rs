@@ -281,6 +281,123 @@ pub fn save_host(app: &AppHandle, request: SaveHostRequest) -> Result<Host, Stri
     saved_host.ok_or_else(|| "Failed to save host".to_string())
 }
 
+fn unique_duplicate_name(existing: &[Host], source_name: &str) -> String {
+    let base = source_name.trim();
+    let base = if base.is_empty() { "Host" } else { base };
+    let matches_existing = |candidate: &str| {
+        existing
+            .iter()
+            .any(|h| h.name.trim().eq_ignore_ascii_case(candidate))
+    };
+
+    let first = format!("{base} (Copy)");
+    if !matches_existing(&first) {
+        return first;
+    }
+
+    let mut idx = 2usize;
+    loop {
+        let candidate = format!("{base} (Copy {idx})");
+        if !matches_existing(&candidate) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
+fn build_duplicated_host(
+    existing: &[Host],
+    source: &Host,
+    now: String,
+    password: Option<String>,
+) -> Result<Host, String> {
+    if source.bastion.is_some() {
+        return Err(
+            "Synced PAM/bastion hosts are managed by their provider and cannot be duplicated"
+                .to_string(),
+        );
+    }
+
+    Ok(Host {
+        id: format!("h-{}", uuid::Uuid::new_v4()),
+        name: unique_duplicate_name(existing, &source.name),
+        user: source.user.clone(),
+        hostname: source.hostname.clone(),
+        port: source.port,
+        os: source.os.clone(),
+        tags: source.tags.clone(),
+        last_used: Some(now.clone()),
+        group_id: source.group_id.clone(),
+        auth_method: source.auth_method.clone(),
+        password,
+        ssh_key_id: source.ssh_key_id.clone(),
+        show_status_in_dashboard: source.show_status_in_dashboard,
+        working_directory: source.working_directory.clone(),
+        default_sftp_path: source.default_sftp_path.clone(),
+        updated_at: Some(now),
+        sync_server: None,
+        resilient_session: source.resilient_session,
+        bastion: None,
+    })
+}
+
+pub fn duplicate_host(app: &AppHandle, id: String) -> Result<Host, String> {
+    let state = app.state::<AppState>();
+    let now = now_iso();
+    let mut error = None;
+    let mut duplicated_host = None;
+
+    state
+        .hosts_store
+        .update_with_migration(migrate_hosts_vault, |vault| {
+            let Some(source) = vault.hosts.iter().find(|h| h.id == id).cloned() else {
+                error = Some(format!("Host '{}' not found", id));
+                return;
+            };
+
+            let next_password = match source.password.as_ref().filter(|p| !p.is_empty()) {
+                Some(stored) => {
+                    let key_guard = crate::vault::current_key();
+                    if let Some(key) = key_guard.as_ref() {
+                        match decrypt_host_password(&source) {
+                            Some(plain) => {
+                                match termifai_core::crypto::encrypt_field(key, &plain) {
+                                    Ok(token) => Some(token),
+                                    Err(e) => {
+                                        error = Some(format!("Encryption failed: {:?}", e));
+                                        return;
+                                    }
+                                }
+                            }
+                            None => Some(stored.clone()),
+                        }
+                    } else {
+                        Some(stored.clone())
+                    }
+                }
+                None => None,
+            };
+
+            match build_duplicated_host(&vault.hosts, &source, now.clone(), next_password) {
+                Ok(dup) => {
+                    vault.hosts.insert(0, dup.clone());
+                    duplicated_host = Some(dup);
+                }
+                Err(err_msg) => {
+                    error = Some(err_msg);
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+
+    if let Some(err_msg) = error {
+        return Err(err_msg);
+    }
+
+    crate::sync::mark_dirty(app);
+    duplicated_host.ok_or_else(|| "Failed to duplicate host".to_string())
+}
+
 pub fn remove_hosts(app: &AppHandle, ids: Vec<String>) -> Result<(), String> {
     // Guard: block removal of a host that is currently configured as the sync server.
     let sync_state = crate::sync::load_state(app)?;
@@ -906,5 +1023,115 @@ mod tests {
         assert!(validate_ssh_cli_identity("user", "host name").is_err());
         assert!(validate_ssh_cli_identity("ubuntu", "example.com").is_ok());
         assert!(validate_ssh_cli_identity("ubuntu", "127.0.0.1").is_ok());
+    }
+
+    #[test]
+    fn unique_duplicate_name_increments_suffix_case_insensitively() {
+        let mk_host = |name: &str| Host {
+            id: format!("id-{name}"),
+            name: name.into(),
+            user: "u".into(),
+            hostname: "h".into(),
+            port: 22,
+            os: OsKind::Ubuntu,
+            tags: vec![],
+            last_used: None,
+            group_id: None,
+            auth_method: None,
+            password: None,
+            ssh_key_id: None,
+            show_status_in_dashboard: None,
+            working_directory: None,
+            default_sftp_path: None,
+            updated_at: None,
+            sync_server: None,
+            resilient_session: None,
+            bastion: None,
+        };
+
+        let hosts = vec![
+            mk_host("Prod"),
+            mk_host("prod (copy)"),
+            mk_host("PROD (COPY 2)"),
+        ];
+        assert_eq!(unique_duplicate_name(&hosts, "Prod"), "Prod (Copy 3)");
+        assert_eq!(unique_duplicate_name(&hosts, "  "), "Host (Copy)");
+    }
+
+    #[test]
+    fn build_duplicated_host_copies_fields_clears_sync_server_and_rejects_bastion() {
+        let source = Host {
+            id: "h-orig".into(),
+            name: "Web Server".into(),
+            user: "deploy".into(),
+            hostname: "10.0.0.5".into(),
+            port: 2222,
+            os: OsKind::Debian,
+            tags: vec!["prod".into(), "web".into()],
+            last_used: Some("2025-01-01T00:00:00Z".into()),
+            group_id: Some("g-1".into()),
+            auth_method: Some(AuthMethod::Key),
+            password: Some("pw".into()),
+            ssh_key_id: Some("k-1".into()),
+            show_status_in_dashboard: Some(true),
+            working_directory: Some("/var/www".into()),
+            default_sftp_path: Some("/srv".into()),
+            updated_at: Some("2025-01-01T00:00:00Z".into()),
+            sync_server: Some(true),
+            resilient_session: Some(true),
+            bastion: None,
+        };
+
+        let dup = build_duplicated_host(
+            std::slice::from_ref(&source),
+            &source,
+            "2026-01-01T00:00:00Z".into(),
+            Some("pw-reencrypted".into()),
+        )
+        .unwrap();
+
+        assert_ne!(dup.id, source.id);
+        assert!(dup.id.starts_with("h-"));
+        assert_eq!(dup.name, "Web Server (Copy)");
+        assert_eq!(dup.user, "deploy");
+        assert_eq!(dup.hostname, "10.0.0.5");
+        assert_eq!(dup.port, 2222);
+        assert_eq!(dup.os, OsKind::Debian);
+        assert_eq!(dup.tags, vec!["prod", "web"]);
+        assert_eq!(dup.group_id.as_deref(), Some("g-1"));
+        assert!(matches!(dup.auth_method, Some(AuthMethod::Key)));
+        assert_eq!(dup.password.as_deref(), Some("pw-reencrypted"));
+        assert_eq!(dup.ssh_key_id.as_deref(), Some("k-1"));
+        assert_eq!(dup.show_status_in_dashboard, Some(true));
+        assert_eq!(dup.working_directory.as_deref(), Some("/var/www"));
+        assert_eq!(dup.default_sftp_path.as_deref(), Some("/srv"));
+        assert_eq!(dup.resilient_session, Some(true));
+        assert_eq!(dup.sync_server, None);
+        assert_eq!(dup.bastion, None);
+        assert_eq!(dup.last_used.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(dup.updated_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+
+        let mut bastion_host = source;
+        bastion_host.bastion = Some(termifai_core::model::bastion::HostBastionMeta {
+            provider_kind: termifai_core::model::bastion::BastionProviderKind::Jumpserver,
+            provider_id: "p1".into(),
+            external_asset_id: "a1".into(),
+            remote_target_hint: None,
+            account_name: None,
+            org_id: None,
+            org_name: None,
+            protocols: vec![],
+            sftp_allowed: None,
+            port_forward_allowed: None,
+            disambiguate_by_id: false,
+            sync_state: termifai_core::model::bastion::HostSyncState::Synced,
+            last_synced_at: None,
+            local_name_override: None,
+            local_group_override: None,
+            synced_tags: vec![],
+        });
+        assert!(
+            build_duplicated_host(&[], &bastion_host, "2026-01-01T00:00:00Z".into(), None).is_err()
+        );
     }
 }

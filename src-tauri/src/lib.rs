@@ -427,6 +427,11 @@ fn save_host(app: tauri::AppHandle, request: SaveHostRequest) -> Result<Host, St
 }
 
 #[tauri::command]
+fn duplicate_host(app: tauri::AppHandle, id: String) -> Result<Host, String> {
+    hosts::duplicate_host(&app, id)
+}
+
+#[tauri::command]
 fn remove_hosts(app: tauri::AppHandle, ids: Vec<String>) -> Result<(), String> {
     hosts::remove_hosts(&app, ids)
 }
@@ -903,44 +908,74 @@ async fn run_snippet_script(
 
     let script = snippet_exec::normalize_script(&script);
 
-    // All PTY/SFTP work is blocking I/O (network for SSH sessions) — keep it
-    // off the main thread so the UI never freezes while a connection is made.
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        let host_id = {
-            let manager = state.pty_manager.lock().unwrap();
-            manager.get_host_id(&session_id)?
-        };
-
-        match host_id {
-            Some(h_id) => run_script_over_ssh(&app, &session_id, &h_id, &script, run_as_sudo),
-            None => run_script_locally(&app, &session_id, &script, run_as_sudo),
-        }
-    })
-    .await
-    .map_err(|e| format!("Script task failed: {}", e))?
+    let result = execute_snippet_script(&app, &session_id, &script, run_as_sudo).await;
+    if let Err(ref err) = result {
+        let err_msg = format!("\x1b[38;2;255;99;99m✗ Script execution failed: {err}\x1b[0m\r\n");
+        let _ = app.emit(&event_name, err_msg);
+    }
+    result
 }
 
-/// SSH session: upload via SFTP and execute; fall back to a heredoc over the
-/// PTY when SFTP is unavailable (subsystem disabled, auth not stored, etc.).
-fn run_script_over_ssh(
+enum SnippetExecRoute {
+    Done,
+    StagedPty,
+    SftpFallback(String),
+}
+
+async fn execute_snippet_script(
     app: &tauri::AppHandle,
     session_id: &str,
-    host_id: &str,
     script: &str,
     run_as_sudo: bool,
 ) -> Result<(), String> {
-    match upload_script_via_sftp(app, session_id, host_id, script) {
-        Ok(remote_path) => {
-            let state = app.state::<AppState>();
-            let payload = snippet_exec::remote_exec_payload(&remote_path, run_as_sudo);
-            let manager = state.pty_manager.lock().unwrap();
-            manager.write_to_session(session_id, &payload)
+    let app_bg = app.clone();
+    let sid_bg = session_id.to_string();
+    let script_bg = script.to_string();
+
+    // All blocking PTY/SFTP/vault work runs on spawn_blocking so the UI thread
+    // stays free and no MutexGuard crosses an `.await` point.
+    let route =
+        tauri::async_runtime::spawn_blocking(move || -> Result<SnippetExecRoute, String> {
+            let state = app_bg.state::<AppState>();
+            let host_id = {
+                let manager = state.pty_manager.lock().unwrap();
+                manager.get_host_id(&sid_bg)?
+            };
+
+            let Some(h_id) = host_id else {
+                run_script_locally(&app_bg, &sid_bg, &script_bg, run_as_sudo)?;
+                return Ok(SnippetExecRoute::Done);
+            };
+
+            let is_bastion = hosts::list_hosts(&app_bg)?
+                .hosts
+                .iter()
+                .find(|h| h.id == h_id)
+                .is_some_and(|h| h.bastion.is_some());
+
+            if is_bastion {
+                return Ok(SnippetExecRoute::StagedPty);
+            }
+
+            match upload_script_via_sftp(&app_bg, &sid_bg, &h_id, &script_bg) {
+                Ok(remote_path) => {
+                    let payload = snippet_exec::remote_exec_payload(&remote_path, run_as_sudo);
+                    let manager = state.pty_manager.lock().unwrap();
+                    manager.write_to_session(&sid_bg, &payload)?;
+                    Ok(SnippetExecRoute::Done)
+                }
+                Err(sftp_err) => Ok(SnippetExecRoute::SftpFallback(sftp_err)),
+            }
+        })
+        .await
+        .map_err(|e| format!("Script task failed: {}", e))??;
+
+    match route {
+        SnippetExecRoute::Done => Ok(()),
+        SnippetExecRoute::StagedPty => {
+            run_script_via_staged_pty(app, session_id, script, run_as_sudo).await
         }
-        Err(sftp_err) => {
-            // Surface the fallback reason: in the terminal (the heredoc path
-            // is visibly noisier, so the user deserves to know why) and on
-            // stderr for diagnostics.
+        SnippetExecRoute::SftpFallback(sftp_err) => {
             eprintln!(
                 "run_snippet_script: SFTP upload failed for session {}: {}",
                 session_id, sftp_err
@@ -950,12 +985,14 @@ fn run_script_over_ssh(
                 sftp_err
             );
             let _ = app.emit(&format!("term:{}:output", session_id), warn);
-            run_script_via_heredoc(app, session_id, script, run_as_sudo).map_err(|heredoc_err| {
-                format!(
-                    "SFTP upload failed ({}); heredoc fallback failed: {}",
-                    sftp_err, heredoc_err
-                )
-            })
+            run_script_via_staged_pty(app, session_id, script, run_as_sudo)
+                .await
+                .map_err(|pty_err| {
+                    format!(
+                        "SFTP upload failed ({}); inline PTY staging failed: {}",
+                        sftp_err, pty_err
+                    )
+                })
         }
     }
 }
@@ -978,10 +1015,10 @@ fn upload_script_via_sftp(
 
     if !has_sftp {
         let request = build_sftp_request_from_host(app, session_id, host_id)?;
-        let mut sftp_mgr = state.sftp_manager.lock().unwrap();
-        sftp_mgr
-            .connect(request, |_, _| {})
+        let (entry, _) = sftp::open_sftp_entry(request, |_, _| {}, None)
             .map_err(|e| format!("SFTP connect failed: {}", e))?;
+        let mut sftp_mgr = state.sftp_manager.lock().unwrap();
+        sftp_mgr.insert_entry(session_id.to_string(), entry);
     }
 
     let sftp_entry_arc = {
@@ -989,10 +1026,7 @@ fn upload_script_via_sftp(
         sftp_mgr.get_session(session_id)?
     };
     let sftp_entry = sftp_entry_arc.lock().unwrap();
-    let sftp = sftp_entry
-        .session
-        .sftp()
-        .map_err(|e| format!("SFTP subsystem: {}", e))?;
+    let sftp = sftp_entry.open_sftp()?;
 
     let remote_path = format!("/tmp/termifai_run_{}.sh", snippet_exec::short_id());
 
@@ -1017,18 +1051,164 @@ fn upload_script_via_sftp(
     Ok(remote_path)
 }
 
-/// Write the script into the PTY as a non-echoed heredoc — works on any host
-/// the PTY is already connected to, with no SFTP or second connection needed.
-fn run_script_via_heredoc(
+struct SnippetDisplayGuard {
+    app: tauri::AppHandle,
+    session_id: String,
+    disarmed: bool,
+}
+
+impl SnippetDisplayGuard {
+    fn new(app: tauri::AppHandle, session_id: String) -> Self {
+        Self {
+            app,
+            session_id,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for SnippetDisplayGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let state = self.app.state::<AppState>();
+            if let Ok(manager) = state.pty_manager.lock() {
+                let _ = manager.set_snippet_display(&self.session_id, None);
+            };
+        }
+    }
+}
+
+fn write_pty_sync(app: &tauri::AppHandle, session_id: &str, data: &str) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let manager = state.pty_manager.lock().unwrap();
+    manager.write_to_session(session_id, data)
+}
+
+async fn wait_for_staged_marker(
+    output_rx: &mut tokio::sync::broadcast::Receiver<Option<String>>,
+    buf: &mut String,
+    expected: &str,
+    fail_marker: &str,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(idx) = buf.find(expected) {
+            buf.drain(..idx + expected.len());
+            return Ok(());
+        }
+        if buf.contains(fail_marker) {
+            return Err("Remote shell failed to stage script".to_string());
+        }
+        if buf.len() > 32_768 {
+            let keep = expected.len().max(fail_marker.len());
+            let mut drop_to = buf.len().saturating_sub(keep);
+            while drop_to < buf.len() && !buf.is_char_boundary(drop_to) {
+                drop_to += 1;
+            }
+            buf.drain(..drop_to);
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "Timed out waiting for remote shell marker ({expected})"
+            ));
+        }
+        let remaining = deadline - now;
+        match tokio::time::timeout(remaining, output_rx.recv()).await {
+            Ok(Ok(Some(chunk))) => buf.push_str(&chunk),
+            Ok(Ok(None)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                return Err("Terminal disconnected while executing script".to_string());
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                return Err("Terminal output buffer lagged while staging script".to_string());
+            }
+            Err(_) => {
+                return Err(format!(
+                    "Timed out waiting for remote shell marker ({expected})"
+                ));
+            }
+        }
+    }
+}
+
+/// Flow-controlled base64 transfer over the active PTY — works over bastion/PAM
+/// gateways (e.g. JumpServer KoKo) without opening a second SSH/SFTP channel.
+async fn run_script_via_staged_pty(
     app: &tauri::AppHandle,
     session_id: &str,
     script: &str,
     run_as_sudo: bool,
 ) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let payload = snippet_exec::heredoc_payload(script, &snippet_exec::short_id(), run_as_sudo);
-    let manager = state.pty_manager.lock().unwrap();
-    manager.write_to_session(session_id, &payload)
+    let transfer =
+        snippet_exec::staged_pty_transfer(script, &snippet_exec::short_id(), run_as_sudo);
+    let marker_timeout = std::time::Duration::from_secs(8);
+
+    let mut output_rx = {
+        let state = app.state::<AppState>();
+        let manager = state.pty_manager.lock().unwrap();
+        let rx = manager.subscribe_output(session_id)?;
+        manager.set_snippet_display(
+            session_id,
+            Some(snippet_exec::SnippetOutputFilter::new(
+                transfer.run_marker.clone(),
+                transfer.fail_marker.clone(),
+            )),
+        )?;
+        rx
+    };
+    let mut guard = SnippetDisplayGuard::new(app.clone(), session_id.to_string());
+
+    write_pty_sync(app, session_id, &transfer.start_command)?;
+
+    let mut buf = String::new();
+    wait_for_staged_marker(
+        &mut output_rx,
+        &mut buf,
+        &transfer.ready_marker,
+        &transfer.fail_marker,
+        marker_timeout,
+    )
+    .await?;
+
+    let result: Result<(), String> = async {
+        for chunk in &transfer.chunks {
+            write_pty_sync(app, session_id, chunk)?;
+            wait_for_staged_marker(
+                &mut output_rx,
+                &mut buf,
+                &transfer.ack_marker,
+                &transfer.fail_marker,
+                marker_timeout,
+            )
+            .await?;
+        }
+
+        write_pty_sync(app, session_id, &transfer.end_line)?;
+        wait_for_staged_marker(
+            &mut output_rx,
+            &mut buf,
+            &transfer.run_marker,
+            &transfer.fail_marker,
+            marker_timeout,
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+
+    if result.is_err() {
+        let _ = write_pty_sync(app, session_id, "\x03");
+        return result;
+    }
+
+    guard.disarm();
+    Ok(())
 }
 
 /// Local session: write the script to a local temp file and execute via bash.
@@ -1088,6 +1268,7 @@ fn build_sftp_request_from_host(
     )? {
         return Ok(SftpConnectRequest {
             session_id: session_id.to_string(),
+            host_id: Some(host_id.to_string()),
             hostname: resolved.hostname,
             port: resolved.port,
             username: resolved.username,
@@ -1110,6 +1291,7 @@ fn build_sftp_request_from_host(
 
     Ok(SftpConnectRequest {
         session_id: session_id.to_string(),
+        host_id: Some(host_id.to_string()),
         hostname: host.hostname.clone(),
         port: host.port,
         username: host.user.clone(),
@@ -1119,6 +1301,111 @@ fn build_sftp_request_from_host(
         provider_kind: None,
         provider_name: None,
     })
+}
+
+fn make_sftp_otp_prompt(
+    app: tauri::AppHandle,
+    session_id: String,
+    provider_kind: Option<termifai_core::model::bastion::BastionProviderKind>,
+    provider_name: Option<String>,
+) -> impl Fn(&str, &str, bool) -> Result<String, String> + Send + Sync {
+    let state = app.state::<AppState>();
+    let otp_broker = Arc::clone(&state.otp_broker);
+    let req_provider_kind =
+        provider_kind.unwrap_or(termifai_core::model::bastion::BastionProviderKind::SshJumpHost);
+    let req_provider_name = provider_name.unwrap_or_else(|| "SSH Server".to_string());
+    let prompt_counter = std::sync::atomic::AtomicU32::new(0);
+    move |instructions: &str, prompt_text: &str, echo: bool| -> Result<String, String> {
+        let seq = prompt_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let prompt_clean = if prompt_text.trim().is_empty() {
+            "Enter verification code".to_string()
+        } else {
+            prompt_text.trim().to_string()
+        };
+        let hint = if instructions.trim().is_empty() {
+            None
+        } else {
+            Some(instructions.trim().to_string())
+        };
+        let challenge = termifai_core::bastion::InteractiveChallenge {
+            challenge_id: format!(
+                "sftp-otp-{}-{}-{}",
+                session_id,
+                seq,
+                uuid::Uuid::new_v4().simple()
+            ),
+            provider_kind: req_provider_kind,
+            provider_name: req_provider_name.clone(),
+            title: format!("{} Verification", req_provider_name),
+            prompt: prompt_clean,
+            hint,
+            echo,
+            kind: termifai_core::bastion::InteractiveChallengeKind::Otp,
+            session_id: Some(session_id.clone()),
+        };
+        otp_broker
+            .request_challenge(&app, challenge, std::time::Duration::from_secs(120))
+            .map_err(String::from)
+    }
+}
+
+fn reconnect_sftp_entry_with_otp(
+    app: &tauri::AppHandle,
+    entry: &Arc<Mutex<sftp::SftpEntry>>,
+    session_id: &str,
+) -> Result<(), String> {
+    let creds = {
+        let guard = entry.lock().unwrap();
+        guard.reconnect.clone()
+    };
+
+    let refreshed = match (creds.host_id.as_deref(), creds.provider_kind) {
+        (Some(hid), Some(_)) => {
+            let req = build_sftp_request_from_host(app, session_id, hid)?;
+            Some(sftp::SftpReconnectCreds {
+                host_id: req.host_id,
+                hostname: req.hostname,
+                port: req.port,
+                username: req.username,
+                password: req.password,
+                private_key_path: req.private_key_path,
+                default_remote_path: req.default_remote_path,
+                provider_kind: req.provider_kind,
+                provider_name: req.provider_name,
+            })
+        }
+        (Some(hid), None) => build_sftp_request_from_host(app, session_id, hid)
+            .ok()
+            .map(|req| sftp::SftpReconnectCreds {
+                host_id: req.host_id,
+                hostname: req.hostname,
+                port: req.port,
+                username: req.username,
+                password: req.password,
+                private_key_path: req.private_key_path,
+                default_remote_path: req.default_remote_path,
+                provider_kind: req.provider_kind,
+                provider_name: req.provider_name,
+            }),
+        (None, _) => None,
+    };
+
+    let effective_kind = refreshed
+        .as_ref()
+        .and_then(|r| r.provider_kind)
+        .or(creds.provider_kind);
+    let effective_name = refreshed
+        .as_ref()
+        .and_then(|r| r.provider_name.clone())
+        .or(creds.provider_name);
+
+    let prompt_cb = make_sftp_otp_prompt(
+        app.clone(),
+        session_id.to_string(),
+        effective_kind,
+        effective_name,
+    );
+    sftp::reconnect_entry_with_prompt(entry, session_id, refreshed, Some(&prompt_cb))
 }
 
 #[tauri::command]
@@ -1154,52 +1441,12 @@ async fn sftp_connect_from_host(
                 );
             };
             let state = app_inner.state::<AppState>();
-            let otp_broker = Arc::clone(&state.otp_broker);
-            let app_otp = app_inner.clone();
-            let sid_otp = sid.clone();
-            let req_provider_kind = request
-                .provider_kind
-                .unwrap_or(termifai_core::model::bastion::BastionProviderKind::SshJumpHost);
-            let req_provider_name = request
-                .provider_name
-                .clone()
-                .unwrap_or_else(|| "SSH Server".to_string());
-            let prompt_counter = std::sync::atomic::AtomicU32::new(0);
-            let prompt_cb = move |instructions: &str,
-                                  prompt_text: &str,
-                                  echo: bool|
-                  -> Result<String, String> {
-                let seq = prompt_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                let prompt_clean = if prompt_text.trim().is_empty() {
-                    "Enter verification code".to_string()
-                } else {
-                    prompt_text.trim().to_string()
-                };
-                let hint = if instructions.trim().is_empty() {
-                    None
-                } else {
-                    Some(instructions.trim().to_string())
-                };
-                let challenge = termifai_core::bastion::InteractiveChallenge {
-                    challenge_id: format!(
-                        "sftp-otp-{}-{}-{}",
-                        sid_otp,
-                        seq,
-                        uuid::Uuid::new_v4().simple()
-                    ),
-                    provider_kind: req_provider_kind,
-                    provider_name: req_provider_name.clone(),
-                    title: format!("{} Verification", req_provider_name),
-                    prompt: prompt_clean,
-                    hint,
-                    echo,
-                    kind: termifai_core::bastion::InteractiveChallengeKind::Otp,
-                    session_id: Some(sid_otp.clone()),
-                };
-                otp_broker
-                    .request_challenge(&app_otp, challenge, std::time::Duration::from_secs(120))
-                    .map_err(String::from)
-            };
+            let prompt_cb = make_sftp_otp_prompt(
+                app_inner.clone(),
+                sid.clone(),
+                request.provider_kind,
+                request.provider_name.clone(),
+            );
 
             let (entry, info) = sftp::open_sftp_entry(request, log, Some(&prompt_cb))?;
             let mut manager = state.sftp_manager.lock().unwrap();
@@ -1287,7 +1534,7 @@ fn sftp_op_with_retry<T>(
         return Err(first_err);
     }
     // Reconnect and retry once
-    sftp::reconnect_entry(&entry, session_id)?;
+    reconnect_sftp_entry_with_otp(app, &entry, session_id)?;
     let guard = entry.lock().unwrap();
     op(&guard)
 }
@@ -1437,7 +1684,7 @@ fn try_reconnect_with_backoff(
             let manager = state.sftp_manager.lock().unwrap();
             manager.take_entry(session_id)?
         };
-        let reconnect_result = sftp::reconnect_entry(&entry, session_id);
+        let reconnect_result = reconnect_sftp_entry_with_otp(app, &entry, session_id);
         match reconnect_result {
             Ok(()) => {
                 emit_sftp_transfer_status(
@@ -1449,7 +1696,7 @@ fn try_reconnect_with_backoff(
                 );
                 return Ok(());
             }
-            Err(e) if attempt == MAX_RECONNECT_ATTEMPTS => {
+            Err(e) if !is_retryable_network_error(&e) || attempt == MAX_RECONNECT_ATTEMPTS => {
                 return Err(e);
             }
             Err(_) => continue,
@@ -1551,6 +1798,9 @@ fn spawn_sftp_transfer(
                             Ok(()) => continue,
                             Err(re) if re == "Cancelled" || cancel.load(Ordering::Relaxed) => {
                                 return Err("Cancelled".to_string());
+                            }
+                            Err(re) if !is_retryable_network_error(&re) => {
+                                return Err(re);
                             }
                             Err(_) => {
                                 // ۵ بار شکست — صبر برای Resume دستی
@@ -1937,7 +2187,7 @@ struct SftpFileChangedEvent {
 
 #[tauri::command]
 async fn sftp_open_remote(
-    _app: tauri::AppHandle,
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     remote_path: String,
@@ -1971,7 +2221,7 @@ async fn sftp_open_remote(
         if !is_retryable_network_error(&first_err) {
             return Err(first_err);
         }
-        sftp::reconnect_entry(&entry, &session_id)?;
+        reconnect_sftp_entry_with_otp(&app, &entry, &session_id)?;
         let guard = entry.lock().unwrap();
         guard.open_remote(&session_id, &remote_path)?
     };
@@ -3032,6 +3282,7 @@ pub fn run() {
             remove_known_host,
             list_hosts,
             save_host,
+            duplicate_host,
             remove_hosts,
             get_host_password,
             save_host_group,

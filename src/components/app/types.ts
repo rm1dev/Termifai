@@ -236,6 +236,7 @@ export interface AppTab {
   connectionLabel?: string;
   connectionTitle?: string;
   hostId?: string; // present for SSH host tabs — used to distinguish from local terminal
+  isBastion?: boolean;
   // SFTP-specific fields
   sftpSessionId?: string;     // backend SFTP session ID once connected
   sftpHostId?: string;        // which host this SFTP tab is for
@@ -262,7 +263,18 @@ export interface SnippetGroup {
   parentId: string | null;
 }
 
-export type SnippetVariableType = "text" | "enum";
+export type SnippetVariableType = "text" | "enum" | "host";
+
+export type SnippetHostField =
+  | "userAtHost"
+  | "hostname"
+  | "hostPort"
+  | "userAtHostPort"
+  | "sshUri"
+  | "sshCommand"
+  | "user"
+  | "port"
+  | "name";
 
 export interface SnippetVariable {
   _id?: string; // unique ID for drag-and-drop tracking
@@ -271,6 +283,7 @@ export interface SnippetVariable {
   type: SnippetVariableType;
   defaultValue?: string;
   options?: string[]; // for enum type
+  hostField?: SnippetHostField; // for host type (defaults to "userAtHost")
 }
 
 export interface Snippet {

@@ -38,7 +38,17 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Field, ModalActions, ModalShell, SplitButton } from "@/components/shared/modal-primitives";
-import type { Snippet, SnippetGroup, SnippetKind, SnippetOsTarget, SnippetVariable } from "@/components/app/types";
+import type {
+  Host,
+  Snippet,
+  SnippetGroup,
+  SnippetHostField,
+  SnippetKind,
+  SnippetOsTarget,
+  SnippetVariable,
+  SnippetVariableType,
+} from "@/components/app/types";
+import { listHosts } from "@/lib/api/hosts";
 import {
   listSnippets,
   removeSnippetGroup,
@@ -54,6 +64,7 @@ import { HomaiSnippetAssistant } from "@/features/homai/HomaiSnippetAssistant";
 import { applyHomaiDraftToForm, type SnippetFormState } from "@/features/homai/snippet-draft";
 import type { HomaiSnippetDraft } from "@/lib/api/homai";
 import { SNIPPET_OS_TARGET_OPTIONS } from "./osTargets";
+import { HOST_DOT_PROPERTY_HINTS, SNIPPET_HOST_FIELD_OPTIONS } from "./variables";
 
 const SNIPPET_KIND_META: Record<SnippetKind, { label: string; color: string; icon: typeof Braces }> = {
   text: { label: "Text Template", color: "oklch(0.55_0.15_160)", icon: FileText },
@@ -844,11 +855,12 @@ function SortableSnippetRow({
 }
 
 function SortableVariableRow({
-  id, v, idx, updateVariable, removeVariable,
+  id, v, idx, hosts, updateVariable, removeVariable,
 }: {
   id: string;
   v: SnippetVariable;
   idx: number;
+  hosts: Host[];
   updateVariable: (idx: number, patch: Partial<SnippetVariable>) => void;
   removeVariable: (idx: number) => void;
 }) {
@@ -881,13 +893,40 @@ function SortableVariableRow({
         placeholder="label"
         className="h-7 w-24 shrink-0 rounded border border-border bg-transparent px-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
       />
-      <Select value={v.type} onValueChange={(val) => updateVariable(idx, { type: val as "text" | "enum" })}>
-        <SelectTrigger className="h-7 text-xs">
+      <Select
+        value={v.type}
+        onValueChange={(val) => {
+          const nextType = val as SnippetVariableType;
+          if (nextType === "host") {
+            updateVariable(idx, {
+              type: "host",
+              hostField: v.hostField ?? "userAtHost",
+              options: [],
+              defaultValue: "",
+            });
+          } else if (nextType === "enum") {
+            updateVariable(idx, {
+              type: "enum",
+              hostField: undefined,
+              defaultValue: "",
+            });
+          } else {
+            updateVariable(idx, {
+              type: "text",
+              hostField: undefined,
+              options: [],
+              defaultValue: "",
+            });
+          }
+        }}
+      >
+        <SelectTrigger className="h-7 w-20 shrink-0 text-xs">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
           <SelectItem value="text">text</SelectItem>
           <SelectItem value="enum">enum</SelectItem>
+          <SelectItem value="host">host</SelectItem>
         </SelectContent>
       </Select>
       {v.type === "text" && (
@@ -903,6 +942,52 @@ function SortableVariableRow({
           value={v.options ?? []}
           onChange={(opts) => updateVariable(idx, { options: opts })}
         />
+      )}
+      {v.type === "host" && (
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <Select
+            value={v.hostField ?? "userAtHost"}
+            onValueChange={(val) => updateVariable(idx, { hostField: val as SnippetHostField })}
+          >
+            <SelectTrigger className="h-7 w-32 shrink-0 font-mono text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {SNIPPET_HOST_FIELD_OPTIONS.map((opt) => (
+                <SelectItem key={opt.value} value={opt.value}>
+                  <span className="font-mono text-xs">{opt.label}</span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Select
+            value={
+              v.defaultValue && hosts.some((h) => h.id === v.defaultValue)
+                ? v.defaultValue
+                : "__none__"
+            }
+            onValueChange={(val) =>
+              updateVariable(idx, { defaultValue: val === "__none__" ? "" : val })
+            }
+          >
+            <SelectTrigger className="h-7 w-auto min-w-0 flex-1 text-xs">
+              <SelectValue placeholder="No default host" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="__none__">No default host</SelectItem>
+              {hosts.map((h) => (
+                <SelectItem key={h.id} value={h.id}>
+                  <span className="truncate">
+                    {h.name}{" "}
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      ({h.user ? `${h.user}@` : ""}{h.hostname})
+                    </span>
+                  </span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
       )}
       <button
         type="button"
@@ -1005,9 +1090,22 @@ export function SnippetModal({
   const [variables, setVariables] = useState<SnippetVariable[]>(
     () => (snippet?.variables ?? []).map((v) => ({ ...v, _id: v._id ?? makeVarId() }))
   );
+  const [hosts, setHosts] = useState<Host[]>([]);
   const [homaiOpen, setHomaiOpen] = useState(initialHomaiOpen);
   const [undoSnapshot, setUndoSnapshot] = useState<SnippetFormState | null>(null);
   const [homaiUpdatedNotice, setHomaiUpdatedNotice] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    listHosts()
+      .then((vault) => {
+        if (active) setHosts(vault.hosts);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const currentForm: SnippetFormState = {
     name,
@@ -1236,6 +1334,7 @@ export function SnippetModal({
                       id={v._id!}
                       v={v}
                       idx={idx}
+                      hosts={hosts}
                       updateVariable={updateVariable}
                       removeVariable={removeVariable}
                     />
@@ -1243,6 +1342,25 @@ export function SnippetModal({
                 </SortableContext>
               </DndContext>
             )}
+            {(() => {
+              const firstHostVar = variables.find((v) => v.type === "host");
+              if (!firstHostVar) return null;
+              const varName = firstHostVar.name.trim() || "host";
+              return (
+                <p className="flex flex-wrap items-center gap-1 pt-0.5 text-[11px] text-muted-foreground">
+                  <span>Host fields:</span>
+                  <code className="rounded bg-[var(--color-surface-2)] px-1 font-mono text-[10px]">{`{{${varName}}}`}</code>
+                  {HOST_DOT_PROPERTY_HINTS.map((prop) => (
+                    <code
+                      key={prop}
+                      className="rounded bg-[var(--color-surface-2)] px-1 font-mono text-[10px]"
+                    >
+                      {`{{${varName}.${prop}}}`}
+                    </code>
+                  ))}
+                </p>
+              );
+            })()}
           </div>
           <hr className="border-border" />
           <div className="grid grid-cols-2 gap-3">
@@ -1328,11 +1446,13 @@ export function SnippetModal({
               script: kind === "script" ? script : undefined,
               variables: variables
                 .filter((v) => v.name.trim())
-                .map((v) => ({
+                .map(({ _id: _ignoredId, ...v }) => ({
                   ...v,
                   name: v.name.trim(),
                   label: v.label?.trim() || undefined,
                   defaultValue: v.defaultValue?.trim() || undefined,
+                  options: v.type === "enum" ? (v.options ?? []) : [],
+                  hostField: v.type === "host" ? (v.hostField ?? "userAtHost") : undefined,
                 })),
               groupId,
               keyword: kind === "text" ? keyword.trim() || undefined : undefined,

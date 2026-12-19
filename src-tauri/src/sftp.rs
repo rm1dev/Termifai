@@ -14,7 +14,9 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use termifai_core::bastion::jumpserver::koko::classify_jumpserver_acl_error;
+use termifai_core::bastion::jumpserver::koko::{
+    classify_jumpserver_acl_error, classify_jumpserver_sftp_connect_error,
+};
 use termifai_core::bastion::ConnectionProtocol;
 use termifai_core::model::bastion::BastionProviderKind;
 
@@ -26,6 +28,7 @@ const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
 /// Credentials needed to rebuild an SFTP session after a network drop.
 #[derive(Debug, Clone)]
 pub struct SftpReconnectCreds {
+    pub host_id: Option<String>,
     pub hostname: String,
     pub port: u16,
     pub username: String,
@@ -41,6 +44,8 @@ pub struct SftpReconnectCreds {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SftpConnectRequest {
     pub session_id: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
     pub hostname: String,
     pub port: u16,
     pub username: String,
@@ -383,6 +388,18 @@ impl SftpEntry {
             let raw = format!("SFTP subsystem: {e}");
             if self.reconnect.provider_kind == Some(BastionProviderKind::Jumpserver) {
                 if let Some(acl) = classify_jumpserver_acl_error(ConnectionProtocol::Sftp, &raw) {
+                    return acl;
+                }
+            }
+            raw
+        })
+    }
+
+    pub fn probe_sftp_on_connect(&self) -> Result<ssh2::Sftp, String> {
+        self.session.sftp().map_err(|e| {
+            let raw = format!("SFTP subsystem: {e}");
+            if self.reconnect.provider_kind == Some(BastionProviderKind::Jumpserver) {
+                if let Some(acl) = classify_jumpserver_sftp_connect_error(&raw) {
                     return acl;
                 }
             }
@@ -1498,17 +1515,6 @@ impl SftpManager {
             .ok_or_else(|| format!("SFTP session '{}' not found", session_id))
     }
 
-    /// `log(stage, message)` — stage is one of "connecting", "handshaking", "authenticating", "ready"
-    pub fn connect<F>(&mut self, req: SftpConnectRequest, log: F) -> Result<SftpSessionInfo, String>
-    where
-        F: Fn(&str, &str),
-    {
-        let session_id = req.session_id.clone();
-        let (entry, info) = open_sftp_entry(req, log, None)?;
-        self.insert_entry(session_id, entry);
-        Ok(info)
-    }
-
     pub fn insert_entry(&mut self, session_id: String, entry: SftpEntry) {
         // اگه سشن قبلی با همین id هست، keepaliveش رو قطع کن
         if let Some(old) = self.sessions.remove(&session_id) {
@@ -1571,6 +1577,7 @@ where
     let entry = SftpEntry {
         session,
         reconnect: SftpReconnectCreds {
+            host_id: req.host_id,
             hostname: req.hostname,
             port: req.port,
             username: req.username,
@@ -1584,7 +1591,7 @@ where
     };
 
     // Probe SFTP subsystem right away so JumpServer ACL denials surface on connect.
-    let _sftp = entry.open_sftp()?;
+    let _sftp = entry.probe_sftp_on_connect()?;
 
     log(
         "ready",
@@ -1598,11 +1605,16 @@ where
 }
 
 /// Handshake مجدد بیرون از قفل `SftpManager` — فقط قفل خود سشن موقع replace گرفته می‌شه.
-pub fn reconnect_entry(entry: &Arc<Mutex<SftpEntry>>, _session_id: &str) -> Result<(), String> {
+pub fn reconnect_entry_with_prompt(
+    entry: &Arc<Mutex<SftpEntry>>,
+    _session_id: &str,
+    refreshed: Option<SftpReconnectCreds>,
+    interactive_prompt: Option<ssh::InteractivePromptFn<'_>>,
+) -> Result<(), String> {
     let creds = {
         let guard = entry.lock().unwrap();
         guard.keepalive_stop.store(true, Ordering::Relaxed);
-        guard.reconnect.clone()
+        refreshed.clone().unwrap_or_else(|| guard.reconnect.clone())
     };
 
     let key_path = creds.private_key_path.as_deref().map(std::path::Path::new);
@@ -1612,18 +1624,26 @@ pub fn reconnect_entry(entry: &Arc<Mutex<SftpEntry>>, _session_id: &str) -> Resu
         username: &creds.username,
         password: creds.password.as_deref(),
         key_path,
-        interactive_prompt: None,
+        interactive_prompt,
     };
     fn silent_log(_stage: &str, _msg: &str) {}
     let session = ssh::connect(&cfg, silent_log)?;
     // بعد از reconnect باید keepalive دوباره بالا بیاد؛ وگرنه سشن idle دوباره می‌میره
     let keepalive_stop = {
         let mut guard = entry.lock().unwrap();
+        if let Some(next_creds) = refreshed {
+            guard.reconnect = next_creds;
+        }
         guard.replace_session(session);
         guard.reset_keepalive_stop()
     };
     spawn_sftp_keepalive(Arc::clone(entry), keepalive_stop, &creds.hostname);
     Ok(())
+}
+
+#[allow(dead_code)]
+pub fn reconnect_entry(entry: &Arc<Mutex<SftpEntry>>, session_id: &str) -> Result<(), String> {
+    reconnect_entry_with_prompt(entry, session_id, None, None)
 }
 
 #[cfg(test)]

@@ -24,8 +24,12 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { quotePathForShell } from "@/lib/shell-quote";
 import { listSnippets } from "@/lib/api/snippets";
 import { listHosts } from "@/lib/api/hosts";
+import { listSshKeys } from "@/lib/api/ssh-keys";
+import { prepareBastionSshLaunch } from "@/lib/api/bastion";
 import { onSnippetsChanged } from "@/lib/snippets-events";
 import { matchesOsTarget } from "@/features/snippets/osTargets";
+import { HostVariablePicker } from "@/features/snippets/HostVariablePicker";
+import { buildInitialVariableValues, resolveSnippetVariables } from "@/features/snippets/variables";
 import {
   ensureTerminalFontLoaded,
   getTerminalFontStack,
@@ -86,7 +90,7 @@ import {
 } from "@/lib/terminal-find";
 import { TerminalFindBar } from "@/components/app/TerminalFindBar";
 import * as ContextMenu from "@radix-ui/react-context-menu";
-import type { OsKind, Snippet, SnippetGroup } from "@/components/app/types";
+import type { Host, HostGroup, OsKind, Snippet, SnippetGroup, SshKey } from "@/components/app/types";
 import { Search, Copy, Check, AlertTriangle, RefreshCw } from "lucide-react";
 
 interface Props {
@@ -97,6 +101,7 @@ interface Props {
   readyMarker?: string;
   connectionLabel?: string;
   connectionTitle?: string;
+  isBastion?: boolean;
   isActive?: boolean;
   onClose?: () => void;
   onAskHomai?: (text: string) => void;
@@ -144,6 +149,8 @@ interface ReconnectState {
   phase: "waiting" | "connecting" | "failed";
   attempt: number;
   countdown: number;
+  statusMessage?: string;
+  failureReason?: string;
 }
 
 // Once the user has successfully opened a link with the modifier once, they
@@ -242,7 +249,7 @@ function EnumDropdown({
   );
 }
 
-export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker, connectionLabel, connectionTitle, isActive, onClose, onSessionCreated, onAskHomai, focusRequest, suppressAutoFocus, transparentBackground, owner }: Props) {
+export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker, connectionLabel, connectionTitle, isBastion, isActive, onClose, onSessionCreated, onAskHomai, focusRequest, suppressAutoFocus, transparentBackground, owner }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const [isConnecting, setIsConnecting] = useState(Boolean(readyMarker && !sessionId));
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatusPayload>(initialConnectionStatus);
@@ -264,6 +271,12 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   const [snippetQuery, setSnippetQuery] = useState("");
   const [snippetIndex, setSnippetIndex] = useState(0);
   const [variablePrompt, setVariablePrompt] = useState<{ snippet: Snippet; values: Record<string, string>; currentIdx: number } | null>(null);
+  const [pickerHosts, setPickerHosts] = useState<Host[]>([]);
+  const [pickerHostGroups, setPickerHostGroups] = useState<HostGroup[]>([]);
+  const [pickerSshKeys, setPickerSshKeys] = useState<SshKey[]>([]);
+  const pickerHostsRef = useRef<Host[]>([]);
+  const pickerSshKeysRef = useRef<SshKey[]>([]);
+  const variablePromptLoadIdRef = useRef(0);
   // Find bar — tokenized query + options, similar to Mac terminal
   const [findOpen, setFindOpen] = useState(false);
   const [findParts, setFindParts] = useState<FindPart[]>([]);
@@ -330,6 +343,15 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   // phase رو تو ref نگه می‌داریم تا handleDisconnect از mount-effect بدون
   // stale closure ببینه الان وسط reconnectیم یا نه.
   const reconnectPhaseRef = useRef<ReconnectState["phase"] | null>(null);
+  const isBastionRef = useRef(Boolean(isBastion));
+  const currentCommandRef = useRef<string | null>(initialCommand ?? null);
+  const currentReadyMarkerRef = useRef<string | null>(readyMarker ?? null);
+  const initialConnectDoneRef = useRef(!Boolean(readyMarker && !sessionId));
+  const unlistenReconnectStatusRef = useRef<UnlistenFn | null>(null);
+  const reconnectSessionIdRef = useRef<string | null>(null);
+  const reconnectGenerationRef = useRef(0);
+  const connectingDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [hostKeyResetDone, setHostKeyResetDone] = useState(false);
   // The drag-drop event fires at the webview level, not per-DOM-element, and
   // every tab's XTerminal (including hidden ones) mounts this listener — so
   // handlers read isActive from a ref to ignore drops over background tabs.
@@ -369,17 +391,23 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       return;
     }
     termRef.current?.write("\r\n\x1b[38;2;255;99;99m[Connection to host lost.]\x1b[0m\r\n");
+    sessionRef.current = null;
     reconnectAttemptRef.current = 0;
     scheduleReconnectAttempt();
   };
 
-  const scheduleReconnectAttempt = () => {
+  const scheduleReconnectAttempt = (lastFailureReason?: string) => {
     const attempt = reconnectAttemptRef.current + 1;
     reconnectAttemptRef.current = attempt;
     if (attempt > MAX_RECONNECT_ATTEMPTS) {
       clearReconnectTimers();
       reconnectPhaseRef.current = "failed";
-      setReconnectState({ phase: "failed", attempt: MAX_RECONNECT_ATTEMPTS, countdown: 0 });
+      setReconnectState({
+        phase: "failed",
+        attempt: MAX_RECONNECT_ATTEMPTS,
+        countdown: 0,
+        failureReason: lastFailureReason,
+      });
       return;
     }
 
@@ -399,59 +427,85 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   };
 
   const performReconnect = async (attempt: number) => {
+    const gen = ++reconnectGenerationRef.current;
     clearReconnectTimers();
+    unlistenReconnectStatusRef.current?.();
+    unlistenReconnectStatusRef.current = null;
+    if (reconnectSessionIdRef.current) {
+      closeSession(reconnectSessionIdRef.current).catch(() => {});
+      reconnectSessionIdRef.current = null;
+    }
     // termRef is nulled on unmount — a reconnect completing after that would
     // create an ownerless ssh session that (via tmux attach -D on the same
     // named session) kicks the client of whichever terminal replaced us.
-    if (!termRef.current) return;
+    if (!termRef.current || !hostId) return;
     reconnectPhaseRef.current = "connecting";
     setReconnectState({ phase: "connecting", attempt, countdown: 0 });
     const staleSid = sessionRef.current;
-    try {
-      const term = termRef.current;
-      const newSid = crypto.randomUUID();
+    const newSid = crypto.randomUUID();
+    const attemptReadyMarker = `__TERMIFAI_RECONNECT_${Date.now()}_${gen}__`;
+    let settled = false;
+    let attemptFailed = false;
+    let localUnlistenOutput: UnlistenFn | null = null;
+    let localUnlistenExit: UnlistenFn | null = null;
+    let localUnlistenStatus: UnlistenFn | null = null;
 
-      // Register listeners against the new id before creating the session,
-      // same ordering as the initial connect — otherwise output emitted
-      // right after reconnect can be dropped before anything is listening.
-      unlistenOutputRef.current?.();
-      unlistenExitRef.current?.();
-      unlistenOutputRef.current = await onSessionOutput(newSid, (chunk) => {
-        termRef.current?.write(chunk);
-      });
-      unlistenExitRef.current = await onSessionExited(newSid, () => {
-        handleDisconnect();
-      });
-
-      const info = await createSession({
-        sessionId: newSid,
-        cwd: cwd ?? "",
-        initialCommand: initialCommand ?? null,
-        hostId: hostId ?? null,
-        readyMarker: readyMarker ?? null,
-        owner,
-        cols: term?.cols || undefined,
-        rows: term?.rows || undefined,
-      });
-      if (!termRef.current) {
-        closeSession(info.id).catch(() => {});
-        return;
+    const disposeAttemptListeners = () => {
+      localUnlistenStatus?.();
+      localUnlistenStatus = null;
+      if (unlistenReconnectStatusRef.current) {
+        unlistenReconnectStatusRef.current = null;
       }
-      sessionRef.current = info.id;
+      if (attemptFailed) {
+        localUnlistenOutput?.();
+        localUnlistenExit?.();
+        if (unlistenOutputRef.current === localUnlistenOutput) unlistenOutputRef.current = null;
+        if (unlistenExitRef.current === localUnlistenExit) unlistenExitRef.current = null;
+      }
+    };
+
+    const failAttempt = (reason: string, stopAutoRetry: boolean) => {
+      if (settled || gen !== reconnectGenerationRef.current || !termRef.current) return;
+      settled = true;
+      attemptFailed = true;
+      disposeAttemptListeners();
+      closeSession(newSid).catch(() => {});
+      if (reconnectSessionIdRef.current === newSid) {
+        reconnectSessionIdRef.current = null;
+      }
+      if (stopAutoRetry) {
+        clearReconnectTimers();
+        reconnectPhaseRef.current = "failed";
+        setReconnectState({
+          phase: "failed",
+          attempt,
+          countdown: 0,
+          failureReason: reason,
+        });
+      } else {
+        scheduleReconnectAttempt(reason);
+      }
+    };
+
+    const succeedAttempt = () => {
+      if (settled || gen !== reconnectGenerationRef.current || !termRef.current) return;
+      settled = true;
+      localUnlistenStatus?.();
+      localUnlistenStatus = null;
+      unlistenReconnectStatusRef.current = null;
+
+      const term = termRef.current;
+      reconnectSessionIdRef.current = null;
+      sessionRef.current = newSid;
+      confirmedSessionRef.current = newSid;
+      notifiedSessionRef.current = newSid;
       lineTrackerRef.current = emptyLineTracker();
+      onSessionCreated?.(newSid);
 
       if (term?.cols && term?.rows) {
-        await resizeSession(info.id, term.cols, term.rows);
+        resizeSession(newSid, term.cols, term.rows).catch(() => {});
       }
-
-      // Keep the tab's persisted session id (AppShell state) in sync with the
-      // live session — otherwise it stays pinned to the pre-reconnect id and
-      // any later resync of sessionRef.current from that stale prop makes
-      // every keystroke write into a dead/nonexistent session.
-      confirmedSessionRef.current = info.id;
-      notifiedSessionRef.current = info.id;
-      onSessionCreated?.(info.id);
-      if (staleSid && staleSid !== info.id) {
+      if (staleSid && staleSid !== newSid) {
         closeSession(staleSid).catch(() => {});
       }
 
@@ -459,18 +513,265 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       reconnectPhaseRef.current = null;
       setReconnectState(null);
       term?.write("\r\n\x1b[38;2;120;220;140m[Reconnected.]\x1b[0m\r\n");
-    } catch {
-      scheduleReconnectAttempt();
+      focusTerminalIfAllowed();
+    };
+
+    try {
+      const term = termRef.current;
+      let launchCommand: string | null = null;
+      if (isBastionRef.current) {
+        const prepared = await prepareBastionSshLaunch(hostId, attemptReadyMarker);
+        if (gen !== reconnectGenerationRef.current || !termRef.current) return;
+        launchCommand = prepared.command;
+        currentCommandRef.current = prepared.command;
+      } else {
+        const baseCmd = currentCommandRef.current;
+        const baseMarker = currentReadyMarkerRef.current;
+        if (baseCmd && baseMarker && baseCmd.includes(baseMarker)) {
+          launchCommand = baseCmd.split(baseMarker).join(attemptReadyMarker);
+          currentCommandRef.current = launchCommand;
+          currentReadyMarkerRef.current = attemptReadyMarker;
+        } else {
+          launchCommand = baseCmd;
+        }
+      }
+
+      const effectiveMarker = launchCommand ? attemptReadyMarker : null;
+
+      // Register listeners against the new id before creating the session,
+      // same ordering as the initial connect — otherwise output emitted
+      // right after reconnect can be dropped before anything is listening.
+      unlistenOutputRef.current?.();
+      unlistenExitRef.current?.();
+      unlistenOutputRef.current = null;
+      unlistenExitRef.current = null;
+
+      if (effectiveMarker) {
+        localUnlistenStatus = await onConnectionStatus<ConnectionStatusPayload>(
+          effectiveMarker,
+          (payload) => {
+            if (gen !== reconnectGenerationRef.current || settled) return;
+            if (payload.status === "done") {
+              succeedAttempt();
+            } else if (payload.status === "failed") {
+              const lower = (payload.message || "").toLowerCase();
+              const stopAutoRetry =
+                lower.includes("otp") ||
+                lower.includes("cancel") ||
+                lower.includes("host key") ||
+                lower.includes("disabled") ||
+                lower.includes("authentication failed");
+              failAttempt(payload.message || "Reconnect failed", stopAutoRetry);
+            } else if (payload.status === "active") {
+              setReconnectState((s) =>
+                s && s.phase === "connecting" ? { ...s, statusMessage: payload.message } : s
+              );
+            }
+          }
+        );
+        if (gen !== reconnectGenerationRef.current || !termRef.current) {
+          localUnlistenStatus();
+          return;
+        }
+        unlistenReconnectStatusRef.current = localUnlistenStatus;
+      }
+
+      localUnlistenOutput = await onSessionOutput(newSid, (chunk) => {
+        if (gen !== reconnectGenerationRef.current) return;
+        termRef.current?.write(chunk);
+      });
+      localUnlistenExit = await onSessionExited(newSid, () => {
+        if (gen !== reconnectGenerationRef.current) return;
+        if (!settled) {
+          failAttempt("Connection closed before shell became ready.", false);
+        } else {
+          handleDisconnect();
+        }
+      });
+
+      if (gen !== reconnectGenerationRef.current || !termRef.current) {
+        localUnlistenStatus?.();
+        unlistenReconnectStatusRef.current = null;
+        localUnlistenOutput();
+        localUnlistenExit();
+        return;
+      }
+      unlistenOutputRef.current = localUnlistenOutput;
+      unlistenExitRef.current = localUnlistenExit;
+
+      const info = await createSession({
+        sessionId: newSid,
+        cwd: cwd ?? "",
+        initialCommand: launchCommand,
+        hostId,
+        readyMarker: effectiveMarker,
+        owner,
+        cols: term?.cols || undefined,
+        rows: term?.rows || undefined,
+      });
+
+      if (gen !== reconnectGenerationRef.current || !termRef.current || attemptFailed) {
+        closeSession(info.id).catch(() => {});
+        return;
+      }
+
+      if (!settled) {
+        reconnectSessionIdRef.current = info.id;
+      }
+
+      if (!effectiveMarker) {
+        succeedAttempt();
+      }
+    } catch (err) {
+      const msg = String(err);
+      const lower = msg.toLowerCase();
+      const stopAutoRetry =
+        lower.includes("disabled") ||
+        lower.includes("not found") ||
+        lower.includes("acl") ||
+        lower.includes("cancel");
+      failAttempt(msg, stopAutoRetry);
     }
   };
 
   // Manual reconnect from the "failed" screen, or a manual retry at any point.
   const manualReconnect = useCallback(() => {
     clearReconnectTimers();
-    reconnectAttemptRef.current = 0;
+    reconnectAttemptRef.current = 1;
     reconnectPhaseRef.current = null;
     void performReconnect(1).catch(() => {});
   }, []);
+
+  const retryInitialConnect = useCallback(async () => {
+    const term = termRef.current;
+    if (!term || !hostId) return;
+    const gen = ++reconnectGenerationRef.current;
+
+    if (connectingDismissTimerRef.current) {
+      clearTimeout(connectingDismissTimerRef.current);
+      connectingDismissTimerRef.current = null;
+    }
+    if (sessionRef.current) {
+      closeSession(sessionRef.current).catch(() => {});
+      sessionRef.current = null;
+    }
+    unlistenConnectionRef.current?.();
+    unlistenConnectionRef.current = null;
+    unlistenOutputRef.current?.();
+    unlistenOutputRef.current = null;
+    unlistenExitRef.current?.();
+    unlistenExitRef.current = null;
+
+    initialConnectDoneRef.current = false;
+    setHostKeyResetDone(false);
+    setShowConnectionLogs(false);
+    setConnectionLogs([]);
+    setConnectionStatus(initialConnectionStatus);
+    setIsConnecting(true);
+
+    const nextMarker = `__TERMIFAI_CONNECTED_${Date.now()}_${gen}__`;
+    const newSid = crypto.randomUUID();
+
+    try {
+      let nextCommand: string | null = null;
+      if (isBastionRef.current) {
+        const prepared = await prepareBastionSshLaunch(hostId, nextMarker);
+        if (gen !== reconnectGenerationRef.current || !termRef.current) return;
+        nextCommand = prepared.command;
+      } else {
+        const baseCmd = currentCommandRef.current;
+        const baseMarker = currentReadyMarkerRef.current;
+        if (baseCmd && baseMarker && baseCmd.includes(baseMarker)) {
+          nextCommand = baseCmd.split(baseMarker).join(nextMarker);
+        } else {
+          nextCommand = baseCmd;
+        }
+      }
+      currentCommandRef.current = nextCommand;
+      currentReadyMarkerRef.current = nextMarker;
+
+      const unlistenStatus = await onConnectionStatus<ConnectionStatusPayload>(
+        nextMarker,
+        (payload) => {
+          if (gen !== reconnectGenerationRef.current) return;
+          if (payload.log) {
+            setConnectionLogs((logs) => [...logs.slice(-80), payload.log as string]);
+          }
+          setConnectionStatus({
+            stage: payload.stage,
+            status: payload.status,
+            message: payload.message,
+          });
+          if (payload.status === "done") {
+            initialConnectDoneRef.current = true;
+            unlistenConnectionRef.current?.();
+            unlistenConnectionRef.current = null;
+            connectingDismissTimerRef.current = setTimeout(() => {
+              connectingDismissTimerRef.current = null;
+              setIsConnecting(false);
+            }, 350);
+          } else if (payload.status === "failed") {
+            setIsConnecting(true);
+            setShowConnectionLogs(true);
+          }
+        }
+      );
+      if (gen !== reconnectGenerationRef.current || !termRef.current) {
+        unlistenStatus();
+        return;
+      }
+      unlistenConnectionRef.current = unlistenStatus;
+
+      const unlistenOutput = await onSessionOutput(newSid, (chunk) => {
+        if (gen !== reconnectGenerationRef.current) return;
+        termRef.current?.write(chunk);
+      });
+      const unlistenExit = await onSessionExited(newSid, () => {
+        if (gen !== reconnectGenerationRef.current) return;
+        if (!initialConnectDoneRef.current) return;
+        handleDisconnect();
+      });
+      if (gen !== reconnectGenerationRef.current || !termRef.current) {
+        unlistenOutput();
+        unlistenExit();
+        return;
+      }
+      unlistenOutputRef.current = unlistenOutput;
+      unlistenExitRef.current = unlistenExit;
+
+      const info = await createSession({
+        sessionId: newSid,
+        cwd: cwd ?? "",
+        initialCommand: nextCommand,
+        hostId,
+        readyMarker: nextMarker,
+        owner,
+        cols: term.cols || undefined,
+        rows: term.rows || undefined,
+      });
+      if (gen !== reconnectGenerationRef.current || !termRef.current) {
+        closeSession(info.id).catch(() => {});
+        return;
+      }
+      sessionRef.current = info.id;
+      confirmedSessionRef.current = info.id;
+      notifiedSessionRef.current = info.id;
+      lineTrackerRef.current = emptyLineTracker();
+      onSessionCreated?.(info.id);
+      if (term.cols && term.rows) {
+        await resizeSession(info.id, term.cols, term.rows);
+      }
+    } catch (err) {
+      if (gen !== reconnectGenerationRef.current) return;
+      setConnectionStatus({
+        stage: "connecting",
+        status: "failed",
+        message: String(err),
+      });
+      setShowConnectionLogs(true);
+      setIsConnecting(true);
+    }
+  }, [cwd, hostId, onSessionCreated, owner]);
 
   const [isResettingHostKey, setIsResettingHostKey] = useState(false);
 
@@ -515,10 +816,11 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       await removeKnownHost(target);
       setShowConnectionLogs(false);
       setIsResettingHostKey(false);
+      setHostKeyResetDone(true);
       setConnectionStatus({
         stage: "connecting",
         status: "active",
-        message: "Host key reset. Please connect again.",
+        message: "Host key reset. Click Reconnect to try again.",
       });
     } catch (err) {
       console.error("Failed to reset host key:", err);
@@ -818,6 +1120,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       .then(({ hosts }) => {
         if (cancelled) return;
         const host = hosts.find((h) => h.id === hostId);
+        isBastionRef.current = Boolean(host?.bastion ?? isBastion);
         osContextRef.current = { isLocal: false, hostOs: host?.os };
         void loadSnippets();
       })
@@ -991,6 +1294,10 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
     // Intercept terminal shortcuts before xterm processes them
     term.attachCustomKeyEventHandler((event) => {
       const shortcuts = shortcutsRefLocal.current;
+
+      if (shortcuts["duplicate-tab"] && isShortcutMatch(event, shortcuts["duplicate-tab"])) {
+        return false;
+      }
 
       if (shortcuts["open-snippets"] && isShortcutMatch(event, shortcuts["open-snippets"])) {
         if (event.type === "keydown") {
@@ -1285,7 +1592,13 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
           // silently no-op otherwise. Trigger the same recovery path as an
           // unexpected disconnect instead of leaving the user stuck typing
           // into a dead session.
-          if (sid === sessionRef.current && String(err).toLowerCase().includes("not found")) {
+          const lowerErr = String(err).toLowerCase();
+          if (
+            sid === sessionRef.current &&
+            (lowerErr.includes("not found") ||
+              lowerErr.includes("no longer exists") ||
+              lowerErr.includes("disconnected"))
+          ) {
             handleDisconnect();
           }
         });
@@ -1363,7 +1676,13 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
                 message: payload.message,
               });
               if (payload.status === "done") {
-                setTimeout(() => setIsConnecting(false), 350);
+                initialConnectDoneRef.current = true;
+                unlistenConnectionRef.current?.();
+                unlistenConnectionRef.current = null;
+                connectingDismissTimerRef.current = setTimeout(() => {
+                  connectingDismissTimerRef.current = null;
+                  setIsConnecting(false);
+                }, 350);
               } else if (payload.status === "failed") {
                 setIsConnecting(true);
                 setShowConnectionLogs(true);
@@ -1405,6 +1724,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
           });
           const unlistenExit = await onSessionExited(newSid, () => {
             if (!readyMarker) setIsConnecting(false);
+            if (readyMarker && !initialConnectDoneRef.current) return;
             handleDisconnect();
           });
 
@@ -1541,11 +1861,22 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
         return;
       }
       destroyed = true;
+      reconnectGenerationRef.current += 1;
+      if (connectingDismissTimerRef.current) {
+        clearTimeout(connectingDismissTimerRef.current);
+        connectingDismissTimerRef.current = null;
+      }
       clearTerminalRef.current = null;
       searchAddonRef.current = null;
       highlighterRef.current = null;
       rtlOverlayRef.current = null;
       clearReconnectTimers();
+      unlistenReconnectStatusRef.current?.();
+      unlistenReconnectStatusRef.current = null;
+      if (reconnectSessionIdRef.current) {
+        closeSession(reconnectSessionIdRef.current).catch(() => {});
+        reconnectSessionIdRef.current = null;
+      }
       // تب بسته شد → session بک‌اند رو هم ببند، وگرنه PTY/SSH یتیم می‌مونه
       // (با resilient tmux حتی attach زنده‌ی بعدی رو هم با -AD می‌پره).
       const sidToClose = sessionRef.current;
@@ -1641,6 +1972,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   // تب غیرفعال مونده سوار — پالت/پرامپت/Find رو ببند تا کلید سراسری روی هاست مخفی شلیک نشه
   useEffect(() => {
     if (isActive) return;
+    ++variablePromptLoadIdRef.current;
     setSnippetPalette(false);
     setVariablePrompt(null);
     if (findOpenRef.current) closeFind();
@@ -1703,17 +2035,14 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
     if (!sid) return;
     if ((snippet.kind === "command" || snippet.kind === "script") && !cursorAtLineStart()) return;
 
-    const resolveVars = (text: string) => {
-      if (!snippet.variables?.length) return text;
-      let resolved = text;
-      for (const v of snippet.variables) {
-        const val = varValues?.[v.name] ?? v.defaultValue ?? "";
-        resolved = resolved.replaceAll(`{{${v.name}}}`, val);
-        resolved = resolved.replaceAll(`\${${v.name}}`, val);
-        resolved = resolved.replaceAll(`{${v.name}}`, val);
-      }
-      return resolved;
-    };
+    const hostsById = new Map(pickerHostsRef.current.map((h) => [h.id, h]));
+    const sshKeysById = new Map(pickerSshKeysRef.current.map((k) => [k.id, k]));
+    const resolveVars = (text: string) =>
+      resolveSnippetVariables(text, snippet.variables, varValues, {
+        hostsById,
+        sshKeysById,
+        isLocal: osContextRef.current.isLocal,
+      });
 
     if (snippet.kind === "text") {
       const body = resolveVars(snippet.body ?? "");
@@ -1739,23 +2068,32 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   }, []);
 
   const selectSnippet = useCallback((snippet: Snippet) => {
-    if (snippet.variables && snippet.variables.length > 0) {
-      // Show variable prompt
-      const defaults: Record<string, string> = {};
-      for (const v of snippet.variables) {
-        defaults[v.name] = v.defaultValue ?? (v.type === "enum" ? (v.options?.[0] ?? "") : "");
-      }
-      setVariablePrompt({ snippet, values: defaults, currentIdx: 0 });
+    const loadId = ++variablePromptLoadIdRef.current;
+    const vars = snippet.variables ?? [];
+    if (vars.length > 0) {
       setSnippetPalette(false);
+      if (!vars.some((v) => v.type === "host")) {
+        const defaults = buildInitialVariableValues(vars, []);
+        setVariablePrompt({ snippet, values: defaults, currentIdx: 0 });
+        return;
+      }
+      void Promise.all([
+        listHosts().catch(() => ({ hosts: [] as Host[], groups: [] as HostGroup[] })),
+        listSshKeys().catch(() => [] as SshKey[]),
+      ]).then(([vault, keys]) => {
+        if (!isActiveRef.current || variablePromptLoadIdRef.current !== loadId) return;
+        pickerHostsRef.current = vault.hosts;
+        pickerSshKeysRef.current = keys;
+        setPickerHosts(vault.hosts);
+        setPickerHostGroups(vault.groups);
+        setPickerSshKeys(keys);
+        const defaults = buildInitialVariableValues(vars, vault.hosts);
+        setVariablePrompt({ snippet, values: defaults, currentIdx: 0 });
+      });
     } else {
       executeSnippet(snippet);
     }
   }, [executeSnippet]);
-
-  const submitVariables = useCallback(() => {
-    if (!variablePrompt) return;
-    executeSnippet(variablePrompt.snippet, variablePrompt.values);
-  }, [variablePrompt, executeSnippet]);
 
   // Palette keyboard navigation — فقط تب فعال؛ تب‌های display:none سوار می‌مونن
   useEffect(() => {
@@ -1952,13 +2290,25 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={closeConnection}
-              className="mt-6 h-9 w-full rounded-md border border-border bg-[var(--color-surface-2)] text-sm font-semibold text-foreground hover:bg-[var(--color-surface)]"
-            >
-              Close
-            </button>
+            <div className="mt-6 flex items-center gap-3">
+              {hostId && (connectionStatus.status === "failed" || hostKeyResetDone) && (
+                <button
+                  type="button"
+                  onClick={() => void retryInitialConnect()}
+                  className="flex h-9 flex-1 items-center justify-center gap-2 rounded-md bg-[var(--color-brand-orange,oklch(0.75_0.15_55))] text-sm font-semibold text-white hover:opacity-90"
+                >
+                  <RefreshCw className="h-4 w-4" />
+                  Reconnect
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={closeConnection}
+                className="h-9 flex-1 rounded-md border border-border bg-[var(--color-surface-2)] text-sm font-semibold text-foreground hover:bg-[var(--color-surface)]"
+              >
+                Close
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1970,6 +2320,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
                 <div className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-muted-foreground border-t-red-400" />
                 <span className="font-medium text-foreground">
                   Reconnecting… (attempt {reconnectState.attempt} of {MAX_RECONNECT_ATTEMPTS})
+                  {reconnectState.statusMessage ? ` — ${reconnectState.statusMessage}` : ""}
                 </span>
               </div>
             ) : (
@@ -2016,7 +2367,8 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
             </div>
             <h3 className="text-base font-bold text-foreground">Connection lost</h3>
             <p className="mt-1.5 text-sm text-muted-foreground">
-              Couldn&apos;t reconnect after {MAX_RECONNECT_ATTEMPTS} attempts. Your terminal history is preserved.
+              {reconnectState.failureReason ||
+                `Couldn't reconnect after ${MAX_RECONNECT_ATTEMPTS} attempts. Your terminal history is preserved.`}
             </p>
             <button
               type="button"
@@ -2182,11 +2534,33 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
           if (idx > 0) setVariablePrompt((prev) => prev ? { ...prev, currentIdx: idx - 1 } : null);
         };
 
+        const dismissPrompt = () => {
+          ++variablePromptLoadIdRef.current;
+          setVariablePrompt(null);
+          setTimeout(() => termRef.current?.focus(), 50);
+        };
+
+        const isCurrentVarInvalid =
+          v.type === "host" &&
+          !pickerHosts.some((h) => h.id === (variablePrompt.values[v.name] ?? ""));
+
         return (
-          <div className="absolute inset-0 z-20 flex items-start justify-center pt-12" onClick={() => { setVariablePrompt(null); setTimeout(() => termRef.current?.focus(), 50); }}>
+          <div
+            className="absolute inset-0 z-20 flex items-start justify-center pt-12"
+            onClick={dismissPrompt}
+          >
             <div
-              className="w-[400px] flex flex-col overflow-hidden rounded-lg border border-border bg-popover shadow-2xl"
+              className={[
+                "flex max-w-[92vw] flex-col overflow-hidden rounded-lg border border-border bg-popover shadow-2xl",
+                v.type === "host" ? "w-[460px]" : "w-[400px]",
+              ].join(" ")}
               onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  dismissPrompt();
+                }
+              }}
             >
               <div className="border-b border-border px-4 py-3">
                 <div className="flex items-center justify-between">
@@ -2201,8 +2575,28 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
               </div>
               <div className="px-4 py-4">
                 <label className="mb-2 block text-xs font-medium text-foreground">{v.label || v.name}</label>
-                {v.type === "enum" ? (
+                {v.type === "host" ? (
+                  <HostVariablePicker
+                    key={`${variablePrompt.snippet.id}:${idx}:${v.name}`}
+                    hosts={pickerHosts}
+                    groups={pickerHostGroups}
+                    sshKeys={pickerSshKeys}
+                    value={variablePrompt.values[v.name] ?? ""}
+                    hostField={v.hostField}
+                    isLocal={osContextRef.current.isLocal}
+                    currentHostId={hostId}
+                    onChange={(val) =>
+                      setVariablePrompt((prev) =>
+                        prev ? { ...prev, values: { ...prev.values, [v.name]: val } } : null
+                      )
+                    }
+                    onConfirm={(val) => goNext(val)}
+                    onCancel={dismissPrompt}
+                    autoFocus
+                  />
+                ) : v.type === "enum" ? (
                   <EnumDropdown
+                    key={`${variablePrompt.snippet.id}:${idx}:${v.name}`}
                     options={v.options ?? []}
                     value={variablePrompt.values[v.name] ?? ""}
                     onChange={(val) => setVariablePrompt((prev) => prev ? { ...prev, values: { ...prev.values, [v.name]: val } } : null)}
@@ -2211,6 +2605,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
                   />
                 ) : (
                   <input
+                    key={`${variablePrompt.snippet.id}:${idx}:${v.name}`}
                     autoFocus
                     value={variablePrompt.values[v.name] ?? ""}
                     onChange={(e) => setVariablePrompt((prev) => prev ? { ...prev, values: { ...prev.values, [v.name]: e.target.value } } : null)}
@@ -2224,7 +2619,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
               </div>
               <div className="flex items-center justify-between border-t border-border px-4 py-2.5">
                 <button
-                  onClick={() => { setVariablePrompt(null); setTimeout(() => termRef.current?.focus(), 50); }}
+                  onClick={dismissPrompt}
                   className="rounded-md px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-[var(--color-surface-2)] hover:text-foreground"
                 >
                   Cancel
@@ -2239,8 +2634,9 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
                     </button>
                   )}
                   <button
-                    onClick={() => goNext(variablePrompt.values[v.name] ?? "")}
-                    className="rounded-md bg-[var(--color-brand-orange,oklch(0.75_0.15_55))] px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90"
+                    disabled={isCurrentVarInvalid}
+                    onClick={() => !isCurrentVarInvalid && goNext(variablePrompt.values[v.name] ?? "")}
+                    className="rounded-md bg-[var(--color-brand-orange,oklch(0.75_0.15_55))] px-3 py-1.5 text-xs font-semibold text-white hover:enabled:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {isLast ? "Execute" : "Next"}
                   </button>

@@ -4,6 +4,7 @@ const isMac = typeof navigator !== "undefined" && navigator.platform.toLowerCase
 
 export type ShortcutActionId =
   | "new-terminal"
+  | "duplicate-tab"
   | "close-tab"
   | "next-tab"
   | "previous-tab"
@@ -44,6 +45,12 @@ export const shortcutDefinitions: ShortcutDefinition[] = [
     label: "New terminal",
     description: "Open a new local terminal tab",
     defaultBinding: cmdOrCtrl("t", { code: "KeyT" }),
+  },
+  {
+    id: "duplicate-tab",
+    label: "Duplicate tab",
+    description: "Open a duplicate of the current tab",
+    defaultBinding: cmdOrCtrl("d", { shiftKey: true, code: "KeyD" }),
   },
   {
     id: "close-tab",
@@ -174,6 +181,10 @@ export function formatShortcut(binding: ShortcutBinding) {
   keys.push(formatKey(binding.key));
 
   return keys;
+}
+
+export function formatShortcutLabel(binding: ShortcutBinding): string {
+  return formatShortcut(binding).join(isMac ? "" : "+");
 }
 
 export function isShortcutMatch(event: KeyboardEvent, binding: ShortcutBinding) {

@@ -695,13 +695,6 @@ function HostsList({
               </div>
             </div>
             <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 border-l border-border/60 bg-[color-mix(in_oklab,var(--color-surface)_82%,transparent)] px-3 opacity-0 shadow-[-12px_0_20px_-16px_color-mix(in_oklab,var(--background)_80%,transparent)] backdrop-blur-md transition-opacity group-hover:pointer-events-auto group-hover:opacity-100">
-              <button
-                title="Open SSH"
-                onClick={(e) => { e.stopPropagation(); onConnectHost(h); }}
-                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-[var(--color-surface)] hover:text-[var(--color-brand-orange)]"
-              >
-                <TerminalSquare className="h-3.5 w-3.5" />
-              </button>
               {onOpenDashboard && (
                 <button
                   type="button"
@@ -786,13 +779,6 @@ function HostsList({
             <div className="truncate text-xs text-muted-foreground">{h.user}@{h.hostname}</div>
           </div>
           <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center gap-2 border-l border-border/60 bg-[color-mix(in_oklab,var(--color-surface)_82%,transparent)] px-3 text-xs text-muted-foreground opacity-0 shadow-[-12px_0_20px_-16px_color-mix(in_oklab,var(--background)_80%,transparent)] backdrop-blur-md transition-opacity group-hover:pointer-events-auto group-hover:opacity-100">
-            <button
-              title="Open SSH"
-              onClick={(e) => { e.stopPropagation(); onConnectHost(h); }}
-              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded hover:bg-[var(--color-surface)] hover:text-[var(--color-brand-orange)]"
-            >
-              <TerminalSquare className="h-3.5 w-3.5" />
-            </button>
             {onOpenDashboard && (
               <button
                 type="button"
@@ -925,7 +911,7 @@ function GroupModal({
 }
 
 /* ---- Modal: New Host ---- */
-function HostModal({
+export function HostModal({
   groups, existingTags, defaultGroupId, host, onClose, onSubmit,
 }: {
   groups: HostGroup[];

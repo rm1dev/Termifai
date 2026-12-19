@@ -13,6 +13,22 @@ pub enum SnippetKind {
 pub enum SnippetVariableType {
     Text,
     Enum,
+    Host,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SnippetHostField {
+    #[default]
+    UserAtHost,
+    Hostname,
+    HostPort,
+    UserAtHostPort,
+    SshUri,
+    SshCommand,
+    User,
+    Port,
+    Name,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +43,8 @@ pub struct SnippetVariable {
     pub default_value: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_field: Option<SnippetHostField>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,5 +164,29 @@ mod tests {
         let back: SnippetsVault = serde_json::from_str(&json).unwrap();
         assert!(back.groups.is_empty());
         assert!(back.snippets.is_empty());
+    }
+
+    #[test]
+    fn host_variable_round_trips_and_legacy_variables_omit_host_field() {
+        let host_var = SnippetVariable {
+            name: "dstserver".to_string(),
+            label: Some("Destination Server".to_string()),
+            var_type: SnippetVariableType::Host,
+            default_value: Some("h-123".to_string()),
+            options: vec![],
+            host_field: Some(SnippetHostField::SshCommand),
+        };
+        let json = serde_json::to_string(&host_var).unwrap();
+        assert!(json.contains(r#""type":"host""#));
+        assert!(json.contains(r#""hostField":"sshCommand""#));
+        let back: SnippetVariable = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, host_var);
+
+        let legacy_json = r#"{"name":"env","type":"text","defaultValue":"prod"}"#;
+        let legacy: SnippetVariable = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.var_type, SnippetVariableType::Text);
+        assert!(legacy.host_field.is_none());
+        let reserialized = serde_json::to_string(&legacy).unwrap();
+        assert!(!reserialized.contains("hostField"));
     }
 }

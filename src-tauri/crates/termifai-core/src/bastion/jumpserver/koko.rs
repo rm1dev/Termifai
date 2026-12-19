@@ -137,15 +137,12 @@ pub fn classify_jumpserver_acl_error(
     let lower = raw_err.to_ascii_lowercase();
     match protocol {
         ConnectionProtocol::Sftp => {
-            if lower.contains("sftp subsystem")
-                || lower.contains("administratively prohibited")
+            if lower.contains("administratively prohibited")
                 || lower.contains("forbidden")
                 || lower.contains("not allowed")
                 || lower.contains("not permitted")
                 || lower.contains("acl")
-                || lower.contains("unable to startup channel")
                 || lower.contains("subsystem request failed")
-                || lower.contains("channel open")
             {
                 Some(
                     "SFTP session was blocked by JumpServer ACL policy or disabled for this asset. Verify that file upload/download permissions are enabled in JumpServer."
@@ -174,6 +171,33 @@ pub fn classify_jumpserver_acl_error(
             }
         }
         ConnectionProtocol::Ssh => None,
+    }
+}
+
+/// Stricter ACL classification used only during the initial SFTP subsystem probe
+/// right after connect, where JumpServer may reject SFTP via generic channel
+/// startup failures rather than an explicit ACL message.
+pub fn classify_jumpserver_sftp_connect_error(raw_err: &str) -> Option<String> {
+    if let Some(msg) = classify_jumpserver_acl_error(ConnectionProtocol::Sftp, raw_err) {
+        return Some(msg);
+    }
+    let lower = raw_err.to_ascii_lowercase();
+    let looks_like_transport_drop = lower.contains("socket")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("broken pipe")
+        || lower.contains("connection reset")
+        || lower.contains("eof")
+        || lower.contains("disconnected");
+    if !looks_like_transport_drop
+        && (lower.contains("unable to startup channel") || lower.contains("channel open"))
+    {
+        Some(
+            "SFTP session was blocked by JumpServer ACL policy or disabled for this asset. Verify that file upload/download permissions are enabled in JumpServer."
+                .to_string(),
+        )
+    } else {
+        None
     }
 }
 
@@ -368,6 +392,34 @@ mod tests {
         assert!(classify_jumpserver_acl_error(
             ConnectionProtocol::Sftp,
             "TCP connect failed: Connection refused"
+        )
+        .is_none());
+        assert!(classify_jumpserver_acl_error(
+            ConnectionProtocol::Sftp,
+            "SFTP subsystem: Broken pipe"
+        )
+        .is_none());
+        assert!(classify_jumpserver_acl_error(
+            ConnectionProtocol::Sftp,
+            "SFTP subsystem: Socket disconnected"
+        )
+        .is_none());
+        assert!(classify_jumpserver_acl_error(
+            ConnectionProtocol::Sftp,
+            "SFTP subsystem: Timed out waiting on socket"
+        )
+        .is_none());
+        assert!(classify_jumpserver_acl_error(
+            ConnectionProtocol::Sftp,
+            "SFTP subsystem: [Session(-7)] Unable to exchange encryption keys"
+        )
+        .is_none());
+        assert!(classify_jumpserver_sftp_connect_error(
+            "SFTP subsystem: [Session(-7)] Unable to startup channel"
+        )
+        .is_some());
+        assert!(classify_jumpserver_sftp_connect_error(
+            "SFTP subsystem: Socket disconnected while waiting on channel open"
         )
         .is_none());
         assert!(classify_jumpserver_acl_error(

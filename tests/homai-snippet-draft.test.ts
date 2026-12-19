@@ -38,6 +38,7 @@ test("formStateToDraft returns null for blank forms and strips internal UI field
       variables: [
         { _id: "internal-1", name: " unit ", label: " Systemd Unit ", type: "text", defaultValue: " nginx ", options: [] },
         { _id: "internal-2", name: "", type: "text", defaultValue: "", options: [] },
+        { _id: "internal-3", name: " server ", type: "host", hostField: "hostname", defaultValue: " h-1 " },
       ],
       groupId: "g-ops",
       osTargets: ["ubuntu", "debian", "ubuntu"],
@@ -48,7 +49,10 @@ test("formStateToDraft returns null for blank forms and strips internal UI field
     kind: "command",
     name: "Tail Logs",
     command: "journalctl -u {{unit}} -n {{lines}} -f",
-    variables: [{ name: "unit", label: "Systemd Unit", type: "text", defaultValue: "nginx" }],
+    variables: [
+      { name: "unit", label: "Systemd Unit", type: "text", defaultValue: "nginx" },
+      { name: "server", type: "host", hostField: "hostname", defaultValue: "h-1" },
+    ],
     groupId: "g-ops",
     osTargets: ["ubuntu", "debian"],
   });
@@ -134,6 +138,38 @@ test("applyHomaiDraftToForm normalizes kinds, groupId, keyword invariants, and a
   );
   expect(textWithKeyword.keyword).toBe("dcd");
   expect(textWithKeyword.osTargets).toEqual(["all"]);
+
+  // Host variables default hostField to userAtHost when omitted and preserve explicit hostField
+  const hostCommand = applyHomaiDraftToForm(
+    {
+      kind: "command",
+      name: "Rsync Push",
+      command: "rsync -az {{localpath}} {{dstserver}}:{{dstpath}}",
+      variables: [
+        { name: "localpath", type: "text" },
+        { name: "dstserver", type: "host" },
+        { name: "probe", type: "host", hostField: "hostname" },
+      ],
+    },
+    validGroups,
+    makeId,
+  );
+  expect(hostCommand.variables[1]).toEqual({
+    _id: "var-4",
+    name: "dstserver",
+    type: "host",
+    defaultValue: "",
+    options: [],
+    hostField: "userAtHost",
+  });
+  expect(hostCommand.variables[2]).toEqual({
+    _id: "var-5",
+    name: "probe",
+    type: "host",
+    defaultValue: "",
+    options: [],
+    hostField: "hostname",
+  });
 });
 
 test("summarizeHomaiDraft produces concise kind labels and feature badges", () => {
