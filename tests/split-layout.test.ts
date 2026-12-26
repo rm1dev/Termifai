@@ -238,4 +238,85 @@ describe("split-layout tree operations", () => {
     expect(reconciled.length).toBe(1);
     expect(collectLeafTabIds(reconciled[0].root)).toEqual(["a", "c"]);
   });
+
+  test("detachTabToNewWorkspace assigns a unique ID when detaching the root tab whose ID matches its workspace ID", () => {
+    const initial = createWorkspace("a", "a");
+    const split = {
+      ...initial,
+      root: splitLeafWithTab(initial.root, "a", "b", "right"),
+    };
+
+    const detached = detachTabToNewWorkspace([split], "a");
+    expect(detached.newWorkspaceId).not.toBeNull();
+    expect(detached.newWorkspaceId).not.toBe("a");
+    expect(detached.workspaces.length).toBe(2);
+    expect(new Set(detached.workspaces.map((ws) => ws.id)).size).toBe(2);
+    expect(collectLeafTabIds(detached.workspaces[0].root)).toEqual(["b"]);
+    expect(collectLeafTabIds(detached.workspaces[1].root)).toEqual(["a"]);
+
+    // Subsequent merge between the two workspaces must collapse back into one cleanly.
+    const merged = moveTabIntoWorkspace(
+      detached.workspaces,
+      "a",
+      detached.workspaces[0].id,
+      "b",
+      "left",
+    );
+    expect(merged.length).toBe(1);
+    expect(collectLeafTabIds(merged[0].root)).toEqual(["a", "b"]);
+  });
+
+  test("repeated split and detach cycles always preserve unique workspace IDs", () => {
+    let list = [createWorkspace("a", "a"), createWorkspace("b", "b")];
+    for (let i = 0; i < 6; i++) {
+      list = moveTabIntoWorkspace(list, "b", list[0].id, "a", "right");
+      expect(list.length).toBe(1);
+      const detached = detachTabToNewWorkspace(list, "a");
+      expect(detached.workspaces.length).toBe(2);
+      expect(new Set(detached.workspaces.map((ws) => ws.id)).size).toBe(2);
+      list = [detached.workspaces[1], detached.workspaces[0]];
+      const reMerged = moveTabIntoWorkspace(list, "a", list[1].id, "b", "bottom");
+      expect(reMerged.length).toBe(1);
+      const detachedAgain = detachTabToNewWorkspace(reMerged, "b");
+      expect(detachedAgain.workspaces.length).toBe(2);
+      expect(new Set(detachedAgain.workspaces.map((ws) => ws.id)).size).toBe(2);
+      list = detachedAgain.workspaces;
+    }
+  });
+
+  test("reconcileWorkspaces deduplicates colliding workspace IDs and reopened deterministic tab IDs", () => {
+    const dashId = "t-dashboard-host1";
+    const termId = "t-term";
+    const tabs = [makeTab(termId, "terminal", "Term"), makeTab(dashId, "dashboard", "Dash")];
+
+    // Existing workspace keeps id === dashId after dashboard was split in and closed.
+    const wsHoldingDashId = createWorkspace(termId, dashId);
+    const reconciled = reconcileWorkspaces([wsHoldingDashId], tabs);
+    expect(reconciled.length).toBe(2);
+    expect(new Set(reconciled.map((ws) => ws.id)).size).toBe(2);
+    expect(reconciled[0].id).toBe(dashId);
+    expect(reconciled[1].id).not.toBe(dashId);
+    expect(collectLeafTabIds(reconciled[1].root)).toEqual([dashId]);
+
+    // Pre-existing duplicate workspace IDs are also deduplicated.
+    const dupA = createWorkspace(termId, "dup-id");
+    const dupB = createWorkspace(dashId, "dup-id");
+    const deduped = reconcileWorkspaces([dupA, dupB], tabs);
+    expect(deduped.length).toBe(2);
+    expect(new Set(deduped.map((ws) => ws.id)).size).toBe(2);
+  });
+
+  test("updateBranchRatio returns the same reference for equal or epsilon-equal ratios", () => {
+    const root = splitLeafWithTab(createWorkspace("a").root, "a", "b", "right", 0.5);
+    if (root.type !== "branch") throw new Error("expected branch");
+
+    expect(updateBranchRatio(root, root.id, 0.5)).toBe(root);
+    expect(updateBranchRatio(root, root.id, 0.5 + 1e-7)).toBe(root);
+
+    const updated = updateBranchRatio(root, root.id, 0.6);
+    expect(updated).not.toBe(root);
+    if (updated.type === "branch") {
+      expect(updated.ratio).toBeCloseTo(0.6, 6);
+    }
+  });
 });

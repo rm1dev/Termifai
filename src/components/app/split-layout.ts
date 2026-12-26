@@ -103,6 +103,18 @@ export function createLeaf(tabId: string, id?: string): SplitLeafNode {
   return { type: "leaf", id: id ?? makeId("leaf"), tabId };
 }
 
+export function createUniqueWorkspaceId(
+  existingIds: ReadonlySet<string>,
+  preferredId?: string,
+): string {
+  if (preferredId && !existingIds.has(preferredId)) return preferredId;
+  let candidate = makeId("ws");
+  while (existingIds.has(candidate)) {
+    candidate = makeId("ws");
+  }
+  return candidate;
+}
+
 export function createWorkspace(tabId: string, id?: string): Workspace {
   const wsId = id ?? tabId;
   return {
@@ -312,7 +324,7 @@ export function updateBranchRatio(
   if (node.type === "leaf") return node;
   if (node.id === branchId) {
     const safeRatio = clamp(ratio, 0.05, 0.95);
-    if (safeRatio === node.ratio) return node;
+    if (Math.abs(safeRatio - node.ratio) < 1e-6) return node;
     return { ...node, ratio: safeRatio };
   }
   const first = updateBranchRatio(node.first, branchId, ratio);
@@ -475,7 +487,8 @@ export function detachTabToNewWorkspace(
   if (!remaining) return { workspaces, newWorkspaceId: null };
 
   const remainingIds = collectLeafTabIds(remaining);
-  const newWs = createWorkspace(tabId, tabId);
+  const existingIds = new Set(workspaces.map((ws) => ws.id));
+  const newWs = createWorkspace(tabId, createUniqueWorkspaceId(existingIds, tabId));
   const next: Workspace[] = [];
   for (const ws of workspaces) {
     if (ws.id === sourceWs.id) {
@@ -546,6 +559,7 @@ export function reconcileWorkspaces(
 ): Workspace[] {
   const tabIdSet = new Set(tabs.map((t) => t.id));
   const seen = new Set<string>();
+  const usedWorkspaceIds = new Set<string>();
   const next: Workspace[] = [];
 
   for (const ws of workspaces) {
@@ -560,8 +574,13 @@ export function reconcileWorkspaces(
     if (!root) continue;
     const ids = collectLeafTabIds(root);
     const focusedTabId = ids.includes(ws.focusedTabId) ? ws.focusedTabId : ids[0];
+    const wsId = usedWorkspaceIds.has(ws.id)
+      ? createUniqueWorkspaceId(usedWorkspaceIds)
+      : ws.id;
+    usedWorkspaceIds.add(wsId);
     next.push({
       ...ws,
+      id: wsId,
       root,
       focusedTabId,
       title: ids.length === 1 ? undefined : ws.title,
@@ -570,7 +589,9 @@ export function reconcileWorkspaces(
 
   for (const tab of tabs) {
     if (!seen.has(tab.id)) {
-      next.push(createWorkspace(tab.id, tab.id));
+      const wsId = createUniqueWorkspaceId(usedWorkspaceIds, tab.id);
+      usedWorkspaceIds.add(wsId);
+      next.push(createWorkspace(tab.id, wsId));
     }
   }
 

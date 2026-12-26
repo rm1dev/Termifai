@@ -929,6 +929,15 @@ function ContainerPlaceholderCard({ index, idPrefix }: { index: number; idPrefix
   );
 }
 
+const LOAD_CHART_MARGIN = { top: 6, right: 8, left: 0, bottom: 0 };
+const AXIS_TICK_STYLE = { fontSize: 9, fill: "var(--color-muted-foreground)" };
+const LOAD_TOOLTIP_CONTENT_STYLE = {
+  background: "var(--color-surface)",
+  border: "1px solid var(--color-border)",
+  borderRadius: 8,
+  fontSize: 11,
+};
+
 export function HostDashboardView({
   host,
   hostStatus: hostStatusProp,
@@ -1007,11 +1016,14 @@ export function HostDashboardView({
   const diskTotalGb = sys ? sys.diskTotalKb / 1_048_576 : 0;
   const diskUsedGb = sys ? sys.diskUsedKb / 1_048_576 : 0;
 
-  const memData = [
-    { name: "Used", value: memUsedGb || 0.001, fill: "oklch(0.7 0.28 320)" },
-    { name: "Cached", value: memCachedGb || 0.001, fill: "oklch(0.55 0.18 320)" },
-    { name: "Free", value: memFree || 0.001, fill: "var(--color-border)" },
-  ];
+  const memData = useMemo(
+    () => [
+      { name: "Used", value: memUsedGb || 0.001, fill: "oklch(0.7 0.28 320)" },
+      { name: "Cached", value: memCachedGb || 0.001, fill: "oklch(0.55 0.18 320)" },
+      { name: "Free", value: memFree || 0.001, fill: "var(--color-border)" },
+    ],
+    [memUsedGb, memCachedGb, memFree],
+  );
 
   return (
     // Native overflow scroll, NOT Radix ScrollArea: its viewport wraps content in a
@@ -1172,10 +1184,10 @@ export function HostDashboardView({
                 </div>
               }
             />
-            {/* Explicit min height when stacked in single column inside narrow split panes */}
-            <div className="min-h-[200px] w-full flex-1">
+            {/* Explicit height when stacked in single column inside narrow split panes */}
+            <div className="h-[220px] w-full @[760px]:h-auto @[760px]:min-h-[200px] @[760px]:flex-1">
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={loadHistory} margin={{ top: 6, right: 8, left: 0, bottom: 0 }}>
+                <AreaChart data={loadHistory} margin={LOAD_CHART_MARGIN}>
                   <defs>
                     <linearGradient id={`${svgUid}-g1m`} x1="0" y1="0" x2="0" y2="1">
                       <stop offset="0%" stopColor="var(--color-brand-red)" stopOpacity={0.45} />
@@ -1193,24 +1205,17 @@ export function HostDashboardView({
                   <CartesianGrid strokeDasharray="2 4" stroke="var(--color-border)" vertical={false} />
                   <XAxis
                     dataKey="t"
-                    tick={{ fontSize: 9, fill: "var(--color-muted-foreground)" }}
+                    tick={AXIS_TICK_STYLE}
                     tickLine={false}
                     axisLine={false}
                   />
                   <YAxis
-                    tick={{ fontSize: 9, fill: "var(--color-muted-foreground)" }}
+                    tick={AXIS_TICK_STYLE}
                     tickLine={false}
                     axisLine={false}
                     width={28}
                   />
-                  <RTooltip
-                    contentStyle={{
-                      background: "var(--color-surface)",
-                      border: "1px solid var(--color-border)",
-                      borderRadius: 8,
-                      fontSize: 11,
-                    }}
-                  />
+                  <RTooltip contentStyle={LOAD_TOOLTIP_CONTENT_STYLE} />
                   <Area type="monotone" dataKey="m1" stroke="var(--color-brand-red)" fill={`url(#${svgUid}-g1m)`} strokeWidth={2} />
                   <Area type="monotone" dataKey="m5" stroke="var(--color-brand-cyan)" fill={`url(#${svgUid}-g5m)`} strokeWidth={2} />
                   <Area type="monotone" dataKey="m15" stroke="var(--color-brand-yellow)" fill={`url(#${svgUid}-g15m)`} strokeWidth={1.5} strokeDasharray="3 3" />

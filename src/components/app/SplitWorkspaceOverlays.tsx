@@ -243,6 +243,7 @@ export function SplitDropOverlay({ preview }: { preview: SplitDragPreview }) {
 }
 
 export function TabDragGhost({
+  ghostRef,
   tab,
   title,
   x,
@@ -251,6 +252,7 @@ export function TabDragGhost({
   canFit = true,
   isGrid = false,
 }: {
+  ghostRef?: React.Ref<HTMLDivElement>;
   tab?: AppTab;
   title: string;
   x: number;
@@ -261,9 +263,10 @@ export function TabDragGhost({
 }) {
   return (
     <div
-      style={{ left: x + 14, top: y + 14 }}
+      ref={ghostRef}
+      style={{ left: 0, top: 0, transform: `translate3d(${x + 14}px, ${y + 14}px, 0)` }}
       className={[
-        "pointer-events-none fixed z-[100] flex max-w-[260px] items-center gap-2 rounded-lg border bg-popover/95 px-3 py-2 text-xs font-medium text-foreground shadow-2xl backdrop-blur",
+        "pointer-events-none fixed z-[100] flex max-w-[260px] items-center gap-2 rounded-lg border bg-popover/95 px-3 py-2 text-xs font-medium text-foreground shadow-2xl backdrop-blur will-change-transform",
         canFit ? "border-primary/60" : "border-[var(--color-brand-red)]/70",
       ].join(" ")}
     >
