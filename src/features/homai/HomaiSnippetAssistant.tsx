@@ -69,7 +69,7 @@ export function HomaiSnippetAssistant({
   const followLatest = useRef(true);
   const lastScrollTop = useRef(0);
 
-  const { provider, setProvider, model, setModel, disabledSkills } = useHomaiPreferences();
+  const { provider, setProvider, model, setModel, reasoningEffort, disabledSkills } = useHomaiPreferences();
   const { config: providerConfig, loading: providersLoading, error: providersError } = useHomaiProviderConfig();
   const providerReady =
     !providersLoading &&
@@ -194,6 +194,7 @@ export function HomaiSnippetAssistant({
 
   async function send(retryText?: string) {
     const isRetry = typeof retryText === "string";
+    const effectiveModel = chatModel(providerConfig, provider, model);
     const textToSend = isRetry ? retryText : draft.text;
     if (!textToSend.trim() || busy || requestRef.current || !eventsReady || !providerReady) return;
 
@@ -225,7 +226,8 @@ export function HomaiSnippetAssistant({
         requestId,
         provider,
         disabledSkills,
-        chatModel(providerConfig, provider, model) || undefined,
+        effectiveModel || undefined,
+        model === effectiveModel ? reasoningEffort : undefined,
       ).catch((err) => {
         if (/model|not enabled|404|catalog/i.test(String(err))) invalidateHomaiModels(provider);
         throw err;
@@ -574,6 +576,7 @@ export function HomaiSnippetAssistant({
                   setProvider(value);
                 }}
                 model={model}
+                reasoningEffort={reasoningEffort}
                 onModel={setModel}
                 disabled={busy}
                 config={providerConfig}

@@ -22,9 +22,10 @@ pub async fn complete_streaming(
     messages: &[ChatMessage],
     tools: &[Value],
     model: Option<&str>,
+    effort: Option<&str>,
     sink: crate::homai_stream::StreamSink,
 ) -> Result<ChatMessage, String> {
-    complete_inner(messages, tools, model, Some(sink)).await
+    complete_inner(messages, tools, model, effort, Some(sink)).await
 }
 
 #[cfg(test)]
@@ -33,16 +34,17 @@ pub async fn complete_with_model(
     tools: &[Value],
     model: Option<&str>,
 ) -> Result<ChatMessage, String> {
-    complete_inner(messages, tools, model, None).await
+    complete_inner(messages, tools, model, None, None).await
 }
 
 async fn complete_inner(
     messages: &[ChatMessage],
     tools: &[Value],
     model: Option<&str>,
+    effort: Option<&str>,
     sink: Option<crate::homai_stream::StreamSink>,
 ) -> Result<ChatMessage, String> {
-    let model = model.map(str::to_owned);
+    let agent_model = model.map(str::to_owned);
     let instructions = crate::homai_stream::inference_instructions(messages, tools);
     let workspace = tokio::task::spawn_blocking(move || {
         let path = std::env::temp_dir().join(format!("termifai-kiro-{}", uuid::Uuid::new_v4()));
@@ -55,7 +57,7 @@ async fn complete_inner(
                 *value = json!({"name":"homai-inference","description":"Homai inference transport",
             "prompt":instructions,
             "tools":[],"allowedTools":[],"resources":[],"mcpServers":{},"includeMcpJson":false});
-                if let Some(model) = model {
+                if let Some(model) = agent_model {
                     value["model"] = json!(model);
                 }
             })
@@ -64,8 +66,12 @@ async fn complete_inner(
     })
     .await
     .map_err(|e| e.to_string())??;
-    let mut child = crate::homai_cli::command("kiro-cli")
-        .args(["acp", "--agent", "homai-inference", "--agent-engine", "v2"])
+    let mut command = crate::homai_cli::command("kiro-cli");
+    command.args(["acp", "--agent", "homai-inference", "--agent-engine", "v2"]);
+    if let (Some(model), Some(level)) = (model, effort) {
+        command.args(["--model", model, "--effort", level]);
+    }
+    let mut child = command
         .current_dir(&workspace.0)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())

@@ -8,7 +8,7 @@ function storage(initial: string | null = null) {
 
 test("legacy chat defaults retain provider and start in Supervised", () => {
   const saved = storage(JSON.stringify({ provider: "codex", disabledSkills: [] }));
-  expect(readHomaiPreferences(saved)).toEqual({ provider: "codex", model: "", mode: "supervised", disabledSkills: [], shareLiveTerminal: true, strictPrivacy: false });
+  expect(readHomaiPreferences(saved)).toEqual({ provider: "codex", model: "", reasoningEffort: "", mode: "supervised", disabledSkills: [], shareLiveTerminal: true, strictPrivacy: false });
 });
 
 test("a new preference reader restores the selected model and permission mode", () => {
@@ -30,6 +30,8 @@ test("provider/model pairs survive switching providers and selecting in an older
   expect(readHomaiPreferences(saved)).toMatchObject({ provider: "codex", model: "another-codex-model" });
   saveHomaiPreferences({ provider: "openCode", model: "provider/model" }, saved);
   expect(readHomaiPreferences(saved)).toMatchObject({ provider: "openCode", model: "provider/model" });
+  saveHomaiPreferences({ provider: "antigravity", model: "gemini-4-neon-high" }, saved);
+  expect(readHomaiPreferences(saved)).toMatchObject({ provider: "antigravity", model: "gemini-4-neon-high" });
 });
 
 test("invalid saved selections fall back without restoring a terminal binding", () => {
@@ -55,4 +57,20 @@ test("live terminal sharing and strict privacy persist and fall back safely on i
   saveHomaiPreferences({ shareLiveTerminal: false, strictPrivacy: true }, saved);
   expect(readHomaiPreferences(saved)).toMatchObject({ shareLiveTerminal: false, strictPrivacy: true });
   expect(readHomaiPreferences(storage(JSON.stringify({ shareLiveTerminal: "yes", strictPrivacy: 1 })))).toMatchObject({ shareLiveTerminal: true, strictPrivacy: false });
+});
+
+test("reasoning stays with the saved provider and model only", () => {
+  const saved = storage();
+  saveHomaiPreferences({ provider: "codex", model: "gpt-6.3-astra", reasoningEffort: "low" }, saved);
+  saveHomaiPreferences({ mode: "chatOnly" }, saved);
+  expect(readHomaiPreferences(saved).reasoningEffort).toBe("low");
+  saveHomaiPreferences({ model: "other" }, saved);
+  expect(readHomaiPreferences(saved).reasoningEffort).toBe("");
+  saveHomaiPreferences({ reasoningEffort: "high" }, saved);
+  saveHomaiPreferences({ provider: "claude" }, saved);
+  expect(readHomaiPreferences(saved).reasoningEffort).toBe("");
+  for (const reasoningEffort of ["-bad", "low\n", "default", "x".repeat(33), 1]) {
+    const invalid = storage(JSON.stringify({ provider: "codex", model: "model", reasoningEffort }));
+    expect(readHomaiPreferences(invalid).reasoningEffort).toBe("");
+  }
 });

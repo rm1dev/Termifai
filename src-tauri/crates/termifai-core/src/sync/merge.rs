@@ -1,5 +1,5 @@
 use crate::model::forwards::PortForwardRule;
-use crate::model::homai::HomaiMemory;
+use crate::model::homai::{HomaiChat, HomaiMemory};
 use crate::model::hosts::{Host, HostGroup};
 use crate::model::snippets::{Snippet, SnippetGroup};
 use crate::model::ssh_keys::SshKey;
@@ -10,6 +10,16 @@ use std::collections::HashMap;
 const EPOCH: &str = "1970-01-01T00:00:00Z";
 
 impl Syncable for HomaiMemory {
+    fn sync_id(&self) -> &str {
+        &self.id
+    }
+
+    fn sync_updated_at(&self) -> &str {
+        &self.updated_at
+    }
+}
+
+impl Syncable for HomaiChat {
     fn sync_id(&self) -> &str {
         &self.id
     }

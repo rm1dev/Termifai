@@ -185,6 +185,16 @@ fn parse_output(bytes: &[u8]) -> Result<ChatMessage, String> {
 mod tests {
     use super::*;
     #[test]
+    fn reasoning_is_a_per_turn_override() {
+        let turn = turn_start("thread", "text", Some("low"));
+        assert_eq!(turn["method"], "turn/start");
+        assert_eq!(turn["params"]["effort"], "low");
+        assert!(turn_start("thread", "text", None)["params"]
+            .get("effort")
+            .is_none());
+    }
+
+    #[test]
     fn custom_provider_model_is_not_sent_to_default_provider() {
         assert_eq!(
             configured_model("model = 'example'\nmodel_provider = 'openai'")
@@ -317,11 +327,20 @@ mod live_tests {
     }
 }
 
+fn turn_start(thread: &str, prompt: &str, effort: Option<&str>) -> Value {
+    let mut params = json!({"threadId":thread,"input":[{"type":"text","text":prompt}],"outputSchema":crate::homai_stream::assistant_response_schema()});
+    if let Some(level) = effort {
+        params["effort"] = json!(level);
+    }
+    json!({"id":3,"method":"turn/start","params":params})
+}
+
 /// App-server exposes true agent-message deltas; exec JSONL only has completed items.
 pub async fn complete_streaming(
     messages: &[ChatMessage],
     tools: &[Value],
     model: Option<&str>,
+    effort: Option<&str>,
     sink: crate::homai_stream::StreamSink,
 ) -> Result<ChatMessage, String> {
     use crate::homai_rpc::{RpcProcess, Workspace};
@@ -395,7 +414,7 @@ pub async fn complete_streaming(
                 process.send(json!({"id":2,"method":"thread/start","params":{"cwd":workspace.0,"model":model.or(configured.as_deref()),"ephemeral":true,"sandbox":"read-only","approvalPolicy":"on-request","baseInstructions":instructions,"config":{"web_search":"disabled","project_doc_max_bytes":0,"features.skip_host_skill_discovery":true}}})).await?;
             } else if event["id"] == 2 {
                 let thread = event["result"]["thread"]["id"].as_str().ok_or("Codex returned no thread ID")?;
-                process.send(json!({"id":3,"method":"turn/start","params":{"threadId":thread,"input":[{"type":"text","text":prompt}],"outputSchema":crate::homai_stream::assistant_response_schema()}})).await?;
+                process.send(turn_start(thread, &prompt, effort)).await?;
             } else if event["method"] == "item/agentMessage/delta" {
                 if let Some(delta) = event["params"]["delta"].as_str() {
                     if answer.len().saturating_add(delta.len()) > 2 * 1024 * 1024 { return Err("Codex response exceeds size limit".into()); }

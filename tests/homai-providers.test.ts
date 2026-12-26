@@ -13,9 +13,10 @@ test("chat uses only selected API models and falls back to the first for removed
   expect(chatModel({ ...config, model: "", models: [] }, "openAiCompatible", "old")).toBe("");
   expect(chatModel(config, "claude", "cli-model")).toBe("cli-model");
   expect(chatModel(config, "openCode", "opencode/model")).toBe("opencode/model");
+  expect(chatModel(config, "antigravity", "gemini-4-neon-high")).toBe("gemini-4-neon-high");
 });
 test("provider labels match the official CLI names", () => {
-  expect(homaiProviders.filter(item => item.executable).map(item => item.name)).toEqual(["Claude CLI", "Codex", "Kiro CLI", "OpenCode"]);
+  expect(homaiProviders.filter(item => item.executable).map(item => item.name)).toEqual(["Claude CLI", "Codex", "Kiro CLI", "OpenCode", "Antigravity CLI"]);
 });
 test("CLI harnesses render their own custom SVG icons instead of lucide placeholders", () => {
   const cliProviders = homaiProviders.filter(item => item.executable);

@@ -43,9 +43,10 @@ pub async fn complete_streaming(
     messages: &[ChatMessage],
     tools: &[Value],
     model: Option<&str>,
+    effort: Option<&str>,
     sink: crate::homai_stream::StreamSink,
 ) -> Result<ChatMessage, String> {
-    complete_with_program_and_model("claude", messages, tools, model, Some(sink)).await
+    complete_with_program_and_model("claude", messages, tools, model, effort, Some(sink)).await
 }
 
 #[cfg(test)]
@@ -54,7 +55,7 @@ async fn complete_with_program(
     messages: &[ChatMessage],
     tools: &[Value],
 ) -> Result<ChatMessage, String> {
-    complete_with_program_and_model(program, messages, tools, None, None).await
+    complete_with_program_and_model(program, messages, tools, None, None, None).await
 }
 
 async fn check_capabilities(program: &str) -> Result<(bool, bool), String> {
@@ -89,6 +90,7 @@ async fn complete_with_program_and_model(
     messages: &[ChatMessage],
     tools: &[Value],
     model: Option<&str>,
+    effort: Option<&str>,
     sink: Option<crate::homai_stream::StreamSink>,
 ) -> Result<ChatMessage, String> {
     let (has_required, has_partial) = check_capabilities(program).await?;
@@ -125,6 +127,9 @@ async fn complete_with_program_and_model(
         .current_dir(&workspace.0);
     if let Some(model) = model {
         command.args(["--model", model]);
+    }
+    if let Some(level) = effort {
+        command.args(["--effort", level]);
     }
     if let Some(sink) = sink {
         // Verbose is required for streaming print mode.

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { updateAction, updateResponse, finishResponse, chatHistory, type ChatEntry } from "../src/features/homai/response-state";
+import { updateAction, updateResponse, finishResponse, chatHistory, chatMarkdown, savedMessages, restoreMessages, type ChatEntry } from "../src/features/homai/response-state";
 import { HomaiTerminalActions } from "../src/features/homai/HomaiTerminalActions";
 import type { HomaiActionProgress } from "../src/lib/api/homai";
 const response = (requestId: string): ChatEntry => ({ role: "assistant", content: "", requestId, pending: true, rounds: [], actions: [] });
@@ -149,4 +149,66 @@ test("chatHistory retains observed action summaries across action-only and inter
   expect(history[1].content).not.toContain("echo skipped");
   expect(history[3].role).toBe("assistant");
   expect(history[3].content).toContain("echo hi (exit 0) -> hi");
+});
+
+test("Markdown preserves all chat turns and code without terminal or thinking data", () => {
+  const user: ChatEntry = { role: "user", displayContent: "سلام", content: "internal", selectionAttachment: { label: "host", content: "secret" } };
+  const first = updateResponse(response("id"), { requestId: "id", content: "**Example**", thinking: "private" });
+  const code = "```sh\necho hello\n```";
+  const reply = updateResponse(first, { requestId: "id", round: 1, content: code });
+  expect(chatMarkdown([user, reply, response("pending")])).toBe(
+    "## You\n\nسلام\n\n## Homai\n\n**Example**\n\n" + code,
+  );
+  expect(chatMarkdown(Array(100).fill(user)).match(/## You/g)).toHaveLength(100);
+  expect(chatMarkdown([])).toBe("");
+});
+
+test("savedMessages and restoreMessages strip transient metadata and preserve sanitized text", () => {
+  const user: ChatEntry = {
+    role: "user",
+    content: "internal prompt",
+    displayContent: "بررسی وضعیت nginx",
+    selectionAttachment: { label: "prod", content: "secret selection" },
+  };
+  let assistant: ChatEntry = {
+    ...response("req-1"),
+    provider: "codex",
+    model: "gpt-test",
+    plan: [{ title: "Check service", status: "done" }],
+    context: { requestId: "req-1", skills: ["linux"], references: [], memoryCount: 1, omittedMemoryCount: 0 },
+  };
+  assistant = updateResponse(assistant, { requestId: "req-1", round: 0, thinking: "private thought", content: "Checking" });
+  assistant = updateAction(assistant, action("req-1", "completed"));
+  assistant = updateResponse(assistant, { requestId: "req-1", round: 1, content: "Service is active" });
+  assistant = finishResponse(assistant, undefined, "Raw backend timeout detail");
+
+  const saved = savedMessages([user, assistant]);
+  expect(saved).toEqual([
+    { role: "user", content: "بررسی وضعیت nginx", interrupted: undefined, provider: undefined, model: undefined },
+    {
+      role: "assistant",
+      content: "Checking\n\nService is active",
+      interrupted: true,
+      provider: "codex",
+      model: "gpt-test",
+    },
+  ]);
+
+  const restored = restoreMessages(saved);
+  expect(restored).toEqual([
+    { role: "user", content: "بررسی وضعیت nginx", interrupted: undefined, provider: undefined, model: undefined },
+    {
+      role: "assistant",
+      content: "Checking\n\nService is active",
+      interrupted: true,
+      provider: "codex",
+      model: "gpt-test",
+    },
+  ]);
+  expect(restored[1].rounds).toBeUndefined();
+  expect(restored[1].actions).toBeUndefined();
+  expect(restored[1].plan).toBeUndefined();
+  expect(restored[1].context).toBeUndefined();
+  expect(restored[1].error).toBeUndefined();
+  expect(restored[1].pending).toBeUndefined();
 });

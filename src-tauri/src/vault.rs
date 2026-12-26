@@ -334,6 +334,7 @@ pub fn on_screen_lock(app: &AppHandle) {
         op_lock();
         // Notify the frontend so it can re-gate the Hosts view immediately.
         let _ = app.emit("vault-locked", ());
+        crate::homai_chats::emit_changed(app, "vault", None);
     }
 }
 

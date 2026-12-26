@@ -10,6 +10,7 @@ pub enum EntityKind {
     PortForward,
     SshKey,
     HomaiMemory,
+    HomaiChat,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]

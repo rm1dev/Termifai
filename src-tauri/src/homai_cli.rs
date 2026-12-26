@@ -53,6 +53,7 @@ fn command_with_path(
             ".local/share/mise/shims",
             ".asdf/shims",
             ".local/bin",
+            ".gemini/bin",
             ".opencode/bin",
             ".bun/bin",
             ".npm-global/bin",
@@ -76,6 +77,7 @@ fn command_with_path(
         for suffix in [
             "AppData/Roaming/npm",
             "AppData/Local/Microsoft/WinGet/Links",
+            "AppData/Local/agy/bin",
         ] {
             append(home.join(suffix));
         }
@@ -157,6 +159,7 @@ mod tests {
             &[PathBuf::from("/custom/bin"), PathBuf::from("/usr/bin")]
         );
         assert!(paths.contains(&PathBuf::from("/example/home/.local/bin")));
+        assert!(paths.contains(&PathBuf::from("/example/home/.gemini/bin")));
         assert!(paths.contains(&PathBuf::from("/example/home/.opencode/bin")));
         assert_eq!(
             paths

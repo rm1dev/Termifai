@@ -53,6 +53,7 @@ export function HomaiComposer({
   provider,
   onProvider,
   model,
+  reasoningEffort,
   onModel,
   mode,
   onMode,
@@ -83,7 +84,8 @@ export function HomaiComposer({
   provider: HomaiProvider;
   onProvider: (value: HomaiProvider) => void;
   model: string;
-  onModel: (value: string) => void;
+  reasoningEffort: string;
+  onModel: (value: string, effort?: string) => void;
   mode: HomaiPermissionMode;
   onMode: (mode: HomaiPermissionMode) => void;
   sessionId?: string;
@@ -328,6 +330,7 @@ export function HomaiComposer({
               provider={provider}
               onProvider={onProvider}
               model={model}
+              reasoningEffort={reasoningEffort}
               onModel={onModel}
               disabled={busy}
               config={providerConfig}

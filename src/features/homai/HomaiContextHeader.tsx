@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ChevronDown,
+  Copy,
   Layers,
   Lock,
   RefreshCw,
@@ -20,6 +21,7 @@ import { useDismissibleDetails } from "./use-dismissible-details";
 
 export function HomaiContextHeader({
   label,
+  onCopyChat,
   sessionId,
   busy,
   shareLiveTerminal,
@@ -30,6 +32,7 @@ export function HomaiContextHeader({
   onDisabledSkills,
 }: {
   label: string;
+  onCopyChat?: () => void;
   sessionId?: string;
   busy: boolean;
   shareLiveTerminal: boolean;
@@ -80,6 +83,16 @@ export function HomaiContextHeader({
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
+        <button
+          type="button"
+          title="Copy chat as Markdown"
+          aria-label="Copy chat as Markdown"
+          disabled={!onCopyChat}
+          onClick={onCopyChat}
+          className="rounded p-1 text-muted-foreground enabled:hover:bg-accent enabled:hover:text-foreground disabled:opacity-40"
+        >
+          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
         {sessionId && (
           <details
             ref={livePopover}

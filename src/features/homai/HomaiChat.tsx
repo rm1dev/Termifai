@@ -1,10 +1,15 @@
+import { useHistoryEvents } from "./use-homai-history";
+import { toast } from "sonner";
+import { writeClipboardText } from "@/lib/api/clipboard";
 import { terminalContext } from "./terminal-context";
 import {
+  savedMessages, restoreMessages,
   updateResponse,
   updateAction,
   updateContext,
   finishResponse,
   chatHistory,
+  chatMarkdown,
   type ChatEntry,
 } from "./response-state";
 import { HomaiTerminalActions, HomaiPlan } from "./HomaiTerminalActions";
@@ -23,6 +28,8 @@ import { HomaiSnippetAction } from "./HomaiSnippetAction";
 import { editChatDraft, submitChatDraft, restoreFailedChatDraft, type ChatDraft } from "./chat-draft";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
+  getHomaiChat, saveHomaiChat,
+  type HomaiChat as SavedChat, type HomaiSavedMessage, type HomaiChatSummary, type HomaiHistoryStatus,
   cancelHomaiRequest,
   discoverHomaiClis,
   getHomaiTerminalInputRevision,
@@ -57,7 +64,8 @@ export function HomaiChat({
   label,
   selection,
   onClearSelection,
-  onTitle,
+  chatId, title, persisted, initialChat, seedMessages, readOnly, sourceHostLabel,
+  historyStatus, historyLoaded, onPersisted, onContinueInNewChat, onTitle,
 }: {
   active: boolean;
   hostId?: string;
@@ -65,6 +73,17 @@ export function HomaiChat({
   label: string;
   selection?: string;
   onClearSelection: () => void;
+  chatId: string;
+  title: string;
+  persisted: boolean;
+  initialChat?: SavedChat;
+  seedMessages?: HomaiSavedMessage[];
+  readOnly: boolean;
+  sourceHostLabel: string;
+  historyStatus: HomaiHistoryStatus;
+  historyLoaded: boolean;
+  onPersisted: (chat: HomaiChatSummary) => void;
+  onContinueInNewChat: (messages: HomaiSavedMessage[], title: string) => void;
   onTitle: (title: string) => void;
 }) {
   const promptInputId = useId();
@@ -81,6 +100,7 @@ export function HomaiChat({
     provider,
     setProvider,
     model,
+    reasoningEffort,
     setModel,
     mode,
     setMode,
@@ -134,7 +154,71 @@ export function HomaiChat({
   }, [active, approval?.actionId]);
 
   const [eventsReady, setEventsReady] = useState(false);
-  const [messages, setMessages] = useState<ChatEntry[]>([]);
+  const [messages, renderMessages] = useState(() => restoreMessages(initialChat?.messages ?? seedMessages ?? []));
+  // Finalization can run in the same frame as the last stream update.
+  const messagesRef = useRef(messages);
+  const setMessages = useCallback((update: (items: ChatEntry[]) => ChatEntry[]) => {
+    messagesRef.current = update(messagesRef.current);
+    renderMessages(messagesRef.current);
+  }, []);
+  const isPersistedRef = useRef(persisted);
+  const savedUpdatedAtRef = useRef(initialChat?.updatedAt);
+  const titleRef = useRef(title);
+  const saveQueueRef = useRef(Promise.resolve());
+  const statusRef = useRef(historyStatus);
+  statusRef.current = historyStatus;
+  const [conflict, setConflict] = useState(false);
+  const conflictRef = useRef(false);
+  const [copying, setCopying] = useState(false);
+  const revision = useRef(0);
+  const pendingSaves = useRef(0);
+  // A paused or failed save must not let a later sync discard local turns.
+  const localVersion = useRef(0);
+  const savedVersion = useRef(0);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; revision.current++; };
+  }, []);
+
+  function markConflict() {
+    revision.current++;
+    conflictRef.current = true;
+    setConflict(true);
+  }
+
+  function queueSave(copy = false) {
+    if (readOnly || !statusRef.current.enabled || !statusRef.current.unlocked || (conflictRef.current && !copy)) return;
+    const version = localVersion.current;
+    const snapshot = savedMessages(messagesRef.current);
+    revision.current++;
+    pendingSaves.current++;
+    if (copy) setCopying(true);
+    saveQueueRef.current = saveQueueRef.current.then(async () => {
+      try {
+        if (!mounted.current || !statusRef.current.enabled || !statusRef.current.unlocked || (conflictRef.current && !copy)) return;
+        const saved = await saveHomaiChat({
+          id: copy ? crypto.randomUUID() : chatId, hostId, sessionId, strictPrivacy,
+          messages: snapshot, title: titleRef.current,
+          expectedUpdatedAt: copy ? undefined : savedUpdatedAtRef.current,
+        });
+        if (!mounted.current) return;
+        savedVersion.current = version;
+        isPersistedRef.current = true;
+        savedUpdatedAtRef.current = saved.updatedAt;
+        titleRef.current = saved.title;
+        if (copy) { conflictRef.current = false; setConflict(false); }
+        onPersisted(saved);
+      } catch (error) {
+        const reason = String(error);
+        if (reason.includes("chat_conflict:")) markConflict();
+        else if (!/vault_locked|history_disabled/.test(reason)) toast.error("Could not save chat. " + reason);
+      } finally {
+        pendingSaves.current--;
+        if (copy) setCopying(false);
+      }
+    });
+  }
   const [terminalUncertain, setTerminalUncertain] = useState(false);
   const [resettingTerminal, setResettingTerminal] = useState(false);
   useEffect(() => { setTerminalUncertain(false); }, [sessionId]);
@@ -246,12 +330,51 @@ export function HomaiChat({
     }
   }
 
+  async function copyChat() {
+    try {
+      await writeClipboardText(chatMarkdown(messages));
+      toast.success("Chat copied as Markdown");
+    } catch {
+      toast.error("Could not copy chat to clipboard.");
+    }
+  }
+
   const waitingForInput = messages.some(message =>
     message.actions?.some(action => action.status === "waitingForInput"),
   );
   const [draft, setDraft] = useState<ChatDraft>({ text: "", revision: 0 });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  useHistoryEvents(async event => {
+    if (!isPersistedRef.current || !historyStatus.unlocked) return;
+    if (event.reason === "clear" || (event.reason === "delete" && event.id === chatId)) {
+      markConflict();
+      return;
+    }
+    const rename = event.reason === "rename" && event.id === chatId;
+    if (!rename && event.reason !== "sync") return;
+    const idle = !busy && !requestRef.current && !pendingSaves.current && !conflictRef.current;
+    if (!idle && !rename) return;
+    const token = ++revision.current;
+    try {
+      const chat = await getHomaiChat(chatId);
+      if (token !== revision.current || !statusRef.current.unlocked) return;
+      if (!chat) return markConflict();
+      if (chat.updatedAt === savedUpdatedAtRef.current) return;
+      titleRef.current = chat.title;
+      onTitle(chat.title);
+      if (rename) {
+        savedUpdatedAtRef.current = chat.updatedAt;
+        return;
+      }
+      if (!idle || requestRef.current || pendingSaves.current || conflictRef.current) return;
+      if (localVersion.current !== savedVersion.current) return markConflict();
+      savedUpdatedAtRef.current = chat.updatedAt;
+      setMessages(() => restoreMessages(chat.messages));
+    } catch (err) {
+      if (token === revision.current && !String(err).includes("vault_locked")) toast.error(String(err));
+    }
+  }, () => { revision.current++; });
   useEffect(() => {
     if (!active || !followLatest.current || approval) return;
     if (transcript.current) {
@@ -261,11 +384,14 @@ export function HomaiChat({
   }, [active, messages, selection, approval]);
 
   async function send(retryText?: string) {
+    if (readOnly || copying) return;
     const isRetry = typeof retryText === "string";
+    const effectiveModel = chatModel(providerConfig, provider, model);
     const textToSend = isRetry ? retryText : draft.text;
     if (!textToSend.trim() || busy || requestRef.current || !eventsReady || !providerReady) return;
     followLatest.current = true;
     const requestId = crypto.randomUUID();
+    revision.current++;
     requestRef.current = requestId;
     cancelledRequestRef.current = undefined;
     hadProgressRef.current = false;
@@ -279,7 +405,10 @@ export function HomaiChat({
     if (!isRetry) setDraft(submitChatDraft(draft));
     const history = chatHistory(messages);
     const snippetRequested = requestsSnippet(displayDraft);
-    if (!history.length) onTitle(displayDraft.trim().slice(0, 36));
+    if (!history.length && !isPersistedRef.current) {
+      titleRef.current = displayDraft.trim().slice(0, 36);
+      onTitle(titleRef.current);
+    }
     setMessages(items => [
       ...items,
       {
@@ -288,7 +417,7 @@ export function HomaiChat({
         displayContent: displayDraft,
         selectionAttachment: boundSelection ? { label, content: boundSelection } : undefined,
       },
-      { role: "assistant", content: "", requestId, snippetRequested, pending: true, rounds: [], actions: [] },
+      { role: "assistant", content: "", requestId, provider, model: effectiveModel || undefined, snippetRequested, pending: true, rounds: [], actions: [] },
     ]);
     try {
       // Sending a request binds its actions to the selected terminal and mode.
@@ -305,8 +434,9 @@ export function HomaiChat({
         context,
         provider,
         disabledSkills,
-        chatModel(providerConfig, provider, model) || undefined,
+        effectiveModel || undefined,
         {
+          reasoningEffort: model === effectiveModel ? reasoningEffort : undefined,
           shareLiveTerminal,
           strictPrivacy,
           selection: boundSelection,
@@ -318,6 +448,8 @@ export function HomaiChat({
       });
       flushPendingUpdates();
       setMessages(items => items.map(item => item.requestId === requestId ? finishResponse(item, content) : item));
+      localVersion.current++;
+      queueSave();
       setTerminalUncertain(false);
       if (boundSelection) onClearSelection();
     } catch (err) {
@@ -336,6 +468,8 @@ export function HomaiChat({
         if (originalDraft) setDraft(current => restoreFailedChatDraft(current, originalDraft));
       } else {
         setMessages(items => items.map(item => item.requestId === requestId ? finishResponse(item, undefined, messageText) : item));
+        localVersion.current++;
+        if (hadProgressRef.current) queueSave();
       }
     } finally {
       if (cancelledRequestRef.current === requestId) cancelledRequestRef.current = undefined;
@@ -354,7 +488,17 @@ export function HomaiChat({
 
   return (
     <section aria-label="Chat with Homai" className="flex h-full min-h-0 min-w-0 flex-col overflow-x-hidden">
-      <HomaiContextHeader
+      {historyLoaded && !historyStatus.unlocked && <p className="bg-muted/50 px-3 py-2 text-xs text-muted-foreground">Temporary chat · Unlock vault to save.</p>}
+      {readOnly && <div className="border-b border-border bg-muted/50 px-3 py-2 text-xs">
+        Read-only chat from <bdi>{sourceHostLabel}</bdi>
+        <button className="ml-2 font-medium text-primary underline" onClick={() => onContinueInNewChat(savedMessages(messages), title)}>Continue in new chat</button>
+      </div>}
+      {conflict && <div role="alert" className="border-b border-border bg-accent px-3 py-2 text-xs">
+        This chat changed or was deleted elsewhere. Your messages are still here.
+        {!readOnly && <button className="ml-2 font-medium text-primary underline disabled:opacity-50" disabled={busy || copying || !historyStatus.enabled || !historyStatus.unlocked} onClick={() => queueSave(true)}>Save as copy</button>}
+      </div>}
+      {!readOnly && <HomaiContextHeader
+        onCopyChat={messages.length ? copyChat : undefined}
         label={label}
         sessionId={sessionId}
         busy={busy}
@@ -364,7 +508,7 @@ export function HomaiChat({
         onStrictPrivacy={setStrictPrivacy}
         disabledSkills={disabledSkills}
         onDisabledSkills={setDisabledSkills}
-      />
+      />}
 
       <div
         ref={transcript}
@@ -380,7 +524,7 @@ export function HomaiChat({
           }
         }}
       >
-        {!messages.length && (
+        {!readOnly && !messages.length && (
           <div className="flex min-h-56 flex-col items-center justify-center px-3 py-8 text-center">
             <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-2xl border border-[var(--color-brand-yellow)]/25 bg-[var(--color-brand-yellow)]/10 text-[var(--color-brand-yellow)]">
               <HomaiIcon className="h-5 w-5" />
@@ -494,7 +638,7 @@ export function HomaiChat({
               {message.interrupted && (
                 <div role="alert" className="mt-2 flex items-start justify-between gap-2 text-xs text-destructive">
                   <p className="select-text whitespace-pre-wrap">{message.error || "Response interrupted."}</p>
-                  {!busy && index === messages.length - 1 && index > 0 && messages[index - 1]?.role === "user" && (
+                  {!readOnly && !busy && !copying && index === messages.length - 1 && index > 0 && messages[index - 1]?.role === "user" && (
                     <button
                       type="button"
                       className="shrink-0 rounded-md border border-border px-2 py-0.5 text-foreground hover:bg-accent"
@@ -531,7 +675,7 @@ export function HomaiChat({
         )}
       </div>
 
-      <HomaiComposer
+      {!readOnly && <HomaiComposer
         promptInputId={promptInputId}
         promptInputRef={promptInput}
         draftText={draft.text}
@@ -544,7 +688,7 @@ export function HomaiChat({
           }
         }}
         busy={busy}
-        eventsReady={eventsReady}
+        eventsReady={eventsReady && !copying}
         providerReady={providerReady}
         providersLoading={providersLoading}
         providersError={providersError}
@@ -555,6 +699,7 @@ export function HomaiChat({
           setProvider(value);
         }}
         model={model}
+        reasoningEffort={reasoningEffort}
         onModel={setModel}
         mode={mode}
         onMode={setMode}
@@ -579,7 +724,7 @@ export function HomaiChat({
         waitingForInput={waitingForInput}
         error={error}
         onDismissError={() => setError("")}
-      />
+      />}
     </section>
   );
 }
