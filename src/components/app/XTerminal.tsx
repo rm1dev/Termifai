@@ -21,7 +21,14 @@ import { readClipboardText } from "@/lib/api/clipboard";
 import { writeOnlyOsc52ClipboardProvider } from "@/lib/osc52-clipboard";
 import { open as openExternalUrl } from "@tauri-apps/plugin-shell";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { quotePathForShell } from "@/lib/shell-quote";
+import { posixShellQuote, quotePathForShell } from "@/lib/shell-quote";
+import {
+  extractRemotePathFromPromptLines,
+  extractRemotePathFromTitle,
+  parseOsc7Path,
+  type TerminalCwdHint,
+} from "@/lib/terminal-cwd";
+import { toast } from "sonner";
 import { listSnippets } from "@/lib/api/snippets";
 import { listHosts } from "@/lib/api/hosts";
 import { listSshKeys } from "@/lib/api/ssh-keys";
@@ -117,6 +124,11 @@ interface Props {
    */
   transparentBackground?: boolean;
   owner: "main" | "quick-terminal";
+  navigateRequest?: { path: string; seq: number };
+  initialPostConnectCd?: string;
+  onCwdHintChange?: (hint: TerminalCwdHint) => void;
+  cwdReaderRef?: React.MutableRefObject<(() => TerminalCwdHint | null) | null>;
+  onOpenSftpHere?: (hint: TerminalCwdHint | null) => void;
 }
 
 type ConnectionStage = "connecting" | "handshaking" | "authenticating" | "shell";
@@ -251,7 +263,7 @@ function EnumDropdown({
   );
 }
 
-export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker, connectionLabel, connectionTitle, isBastion, isActive, isVisible, onClose, onSessionCreated, onAskHomai, focusRequest, suppressAutoFocus, transparentBackground, owner }: Props) {
+export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker, connectionLabel, connectionTitle, isBastion, isActive, isVisible, onClose, onSessionCreated, onAskHomai, focusRequest, suppressAutoFocus, transparentBackground, owner, navigateRequest, initialPostConnectCd, onCwdHintChange, cwdReaderRef, onOpenSftpHere }: Props) {
   const effectiveVisible = isVisible ?? isActive;
   const ref = useRef<HTMLDivElement>(null);
   const [isConnecting, setIsConnecting] = useState(Boolean(readyMarker && !sessionId));
@@ -334,7 +346,14 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   const appThemeRef = useRef<AppTheme>(loadAppTheme());
   // Cmd+K / Clear menu — created inside effect because it needs term and highlighter
   const clearTerminalRef = useRef<(() => void) | null>(null);
-  const contextMenuFocusRef = useRef<"terminal" | "homai">("terminal");
+  const contextMenuFocusRef = useRef<"terminal" | "homai" | "sftp">("terminal");
+  const cwdHintRef = useRef<TerminalCwdHint | null>(null);
+  const onCwdHintChangeRef = useRef(onCwdHintChange);
+  onCwdHintChangeRef.current = onCwdHintChange;
+  const initialPostConnectCdRef = useRef(initialPostConnectCd);
+  initialPostConnectCdRef.current = initialPostConnectCd;
+  const postConnectCdSentRef = useRef(false);
+  const lastNavSeqRef = useRef<number>(navigateRequest?.seq ?? 0);
   const isInitializedRef = useRef(false);
   const mountCountRef = useRef(0);
   const notifiedSessionRef = useRef<string | null>(sessionId ?? null);
@@ -885,6 +904,48 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   }, []);
 
   useEffect(() => {
+    if (!cwdReaderRef) return;
+    cwdReaderRef.current = () => {
+      if (cwdHintRef.current) return cwdHintRef.current;
+      const term = termRef.current;
+      if (!term || term.buffer.active.type === "alternate") return null;
+      const buf = term.buffer.active;
+      const endLine = buf.baseY + buf.cursorY;
+      const startLine = Math.max(0, endLine - 11);
+      const lines: string[] = [];
+      for (let y = startLine; y <= endLine; y += 1) {
+        const line = buf.getLine(y)?.translateToString(true);
+        if (line) lines.push(line);
+      }
+      const promptPath = extractRemotePathFromPromptLines(lines);
+      return promptPath ? { path: promptPath, authoritative: false } : null;
+    };
+    return () => {
+      cwdReaderRef.current = null;
+    };
+  }, [cwdReaderRef]);
+
+  useEffect(() => {
+    if (!navigateRequest || navigateRequest.seq === lastNavSeqRef.current) return;
+    lastNavSeqRef.current = navigateRequest.seq;
+    const term = termRef.current;
+    const sid = sessionRef.current;
+    if (!term || !sid || !initialConnectDoneRef.current) return;
+    if (term.buffer.active.type === "alternate" || !isAtLineStart(lineTrackerRef.current)) {
+      toast.info("Terminal is busy — return to an empty shell prompt before switching folders.");
+      refocusTerminal();
+      return;
+    }
+    const quoted = hostId ? posixShellQuote(navigateRequest.path) : quotePathForShell(navigateRequest.path);
+    const cmd = `cd ${quoted}\r`;
+    noteInjectedInput(cmd);
+    cwdHintRef.current = { path: navigateRequest.path, authoritative: true };
+    onCwdHintChangeRef.current?.(cwdHintRef.current);
+    writeToSession(sid, cmd).catch((err) => toast.error(String(err)));
+    refocusTerminal();
+  }, [navigateRequest, hostId, refocusTerminal]);
+
+  useEffect(() => {
     findOptionsRef.current = findOptions;
   }, [findOptions]);
   useEffect(() => {
@@ -1104,6 +1165,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
           const scale = isWindows ? window.devicePixelRatio || 1 : 1;
           const x = position.x / scale;
           const y = position.y / scale;
+          if (document.elementFromPoint(x, y)?.closest('[data-floating-panel="sftp"]')) return;
           const rect = el.getBoundingClientRect();
           if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return;
         } else if (!isActiveRef.current) {
@@ -1335,6 +1397,14 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
         return false;
       }
 
+      if (shortcuts["open-terminal-here"] && isShortcutMatch(event, shortcuts["open-terminal-here"])) {
+        return false;
+      }
+
+      if (shortcuts["open-sftp-here"] && isShortcutMatch(event, shortcuts["open-sftp-here"])) {
+        return false;
+      }
+
       if (shortcuts["open-snippets"] && isShortcutMatch(event, shortcuts["open-snippets"])) {
         if (event.type === "keydown") {
           event.preventDefault();
@@ -1552,7 +1622,41 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
         shortcutsRefLocal.current = loadShortcuts();
       }
     };
+    const onShortcutsChanged = (event: Event) => {
+      shortcutsRefLocal.current = (event as CustomEvent<ShortcutMap>).detail;
+    };
     window.addEventListener("storage", onShortcutStorageChanged);
+    window.addEventListener(shortcutsChangedEvent, onShortcutsChanged);
+    let unlistenShortcuts: UnlistenFn | null = null;
+    void subscribe<ShortcutMap>(shortcutsChangedEvent, (event) => {
+      shortcutsRefLocal.current = event.payload;
+    })
+      .then((unlisten) => {
+        if (destroyed) { unlisten(); return; }
+        unlistenShortcuts = unlisten;
+      })
+      .catch(() => {});
+
+    // Track remote shell CWD via OSC 7 (authoritative) and OSC 0/2 title changes (fallback).
+    const osc7Disp = term.parser.registerOscHandler(7, (data) => {
+      const parsed = parseOsc7Path(data);
+      if (parsed) {
+        const hint: TerminalCwdHint = { path: parsed, authoritative: true };
+        cwdHintRef.current = hint;
+        onCwdHintChangeRef.current?.(hint);
+      }
+      return true;
+    });
+    const titleDisp = term.onTitleChange((title) => {
+      if (term.buffer.active.type === "alternate") return;
+      if (cwdHintRef.current?.authoritative) return;
+      const parsed = extractRemotePathFromTitle(title);
+      if (parsed) {
+        const hint: TerminalCwdHint = { path: parsed, authoritative: false };
+        cwdHintRef.current = hint;
+        onCwdHintChangeRef.current?.(hint);
+      }
+    });
     // The terminal is constructed with the desired font, but on a cold start
     // the webfont usually isn't available yet, so xterm's first character
     // measurement happens against `ui-monospace`. Those metrics are cached and
@@ -1716,6 +1820,14 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
                 initialConnectDoneRef.current = true;
                 unlistenConnectionRef.current?.();
                 unlistenConnectionRef.current = null;
+                const postCd = initialPostConnectCdRef.current;
+                const readySid = sessionRef.current;
+                if (postCd && readySid && !postConnectCdSentRef.current) {
+                  postConnectCdSentRef.current = true;
+                  const cmd = `cd ${posixShellQuote(postCd)}\r`;
+                  noteInjectedInput(cmd);
+                  writeToSession(readySid, cmd).catch(() => {});
+                }
                 connectingDismissTimerRef.current = setTimeout(() => {
                   connectingDismissTimerRef.current = null;
                   setIsConnecting(false);
@@ -1898,7 +2010,11 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
         resultsDisp.dispose();
         highlighter.dispose();
         rtlOverlay.dispose();
+        osc7Disp.dispose();
+        titleDisp.dispose();
         resizeDisp.dispose();
+        window.removeEventListener(shortcutsChangedEvent, onShortcutsChanged);
+        unlistenShortcuts?.();
         isInitializedRef.current = false;
         return;
       }
@@ -1932,14 +2048,18 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       window.removeEventListener(semanticHighlightingChangedEvent, onHighlightingChanged);
       window.removeEventListener("storage", onStorageChanged);
       window.removeEventListener("storage", onShortcutStorageChanged);
+      window.removeEventListener(shortcutsChangedEvent, onShortcutsChanged);
       unlistenAppTheme?.();
       unlistenAppearance?.();
       unlistenHighlighting?.();
+      unlistenShortcuts?.();
       ro.disconnect();
       dataDisp.dispose();
       selectionDisp.dispose();
       scrollDisp.dispose();
       resultsDisp.dispose();
+      osc7Disp.dispose();
+      titleDisp.dispose();
       highlighter.dispose();
       rtlOverlay.dispose();
       resizeDisp.dispose();
@@ -2489,6 +2609,21 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
                 <span className="flex-1">Clear</span>
                 <MenuShortcut binding={shortcutsRefLocal.current["clear-terminal"]} />
               </ContextMenu.Item>
+              {hostId && onOpenSftpHere && (
+                <>
+                  <ContextMenu.Separator className="my-1 h-px bg-border" />
+                  <ContextMenu.Item
+                    className={menuItemCls}
+                    onSelect={() => {
+                      contextMenuFocusRef.current = "sftp";
+                      onOpenSftpHere(cwdReaderRef?.current?.() ?? cwdHintRef.current);
+                    }}
+                  >
+                    <span className="flex-1">Open SFTP Here</span>
+                    <MenuShortcut binding={shortcutsRefLocal.current["open-sftp-here"]} />
+                  </ContextMenu.Item>
+                </>
+              )}
             </ContextMenu.Content>
           </ContextMenu.Portal>
         </ContextMenu.Root>
