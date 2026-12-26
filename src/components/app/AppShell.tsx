@@ -11,7 +11,7 @@ import {
 } from "@/features/homai/panel-tabs";
 import { TabIcon } from "./TabIcon";
 import * as ContextMenu from "@radix-ui/react-context-menu";
-import { useState, useRef, useEffect, useCallback, forwardRef } from "react";
+import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, forwardRef } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { platform } from "@/lib/platform";
 import { posixShellQuote } from "@/lib/shell-quote";
@@ -48,6 +48,9 @@ import {
   ChevronRight,
   ListFilter,
   Search,
+  Columns2,
+  Rows2,
+  LayoutGrid,
 } from "lucide-react";
 import {
   DropdownMenu,
@@ -60,10 +63,41 @@ import type { AppTab, Host, HostGroup, SidebarKey, TabKind } from "./types";
 import {
   canDuplicateTab,
   canOpenTabDashboard,
+  getTabHostId,
   resolveDuplicateTabAction,
   resolveTabDashboardAction,
   resolveTabSettingsAction,
 } from "./tab-actions";
+import {
+  SPLIT_DIVIDER_SIZE,
+  canFitSplit,
+  canSplitTab,
+  collectLeafTabIds,
+  computeSplitLayout,
+  countLeaves,
+  createWorkspace,
+  detachTabToNewWorkspace,
+  findWorkspaceByTab,
+  getWorkspaceClosable,
+  getWorkspaceDisplayTitle,
+  getWorkspaceSplitSummary,
+  moveTabIntoWorkspace,
+  reconcileWorkspaces,
+  removeTabFromTree,
+  resolveDropZone,
+  splitLeafWithTab,
+  updateBranchRatio,
+  type DividerRect,
+  type DropZone,
+  type Workspace,
+} from "./split-layout";
+import {
+  SplitDivider,
+  SplitDropOverlay,
+  SplitPaneHeader,
+  TabDragGhost,
+  type SplitDragPreview,
+} from "./SplitWorkspaceOverlays";
 import { XTerminal } from "./XTerminal";
 import type { QuickTerminalEdge } from "@/lib/api/quick-terminal";
 import {
@@ -135,6 +169,53 @@ export function AppShell({
     { id: "t-vaults", kind: "vaults", title: "Hosts", closable: false },
     { id: "t-term", kind: "terminal", title: "Local Terminal", closable: true },
   ]);
+  const [rawWorkspaces, setRawWorkspaces] = useState<Workspace[]>(() => [
+    createWorkspace("t-vaults", "t-vaults"),
+    createWorkspace("t-term", "t-term"),
+  ]);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState("t-term");
+  const [activeTab, setActiveTab] = useState("t-term");
+  const [zoomedTabByWorkspace, setZoomedTabByWorkspace] = useState<Record<string, string | null>>({});
+  const [workspaceSize, setWorkspaceSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+  const [activeDividerId, setActiveDividerId] = useState<string | null>(null);
+  const [splitDragPreview, setSplitDragPreview] = useState<SplitDragPreview | null>(null);
+  const [dragGhost, setDragGhost] = useState<{
+    tab?: AppTab;
+    title: string;
+    x: number;
+    y: number;
+    hint?: string;
+    canFit?: boolean;
+    isGrid?: boolean;
+  } | null>(null);
+  const titleBarRef = useRef<HTMLDivElement | null>(null);
+  const canvasViewportRef = useRef<HTMLDivElement | null>(null);
+  const workspaces = useMemo(() => reconcileWorkspaces(rawWorkspaces, tabs), [rawWorkspaces, tabs]);
+  const tabsById = useMemo(() => new Map(tabs.map((t) => [t.id, t])), [tabs]);
+  const tabKindById = useMemo(() => new Map(tabs.map((t) => [t.id, t.kind])), [tabs]);
+  const activeWorkspace = useMemo(
+    () =>
+      workspaces.find((ws) => ws.id === activeWorkspaceId) ??
+      findWorkspaceByTab(workspaces, activeTab) ??
+      workspaces[0],
+    [workspaces, activeWorkspaceId, activeTab],
+  );
+  const activeWorkspaceLeafIds = useMemo(
+    () => new Set(activeWorkspace ? collectLeafTabIds(activeWorkspace.root) : []),
+    [activeWorkspace],
+  );
+  const activeWorkspacePaneCount = activeWorkspaceLeafIds.size;
+  const activeZoomedTabId =
+    activeWorkspace && activeWorkspacePaneCount > 1
+      ? zoomedTabByWorkspace[activeWorkspace.id] &&
+        activeWorkspaceLeafIds.has(zoomedTabByWorkspace[activeWorkspace.id]!)
+        ? zoomedTabByWorkspace[activeWorkspace.id]!
+        : null
+      : null;
+  const activeLayout = useMemo(() => {
+    if (!activeWorkspace || activeWorkspacePaneCount <= 1) return null;
+    return computeSplitLayout(activeWorkspace.root, workspaceSize, tabKindById);
+  }, [activeWorkspace, activeWorkspacePaneCount, workspaceSize, tabKindById]);
   const [homaiSelections, setHomaiSelections] = useState<Record<string, string>>({});
   const [homaiPanels, setHomaiPanels] = useState<HomaiTabPanels>({});
   const [terminalFocusRequest, setTerminalFocusRequest] = useState(0);
@@ -149,7 +230,6 @@ export function AppShell({
       setTerminalFocusRequest((value) => value + 1);
     }
   };
-  const [activeTab, setActiveTab] = useState("t-term");
   const [activeSidebar, setActiveSidebar] = useState<SidebarKey>("hosts");
   // Cached vault status; the Hosts view is gated by VaultGate until the vault
   // is unlocked, rather than prompting with a modal on app startup.
@@ -163,6 +243,109 @@ export function AppShell({
   const shortcutsRef = useRef<ShortcutMap>(shortcuts);
   const newTabRef = useRef<(kind: TabKind) => void>(null!);
   const duplicateTabRef = useRef<(tabId: string) => Promise<void>>(null!);
+  const splitPaneRef = useRef<(tabId: string, zone: DropZone) => Promise<void>>(null!);
+
+  const workspacesRef = useRef(workspaces);
+  const activeWorkspaceIdRef = useRef(activeWorkspaceId);
+  const workspaceSizeRef = useRef(workspaceSize);
+  const activeLayoutRef = useRef(activeLayout);
+  const tabKindByIdRef = useRef(tabKindById);
+  const activeZoomedTabIdRef = useRef(activeZoomedTabId);
+  const splitDragPreviewRef = useRef<SplitDragPreview | null>(splitDragPreview);
+  useEffect(() => {
+    workspacesRef.current = workspaces;
+    activeWorkspaceIdRef.current = activeWorkspaceId;
+    workspaceSizeRef.current = workspaceSize;
+    activeLayoutRef.current = activeLayout;
+    tabKindByIdRef.current = tabKindById;
+    activeZoomedTabIdRef.current = activeZoomedTabId;
+    splitDragPreviewRef.current = splitDragPreview;
+  });
+
+  // Track split canvas dimensions so layout rects and min-size checks stay exact.
+  useLayoutEffect(() => {
+    const el = canvasViewportRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const width = Math.floor(rect.width);
+      const height = Math.floor(rect.height);
+      if (width > 0 && height > 0) {
+        setWorkspaceSize((prev) =>
+          prev.width === width && prev.height === height ? prev : { width, height },
+        );
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const focusPane = useCallback((tabId: string) => {
+    const ws = findWorkspaceByTab(workspacesRef.current, tabId);
+    if (ws) {
+      setActiveWorkspaceId(ws.id);
+      if (ws.focusedTabId !== tabId) {
+        setRawWorkspaces((curr) =>
+          curr.map((item) => (item.id === ws.id ? { ...item, focusedTabId: tabId } : item)),
+        );
+      }
+    }
+    setActiveTab(tabId);
+  }, []);
+
+  const selectWorkspace = useCallback((workspaceId: string) => {
+    const ws = workspacesRef.current.find((item) => item.id === workspaceId);
+    if (!ws) return;
+    setActiveWorkspaceId(ws.id);
+    setActiveTab(ws.focusedTabId);
+  }, []);
+
+  const selectTabOrWorkspace = useCallback((tabId: string) => {
+    const ws = findWorkspaceByTab(workspacesRef.current, tabId);
+    if (ws) {
+      setActiveWorkspaceId(ws.id);
+      setRawWorkspaces((curr) =>
+        curr.map((item) => (item.id === ws.id ? { ...item, focusedTabId: tabId } : item)),
+      );
+    }
+    setActiveTab(tabId);
+  }, []);
+
+  const appendTab = useCallback(
+    (
+      newTabObj: AppTab,
+      options?: { splitTargetTabId?: string; splitZone?: DropZone },
+    ) => {
+      setTabs((curr) => [...curr, newTabObj]);
+      if (options?.splitTargetTabId && options?.splitZone) {
+        const targetTabId = options.splitTargetTabId;
+        const zone = options.splitZone;
+        setRawWorkspaces((curr) => {
+          const reconciled = reconcileWorkspaces(curr, tabsRef.current);
+          const ws = findWorkspaceByTab(reconciled, targetTabId);
+          if (!ws) return [...reconciled, createWorkspace(newTabObj.id, newTabObj.id)];
+          return reconciled.map((item) =>
+            item.id === ws.id
+              ? {
+                  ...item,
+                  root: splitLeafWithTab(item.root, targetTabId, newTabObj.id, zone),
+                  focusedTabId: newTabObj.id,
+                }
+              : item,
+          );
+        });
+        const ws = findWorkspaceByTab(workspacesRef.current, targetTabId);
+        if (ws) setActiveWorkspaceId(ws.id);
+      } else {
+        setRawWorkspaces((curr) => [...curr, createWorkspace(newTabObj.id, newTabObj.id)]);
+        setActiveWorkspaceId(newTabObj.id);
+      }
+      setActiveTab(newTabObj.id);
+    },
+    [],
+  );
 
   const newTab = (kind: TabKind) => {
     const suffix = Math.random().toString(36).slice(2, 6);
@@ -175,14 +358,12 @@ export function AppShell({
           : kind === "dashboard"
             ? "Dashboard"
             : "Hosts";
-    setTabs((t) => [...t, { id, kind, title, closable: true }]);
-    setActiveTab(id);
+    appendTab({ id, kind, title, closable: true });
   };
   const openFolderTab = (folderPath: string) => {
     const id = `t-terminal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const title = folderPath.split(/[/\\]/).filter(Boolean).pop() || folderPath;
-    setTabs((t) => [...t, { id, kind: "terminal", title, closable: true, cwd: folderPath }]);
-    setActiveTab(id);
+    appendTab({ id, kind: "terminal", title, closable: true, cwd: folderPath });
   };
 
   // Folders arriving from the macOS Finder extension ("Open in Termifai").
@@ -204,7 +385,10 @@ export function AppShell({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [variant]);
 
-  const openSshTerminal = async (host: Host) => {
+  const openSshTerminal = async (
+    host: Host,
+    options?: { splitTargetTabId?: string; splitZone?: DropZone },
+  ) => {
     const suffix = Math.random().toString(36).slice(2, 6);
     const id = `t-ssh-${host.id}-${Date.now()}-${suffix}`;
     const readyMarker = `__TERMIFAI_CONNECTED_${Date.now()}_${suffix}__`;
@@ -213,26 +397,23 @@ export function AppShell({
       try {
         const prepared = await prepareBastionSshLaunch(host.id, readyMarker);
         const baseTitle = prepared.connectionTitle || host.name || host.hostname;
-        setTabs((currentTabs) => {
-          const existingCount = currentTabs.filter((t) => t.hostId === host.id).length;
-          const title = existingCount > 0 ? `${baseTitle} (${existingCount + 1})` : baseTitle;
-          return [
-            ...currentTabs,
-            {
-              id,
-              kind: "terminal",
-              title,
-              closable: true,
-              initialCommand: prepared.command,
-              readyMarker,
-              connectionLabel: prepared.connectionLabel,
-              connectionTitle: baseTitle,
-              hostId: host.id,
-              isBastion: true,
-            },
-          ];
-        });
-        setActiveTab(id);
+        const existingCount = tabsRef.current.filter((t) => t.hostId === host.id).length;
+        const title = existingCount > 0 ? `${baseTitle} (${existingCount + 1})` : baseTitle;
+        appendTab(
+          {
+            id,
+            kind: "terminal",
+            title,
+            closable: true,
+            initialCommand: prepared.command,
+            readyMarker,
+            connectionLabel: prepared.connectionLabel,
+            connectionTitle: baseTitle,
+            hostId: host.id,
+            isBastion: true,
+          },
+          options,
+        );
       } catch (err) {
         toast.error("SSH connection failed", { description: String(err) });
       }
@@ -322,46 +503,37 @@ export function AppShell({
 
     // Count existing tabs for this host to generate a numbered title
     const baseTitle = host.name || host.hostname;
-    setTabs((currentTabs) => {
-      const existingCount = currentTabs.filter((t) => t.hostId === host.id).length;
-      const title = existingCount > 0 ? `${baseTitle} (${existingCount + 1})` : baseTitle;
-      return [
-        ...currentTabs,
-        {
-          id,
-          kind: "terminal",
-          title,
-          closable: true,
-          initialCommand: command,
-          readyMarker,
-          connectionLabel: `${host.user}@${host.hostname}:${host.port}`,
-          connectionTitle: host.name || host.hostname,
-          hostId: host.id,
-        },
-      ];
-    });
-    setActiveTab(id);
+    const existingCount = tabsRef.current.filter((t) => t.hostId === host.id).length;
+    const title = existingCount > 0 ? `${baseTitle} (${existingCount + 1})` : baseTitle;
+    appendTab(
+      {
+        id,
+        kind: "terminal",
+        title,
+        closable: true,
+        initialCommand: command,
+        readyMarker,
+        connectionLabel: `${host.user}@${host.hostname}:${host.port}`,
+        connectionTitle: host.name || host.hostname,
+        hostId: host.id,
+      },
+      options,
+    );
   };
 
   const openSftpSession = (host?: Host) => {
     const suffix = Math.random().toString(36).slice(2, 6);
     const id = host ? `t-sftp-${host.id}-${Date.now()}-${suffix}` : `t-sftp-${Date.now()}-${suffix}`;
     const baseTitle = host ? (host.name || host.hostname) : "SFTP";
-    setTabs((currentTabs) => {
-      const existingCount = host ? currentTabs.filter((t) => t.sftpHostId === host.id).length : 0;
-      const title = existingCount > 0 ? `${baseTitle} (${existingCount + 1})` : baseTitle;
-      return [
-        ...currentTabs,
-        {
-          id,
-          kind: "sftp" as const,
-          title,
-          closable: true,
-          sftpHostId: host?.id,
-        },
-      ];
+    const existingCount = host ? tabsRef.current.filter((t) => t.sftpHostId === host.id).length : 0;
+    const title = existingCount > 0 ? `${baseTitle} (${existingCount + 1})` : baseTitle;
+    appendTab({
+      id,
+      kind: "sftp" as const,
+      title,
+      closable: true,
+      sftpHostId: host?.id,
     });
-    setActiveTab(id);
   };
 
   const openHostDashboardTab = (host: Host) => {
@@ -369,8 +541,12 @@ export function AppShell({
     if (result.tabs !== tabsRef.current) {
       tabsRef.current = result.tabs;
       setTabs(result.tabs);
+      setRawWorkspaces((curr) => [...curr, createWorkspace(result.activeTabId, result.activeTabId)]);
+      setActiveWorkspaceId(result.activeTabId);
+      setActiveTab(result.activeTabId);
+    } else {
+      selectTabOrWorkspace(result.activeTabId);
     }
-    setActiveTab(result.activeTabId);
   };
 
   const duplicateTab = async (tabId: string) => {
@@ -426,7 +602,7 @@ export function AppShell({
       case "none":
         return;
       case "overview-dashboard":
-        setActiveTab("t-vaults");
+        selectTabOrWorkspace("t-vaults");
         setActiveSidebar("dashboard");
         return;
       case "host-dashboard":
@@ -499,8 +675,10 @@ export function AppShell({
     const tgt = curr.find((t) => t.id === id);
     if (tgt && !tgt.closable) return;
 
-    const next = curr.filter((t) => t.id !== id);
-    setTabs(next);
+    const currentWorkspaces = workspacesRef.current;
+    const ownerWs = findWorkspaceByTab(currentWorkspaces, id);
+    const nextTabs = curr.filter((t) => t.id !== id);
+    setTabs(nextTabs);
     setHomaiSelections((prev) => {
       if (!(id in prev)) return prev;
       const updated = { ...prev };
@@ -509,28 +687,461 @@ export function AppShell({
     });
     setHomaiPanels((prev) => removeHomaiTab(prev, id));
 
-    if (id === activeTabRef.current && next.length) {
+    if (ownerWs) {
+      const remainingRoot = removeTabFromTree(ownerWs.root, id);
+      if (remainingRoot) {
+        const remainingIds = collectLeafTabIds(remainingRoot);
+        const nextFocus = remainingIds.includes(ownerWs.focusedTabId) && ownerWs.focusedTabId !== id
+          ? ownerWs.focusedTabId
+          : remainingIds[remainingIds.length - 1];
+        setRawWorkspaces((prev) =>
+          reconcileWorkspaces(prev, nextTabs).map((ws) =>
+            ws.id === ownerWs.id
+              ? {
+                  ...ws,
+                  root: remainingRoot,
+                  focusedTabId: nextFocus,
+                  title: remainingIds.length === 1 ? undefined : ws.title,
+                }
+              : ws,
+          ),
+        );
+        setZoomedTabByWorkspace((prev) =>
+          prev[ownerWs.id] === id || remainingIds.length <= 1
+            ? { ...prev, [ownerWs.id]: null }
+            : prev,
+        );
+        if (id === activeTabRef.current) {
+          setActiveWorkspaceId(ownerWs.id);
+          setActiveTab(nextFocus);
+        }
+        return;
+      }
+
+      const ownerIdx = currentWorkspaces.findIndex((ws) => ws.id === ownerWs.id);
+      const nextWorkspaces = currentWorkspaces.filter((ws) => ws.id !== ownerWs.id);
+      setRawWorkspaces(nextWorkspaces);
+      setZoomedTabByWorkspace((prev) => {
+        if (!(ownerWs.id in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[ownerWs.id];
+        return copy;
+      });
+      if (ownerWs.id === activeWorkspaceIdRef.current && nextWorkspaces.length > 0) {
+        const fallback = nextWorkspaces[ownerIdx - 1] ?? nextWorkspaces[nextWorkspaces.length - 1];
+        setActiveWorkspaceId(fallback.id);
+        setActiveTab(fallback.focusedTabId);
+      }
+      return;
+    }
+
+    if (id === activeTabRef.current && nextTabs.length) {
       const closedIndex = curr.findIndex((t) => t.id === id);
-      const newActive = next[closedIndex - 1] ?? next[next.length - 1];
+      const newActive = nextTabs[closedIndex - 1] ?? nextTabs[nextTabs.length - 1];
       setActiveTab(newActive.id);
     }
   };
 
-  const renameTab = (id: string, title: string) => {
-    setTabs((curr) => curr.map((t) => (t.id === id ? { ...t, title } : t)));
+  const closeWorkspace = (workspaceId: string) => {
+    const currentWorkspaces = workspacesRef.current;
+    const ws = currentWorkspaces.find((item) => item.id === workspaceId);
+    if (!ws) return;
+    const leafIds = collectLeafTabIds(ws.root);
+    const closableIds = new Set(
+      leafIds.filter((id) => tabsRef.current.find((t) => t.id === id)?.closable),
+    );
+    if (closableIds.size === 0) return;
+
+    const nextTabs = tabsRef.current.filter((t) => !closableIds.has(t.id));
+    setTabs(nextTabs);
+    setHomaiSelections((prev) => {
+      let changed = false;
+      const updated = { ...prev };
+      for (const id of closableIds) {
+        if (id in updated) {
+          delete updated[id];
+          changed = true;
+        }
+      }
+      return changed ? updated : prev;
+    });
+    setHomaiPanels((prev) => {
+      let next = prev;
+      for (const id of closableIds) next = removeHomaiTab(next, id);
+      return next;
+    });
+    const nextWorkspaces = reconcileWorkspaces(
+      currentWorkspaces.filter((item) => item.id !== workspaceId || closableIds.size < leafIds.length),
+      nextTabs,
+    );
+    setRawWorkspaces(nextWorkspaces);
+    setZoomedTabByWorkspace((prev) => {
+      if (!(workspaceId in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[workspaceId];
+      return copy;
+    });
+    if (workspaceId === activeWorkspaceIdRef.current && nextWorkspaces.length > 0) {
+      const closedIdx = currentWorkspaces.findIndex((item) => item.id === workspaceId);
+      const fallback = nextWorkspaces[closedIdx - 1] ?? nextWorkspaces[nextWorkspaces.length - 1];
+      setActiveWorkspaceId(fallback.id);
+      setActiveTab(fallback.focusedTabId);
+    }
   };
 
-  const reorderTab = (fromId: string, toId: string) => {
-    setTabs((curr) => {
-      const from = curr.findIndex((t) => t.id === fromId);
-      const to = curr.findIndex((t) => t.id === toId);
+  const splitPane = async (targetTabId: string, zone: DropZone) => {
+    const targetTab = tabsRef.current.find((t) => t.id === targetTabId);
+    if (!canSplitTab(targetTab) || !targetTab) return;
+
+    const ws = findWorkspaceByTab(workspacesRef.current, targetTabId);
+    if (!ws) return;
+
+    // Ensure the target workspace is visible and has a fresh size measurement.
+    const measured = canvasViewportRef.current?.getBoundingClientRect();
+    const bounds =
+      measured && measured.width > 0 && measured.height > 0
+        ? { width: Math.floor(measured.width), height: Math.floor(measured.height) }
+        : workspaceSizeRef.current;
+
+    const fit = canFitSplit(
+      ws.root,
+      targetTabId,
+      "terminal",
+      zone,
+      bounds,
+      tabKindByIdRef.current,
+    );
+    if (!fit.ok) {
+      toast.warning("Not enough space to split", {
+        description: `Minimum workspace size required: ${fit.requiredWidth}×${fit.requiredHeight}px.`,
+      });
+      return;
+    }
+
+    // Clear zoom so the newly split pane is immediately visible side-by-side.
+    setZoomedTabByWorkspace((prev) =>
+      prev[ws.id] ? { ...prev, [ws.id]: null } : prev,
+    );
+
+    const hostId = getTabHostId(targetTab);
+    if (hostId) {
+      try {
+        const { hosts } = await listHosts();
+        const host = hosts.find((h) => h.id === hostId);
+        if (host) {
+          await openSshTerminal(host, { splitTargetTabId: targetTabId, splitZone: zone });
+          return;
+        }
+      } catch {
+        /* Fallback to local terminal below. */
+      }
+    }
+
+    const suffix = Math.random().toString(36).slice(2, 6);
+    const id = `t-terminal-${Date.now()}-${suffix}`;
+    const title = targetTab.cwd
+      ? targetTab.cwd.split(/[/\\]/).filter(Boolean).pop() || targetTab.cwd
+      : "Local Terminal";
+    appendTab(
+      { id, kind: "terminal", title, closable: true, cwd: targetTab.cwd },
+      { splitTargetTabId: targetTabId, splitZone: zone },
+    );
+  };
+
+  const detachPaneToTab = useCallback((tabId: string) => {
+    const result = detachTabToNewWorkspace(workspacesRef.current, tabId);
+    if (!result.newWorkspaceId) return;
+    setRawWorkspaces(result.workspaces);
+    setActiveWorkspaceId(result.newWorkspaceId);
+    setActiveTab(tabId);
+    setZoomedTabByWorkspace((prev) => {
+      const ws = findWorkspaceByTab(workspacesRef.current, tabId);
+      if (!ws || !prev[ws.id]) return prev;
+      return { ...prev, [ws.id]: null };
+    });
+  }, []);
+
+  const toggleZoomPane = useCallback((tabId: string) => {
+    const ws = findWorkspaceByTab(workspacesRef.current, tabId);
+    if (!ws || countLeaves(ws.root) <= 1) return;
+    setZoomedTabByWorkspace((prev) => ({
+      ...prev,
+      [ws.id]: prev[ws.id] === tabId ? null : tabId,
+    }));
+    focusPane(tabId);
+  }, [focusPane]);
+
+  const renameWorkspaceOrTab = (workspaceId: string, title: string) => {
+    const ws = workspacesRef.current.find((item) => item.id === workspaceId);
+    if (!ws) return;
+    const leafIds = collectLeafTabIds(ws.root);
+    if (leafIds.length === 1) {
+      setTabs((curr) => curr.map((t) => (t.id === leafIds[0] ? { ...t, title } : t)));
+    } else {
+      setRawWorkspaces((curr) =>
+        curr.map((item) => (item.id === workspaceId ? { ...item, title } : item)),
+      );
+    }
+  };
+
+  const reorderWorkspace = (fromWsId: string, toWsId: string) => {
+    setRawWorkspaces((curr) => {
+      const reconciled = reconcileWorkspaces(curr, tabsRef.current);
+      const from = reconciled.findIndex((ws) => ws.id === fromWsId);
+      const to = reconciled.findIndex((ws) => ws.id === toWsId);
       if (from === -1 || to === -1 || from === to) return curr;
-      if (!curr[from].closable) return curr;
-      const pinnedCount = curr.filter((t) => !t.closable).length;
+      const fromClosable = getWorkspaceClosable(reconciled[from], new Map(tabsRef.current.map((t) => [t.id, t])));
+      if (!fromClosable) return curr;
+      const pinnedCount = reconciled.filter((ws) => !getWorkspaceClosable(ws, new Map(tabsRef.current.map((t) => [t.id, t])))).length;
       if (to < pinnedCount) return curr;
-      return arrayMove(curr, from, to);
+      return arrayMove(reconciled, from, to);
     });
   };
+
+  const computeSplitPreviewAt = useCallback(
+    (sourceTabId: string, clientX: number, clientY: number): SplitDragPreview | null => {
+      const ws = workspacesRef.current.find((item) => item.id === activeWorkspaceIdRef.current);
+      const viewport = canvasViewportRef.current;
+      const sourceTab = tabsRef.current.find((t) => t.id === sourceTabId);
+      if (!ws || !viewport || !sourceTab || !canSplitTab(sourceTab)) return null;
+
+      // Don't allow dropping onto the pinned Hosts workspace.
+      const wsLeafIds = collectLeafTabIds(ws.root);
+      if (wsLeafIds.length === 1) {
+        const onlyTab = tabsRef.current.find((t) => t.id === wsLeafIds[0]);
+        if (!canSplitTab(onlyTab)) return null;
+      }
+
+      const vpRect = viewport.getBoundingClientRect();
+      if (
+        clientX < vpRect.left ||
+        clientX > vpRect.right ||
+        clientY < vpRect.top ||
+        clientY > vpRect.bottom
+      ) {
+        return null;
+      }
+
+      const relX = clientX - vpRect.left + viewport.scrollLeft;
+      const relY = clientY - vpRect.top + viewport.scrollTop;
+
+      const layout = activeLayoutRef.current;
+      let targetTabId: string | null = null;
+      let targetRect: { leafId: string; tabId: string; x: number; y: number; width: number; height: number; minWidth: number; minHeight: number } | null = null;
+
+      if (layout && !activeZoomedTabIdRef.current) {
+        for (const rect of layout.paneRects.values()) {
+          if (
+            relX >= rect.x &&
+            relX <= rect.x + rect.width &&
+            relY >= rect.y &&
+            relY <= rect.y + rect.height
+          ) {
+            targetTabId = rect.tabId;
+            targetRect = rect;
+            break;
+          }
+        }
+      } else {
+        const singleId = activeZoomedTabIdRef.current ?? ws.focusedTabId ?? wsLeafIds[0];
+        if (!singleId) return null;
+        targetTabId = singleId;
+        targetRect = {
+          leafId: `leaf-${singleId}`,
+          tabId: singleId,
+          x: 0,
+          y: 0,
+          width: Math.floor(vpRect.width),
+          height: Math.floor(vpRect.height),
+          minWidth: 0,
+          minHeight: 0,
+        };
+      }
+
+      if (!targetTabId || !targetRect || targetTabId === sourceTabId) return null;
+
+      const zone = resolveDropZone(
+        {
+          left: targetRect.x,
+          top: targetRect.y,
+          width: targetRect.width,
+          height: targetRect.height,
+        },
+        relX,
+        relY,
+      );
+
+      const bounds = { width: Math.floor(vpRect.width), height: Math.floor(vpRect.height) };
+      const fit = canFitSplit(
+        ws.root,
+        targetTabId,
+        sourceTab.kind,
+        zone,
+        bounds,
+        tabKindByIdRef.current,
+        sourceTabId,
+      );
+
+      return {
+        sourceTabId,
+        targetTabId,
+        targetWorkspaceId: ws.id,
+        zone,
+        targetRect,
+        canFit: fit.ok,
+        requiredWidth: fit.requiredWidth,
+        requiredHeight: fit.requiredHeight,
+      };
+    },
+    [],
+  );
+
+  const commitSplitDrop = useCallback((preview: SplitDragPreview) => {
+    if (!preview.canFit) {
+      toast.warning("Not enough space to split", {
+        description: `Minimum workspace size required: ${preview.requiredWidth}×${preview.requiredHeight}px.`,
+      });
+      return;
+    }
+    setRawWorkspaces((curr) =>
+      moveTabIntoWorkspace(
+        reconcileWorkspaces(curr, tabsRef.current),
+        preview.sourceTabId,
+        preview.targetWorkspaceId,
+        preview.targetTabId,
+        preview.zone,
+      ),
+    );
+    setZoomedTabByWorkspace((prev) =>
+      prev[preview.targetWorkspaceId] ? { ...prev, [preview.targetWorkspaceId]: null } : prev,
+    );
+    setActiveWorkspaceId(preview.targetWorkspaceId);
+    setActiveTab(preview.sourceTabId);
+  }, []);
+
+  const handleDividerPointerDown = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>, divider: DividerRect) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const wsId = activeWorkspaceIdRef.current;
+      const isHorizontal = divider.direction === "horizontal";
+      const startPos = isHorizontal ? event.clientX : event.clientY;
+      const available = Math.max(1, divider.containerSize - SPLIT_DIVIDER_SIZE);
+      const startFirst = divider.firstSize;
+      const minFirst = divider.firstMin;
+      const maxFirst = Math.max(minFirst, available - divider.secondMin);
+
+      setActiveDividerId(divider.branchId);
+      document.body.style.cursor = isHorizontal ? "col-resize" : "row-resize";
+      document.body.style.userSelect = "none";
+
+      const onMove = (mv: PointerEvent) => {
+        const delta = (isHorizontal ? mv.clientX : mv.clientY) - startPos;
+        const clampedFirst = Math.min(maxFirst, Math.max(minFirst, startFirst + delta));
+        const nextRatio = clampedFirst / available;
+        setRawWorkspaces((curr) =>
+          curr.map((ws) =>
+            ws.id === wsId
+              ? { ...ws, root: updateBranchRatio(ws.root, divider.branchId, nextRatio) }
+              : ws,
+          ),
+        );
+      };
+
+      const onUp = () => {
+        setActiveDividerId(null);
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    },
+    [],
+  );
+
+  const startPaneHeaderDrag = useCallback(
+    (tabId: string, event: React.PointerEvent<HTMLDivElement>) => {
+      const startX = event.clientX;
+      const startY = event.clientY;
+      let dragging = false;
+
+      const cleanup = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("keydown", onKeyDown);
+        setSplitDragPreview(null);
+        setDragGhost(null);
+        document.body.style.cursor = "";
+      };
+
+      const onKeyDown = (ke: KeyboardEvent) => {
+        if (ke.key === "Escape") {
+          cleanup();
+        }
+      };
+
+      const onMove = (mv: PointerEvent) => {
+        if (!dragging) {
+          const dist = Math.hypot(mv.clientX - startX, mv.clientY - startY);
+          if (dist < 6) return;
+          dragging = true;
+          document.body.style.cursor = "grabbing";
+        }
+
+        const tab = tabsRef.current.find((t) => t.id === tabId);
+        const titleBarBottom = titleBarRef.current?.getBoundingClientRect().bottom ?? 44;
+
+        if (mv.clientY <= titleBarBottom) {
+          setSplitDragPreview(null);
+          setDragGhost({
+            tab,
+            title: tab?.title ?? "Pane",
+            x: mv.clientX,
+            y: mv.clientY,
+            hint: "Detach to tab",
+            canFit: true,
+          });
+          return;
+        }
+
+        const preview = computeSplitPreviewAt(tabId, mv.clientX, mv.clientY);
+        setSplitDragPreview(preview);
+        setDragGhost({
+          tab,
+          title: tab?.title ?? "Pane",
+          x: mv.clientX,
+          y: mv.clientY,
+          hint: preview
+            ? preview.canFit
+              ? `Split ${preview.zone}`
+              : "Too small"
+            : undefined,
+          canFit: preview ? preview.canFit : true,
+        });
+      };
+
+      const onUp = (up: PointerEvent) => {
+        const preview = splitDragPreviewRef.current;
+        const titleBarBottom = titleBarRef.current?.getBoundingClientRect().bottom ?? 44;
+        const wasDragging = dragging;
+        cleanup();
+        if (!wasDragging) return;
+        if (up.clientY <= titleBarBottom) {
+          detachPaneToTab(tabId);
+        } else if (preview) {
+          commitSplitDrop(preview);
+        }
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("keydown", onKeyDown);
+    },
+    [commitSplitDrop, computeSplitPreviewAt, detachPaneToTab],
+  );
 
   const updateTabSession = (tabId: string, sessionId: string) => {
     setTabs((curr) =>
@@ -605,6 +1216,7 @@ export function AppShell({
   useEffect(() => {
     newTabRef.current = newTab;
     duplicateTabRef.current = duplicateTab;
+    splitPaneRef.current = splitPane;
   });
 
   const activeTabRef = useRef(activeTab);
@@ -648,19 +1260,31 @@ export function AppShell({
         if (!event.repeat) {
           void duplicateTabRef.current(activeTabRef.current);
         }
+      } else if (isShortcutMatch(event, shortcuts["split-horizontal"])) {
+        event.preventDefault();
+        if (!event.repeat) {
+          void splitPaneRef.current(activeTabRef.current, "right");
+        }
+      } else if (isShortcutMatch(event, shortcuts["split-vertical"])) {
+        event.preventDefault();
+        if (!event.repeat) {
+          void splitPaneRef.current(activeTabRef.current, "bottom");
+        }
       } else if (isShortcutMatch(event, shortcuts["close-tab"])) {
         event.preventDefault();
         closeTab(activeTabRef.current);
       } else if (isShortcutMatch(event, shortcuts["next-tab"])) {
         event.preventDefault();
-        const index = tabsRef.current.findIndex((item) => item.id === activeTabRef.current);
-        const next = tabsRef.current[(index + 1) % tabsRef.current.length];
-        if (next) setActiveTab(next.id);
+        const wsList = workspacesRef.current;
+        const index = wsList.findIndex((item) => item.id === activeWorkspaceIdRef.current);
+        const next = wsList[(index + 1) % wsList.length];
+        if (next) selectWorkspace(next.id);
       } else if (isShortcutMatch(event, shortcuts["previous-tab"])) {
         event.preventDefault();
-        const index = tabsRef.current.findIndex((item) => item.id === activeTabRef.current);
-        const previous = tabsRef.current[(index - 1 + tabsRef.current.length) % tabsRef.current.length];
-        if (previous) setActiveTab(previous.id);
+        const wsList = workspacesRef.current;
+        const index = wsList.findIndex((item) => item.id === activeWorkspaceIdRef.current);
+        const previous = wsList[(index - 1 + wsList.length) % wsList.length];
+        if (previous) selectWorkspace(previous.id);
       } else if (isShortcutMatch(event, shortcuts["open-settings"])) {
         event.preventDefault();
         openSettingsWindow().catch((err) =>
@@ -745,7 +1369,11 @@ export function AppShell({
       style={alphaStyle}
     >
       <TitleBar
+        barRef={titleBarRef}
         tabs={tabs}
+        tabsById={tabsById}
+        workspaces={workspaces}
+        activeWorkspaceId={activeWorkspace?.id ?? activeWorkspaceId}
         activeTab={activeTab}
         homaiPanels={homaiPanels}
         onToggleAi={() => {
@@ -755,15 +1383,23 @@ export function AppShell({
         }}
         aiOpen={activeHomaiOpen}
         canUseHomai={canUseHomai}
-        onSelect={setActiveTab}
-        onClose={closeTab}
+        onSelectWorkspace={selectWorkspace}
+        onSelectTab={selectTabOrWorkspace}
+        onCloseWorkspace={closeWorkspace}
+        onCloseTab={closeTab}
         onNew={newTab}
         onDuplicate={(tabId) => void duplicateTab(tabId)}
+        onSplitRight={(tabId) => void splitPane(tabId, "right")}
+        onSplitDown={(tabId) => void splitPane(tabId, "bottom")}
         onOpenDashboard={(tabId) => void openDashboardForTab(tabId)}
         onOpenSettings={(tabId) => void openSettingsForTab(tabId)}
         shortcuts={shortcuts}
-        onRename={renameTab}
-        onReorder={reorderTab}
+        onRenameWorkspace={renameWorkspaceOrTab}
+        onReorderWorkspace={reorderWorkspace}
+        computeSplitPreviewAt={computeSplitPreviewAt}
+        onSplitPreviewChange={setSplitDragPreview}
+        onDragGhostChange={setDragGhost}
+        onCommitSplitDrop={commitSplitDrop}
         platform={platform}
         variant={variant}
         onRequestClose={onRequestClose}
@@ -773,116 +1409,226 @@ export function AppShell({
 
 
       <div className="flex min-h-0 flex-1">
-        {/* Render all terminal tabs (keep them mounted) */}
-        {tabs.map((t) => 
-          t.kind === "terminal" ? (
-            <div
-              key={t.id}
-              style={{ display: t.id === activeTab ? "flex" : "none" }}
-              className="min-w-0 flex-1"
-            >
-              <XTerminal
-                suppressAutoFocus={isHomaiTabOpen(homaiPanels, t.id)}
-                focusRequest={terminalFocusRequest}
-                onAskHomai={text => { setHomaiSelections(value => ({ ...value, [t.id]: text.length > 16384 ? `${text.slice(0, 16384)}\n[Selection truncated to 16384 characters]` : text })); openHomaiForTab(t.id); }}
-                sessionId={t.sessionId}
-                initialCommand={t.initialCommand}
-                cwd={t.cwd}
-                hostId={t.hostId}
-                readyMarker={t.readyMarker}
-                connectionLabel={t.connectionLabel}
-                connectionTitle={t.connectionTitle}
-                isBastion={t.isBastion}
-                isActive={t.id === activeTab}
-                onClose={() => closeTab(t.id)}
-                onSessionCreated={(sid) => updateTabSession(t.id, sid)}
-                owner={variant}
-                transparentBackground={variant === "quick-terminal" || (variant === "main" && mainWindowOpacity < 1.0)}
-              />
-              {isHomaiTabMounted(homaiPanels, t.id) && (
-                <HomaiMemoryPanel
-                  isVisible={isHomaiTabOpen(homaiPanels, t.id) && t.id === activeTab}
-                  sessionId={t.sessionId}
-                  selection={homaiSelections[t.id]}
-                  onClearSelection={() => setHomaiSelections(value => {
-                    if (value[t.id] !== homaiSelections[t.id]) return value;
-                    const updated = { ...value };
-                    delete updated[t.id];
-                    return updated;
-                  })}
-                  hostId={t.hostId}
-                  label={t.connectionTitle || t.title || "Local terminal"}
-                  onClosePanel={() => closeHomaiForTab(t.id)}
-                  onOpenSettings={() => void openSettingsWindow("ai")}
-                />
-              )}
-            </div>
-          ) : null
-        )}
+        {/* Flat zero-remount workspace canvas: every tab stays mounted at the same React depth
+            whether standalone, hidden, or nested inside an arbitrary split grid. */}
+        <div
+          ref={canvasViewportRef}
+          className="relative min-h-0 min-w-0 flex-1 overflow-auto"
+        >
+          <div
+            className="relative"
+            style={{
+              width: activeLayout && !activeZoomedTabId ? `${activeLayout.canvasWidth}px` : "100%",
+              height: activeLayout && !activeZoomedTabId ? `${activeLayout.canvasHeight}px` : "100%",
+              minWidth: "100%",
+              minHeight: "100%",
+            }}
+          >
+            {tabs.map((t) => {
+              const isInActiveWs = activeWorkspaceLeafIds.has(t.id);
+              const rect = activeLayout?.paneRects.get(t.id);
+              const isZoomedThis = activeZoomedTabId === t.id;
+              const isZoomedOther = Boolean(activeZoomedTabId && !isZoomedThis && isInActiveWs);
+              const isSinglePane = activeWorkspacePaneCount <= 1;
+              const isVisible =
+                isInActiveWs && !isZoomedOther && (isSinglePane || isZoomedThis || Boolean(rect));
+              const isFocused = isVisible && t.id === activeTab;
+              const showPaneHeader = isVisible && !isSinglePane;
 
-        {/* Render all tabs but only show the active one */}
-        {tabs.map((t) => 
-          t.kind !== "terminal" ? (
-            <div
-              key={t.id}
-              style={{ display: t.id === activeTab ? "flex" : "none" }}
-              className="min-w-0 flex-1"
-            >
-              <div className="flex min-h-0 min-w-0 flex-1">
-                {t.kind === "vaults" && (
-                  vaultInfo && !vaultInfo.unlocked ? (
-                    <VaultGate
-                      initialized={vaultInfo.initialized}
-                      active={t.id === activeTab}
-                      onUnlocked={() => setVaultInfo({ initialized: true, unlocked: true })}
+              const paneStyle: React.CSSProperties = !isVisible
+                ? { display: "none" }
+                : isSinglePane || isZoomedThis || !rect
+                  ? { display: "flex", position: "absolute", inset: 0 }
+                  : {
+                      display: "flex",
+                      position: "absolute",
+                      left: rect.x,
+                      top: rect.y,
+                      width: rect.width,
+                      height: rect.height,
+                    };
+
+              return (
+                <div
+                  key={t.id}
+                  data-pane-tab-id={t.id}
+                  style={paneStyle}
+                  onMouseDownCapture={() => {
+                    if (isVisible && t.id !== activeTab) focusPane(t.id);
+                  }}
+                  className={[
+                    "@container min-h-0 min-w-0 flex-col overflow-hidden bg-background",
+                    variant === "main" && mainWindowOpacity < 1.0 ? "bg-transparent" : "",
+                    showPaneHeader && isFocused
+                      ? "z-10 ring-1 ring-inset ring-primary/55"
+                      : "",
+                  ].join(" ")}
+                >
+                  {showPaneHeader && (
+                    <SplitPaneHeader
+                      key="pane-header"
+                      tab={t}
+                      focused={isFocused}
+                      homaiOpen={canTabUseHomai(t) && isHomaiTabOpen(homaiPanels, t.id)}
+                      zoomed={isZoomedThis}
+                      onFocus={() => focusPane(t.id)}
+                      onSplitRight={() => void splitPane(t.id, "right")}
+                      onSplitDown={() => void splitPane(t.id, "bottom")}
+                      onDetach={() => detachPaneToTab(t.id)}
+                      onToggleZoom={() => toggleZoomPane(t.id)}
+                      onClose={() => closeTab(t.id)}
+                      onStartDrag={(event) => startPaneHeaderDrag(t.id, event)}
                     />
-                  ) : (
-                    <>
-                      <Sidebar active={activeSidebar} onChange={setActiveSidebar} variant={variant} />
-                      <main className="flex min-w-0 flex-1 flex-col">
-                        {activeSidebar === "dashboard" && <DashboardView onOpenHostTab={openHostDashboardTab} />}
-                        {activeSidebar === "hosts" && (
-                          <HostsView
-                            onNewTerminal={() => newTab("terminal")}
-                            onNewSftp={(host?) => openSftpSession(host)}
-                            onConnectHost={(host) => void openSshTerminal(host)}
-                            onOpenDashboard={openHostDashboardTab}
-                            onOpenProviders={() => setActiveSidebar("providers")}
+                  )}
+                  <div key="pane-content" className="flex min-h-0 min-w-0 flex-1">
+                    {t.kind === "terminal" && (
+                      <XTerminal
+                        suppressAutoFocus={isHomaiTabOpen(homaiPanels, t.id)}
+                        focusRequest={terminalFocusRequest}
+                        onAskHomai={(text) => {
+                          setHomaiSelections((value) => ({
+                            ...value,
+                            [t.id]:
+                              text.length > 16384
+                                ? `${text.slice(0, 16384)}\n[Selection truncated to 16384 characters]`
+                                : text,
+                          }));
+                          openHomaiForTab(t.id);
+                        }}
+                        sessionId={t.sessionId}
+                        initialCommand={t.initialCommand}
+                        cwd={t.cwd}
+                        hostId={t.hostId}
+                        readyMarker={t.readyMarker}
+                        connectionLabel={t.connectionLabel}
+                        connectionTitle={t.connectionTitle}
+                        isBastion={t.isBastion}
+                        isActive={isFocused}
+                        isVisible={isVisible}
+                        onClose={() => closeTab(t.id)}
+                        onSessionCreated={(sid) => updateTabSession(t.id, sid)}
+                        owner={variant}
+                        transparentBackground={
+                          variant === "quick-terminal" ||
+                          (variant === "main" && mainWindowOpacity < 1.0)
+                        }
+                      />
+                    )}
+                    {t.kind === "vaults" &&
+                      (vaultInfo && !vaultInfo.unlocked ? (
+                        <VaultGate
+                          initialized={vaultInfo.initialized}
+                          active={isVisible}
+                          onUnlocked={() => setVaultInfo({ initialized: true, unlocked: true })}
+                        />
+                      ) : (
+                        <>
+                          <Sidebar
+                            active={activeSidebar}
+                            onChange={setActiveSidebar}
+                            variant={variant}
                           />
-                        )}
-                        {activeSidebar === "providers" && <ProvidersView />}
-                        {activeSidebar === "port-forwarding" && <PortForwardingView />}
-                        {activeSidebar === "snippets" && <SnippetsView />}
-                        {activeSidebar === "ssh-keys" && <SshKeysView />}
-                        {activeSidebar === "logs" && (
-                          <EmptyState icon={ClipboardList} title="Connection logs" subtitle="Audit of recent sessions, transfers and tunnels." />
-                        )}
-                      </main>
-                    </>
-                  )
-                )}
-                {t.kind === "sftp" && <SftpView tab={t} />}
-                {t.kind === "dashboard" && t.dashboardHostId && (
-                  <HostDashboardTabView
-                    hostId={t.dashboardHostId}
-                    initialHost={t.dashboardHost}
-                    onClose={() => closeTab(t.id)}
-                  />
-                )}
-              </div>
-              {canTabUseHomai(t) && isHomaiTabMounted(homaiPanels, t.id) && (
-                <HomaiMemoryPanel
-                  isVisible={isHomaiTabOpen(homaiPanels, t.id) && t.id === activeTab}
-                  label={t.title || "Termifai"}
-                  onClearSelection={() => {}}
-                  onClosePanel={() => closeHomaiForTab(t.id)}
-                  onOpenSettings={() => void openSettingsWindow("ai")}
+                          <main className="flex min-w-0 flex-1 flex-col">
+                            {activeSidebar === "dashboard" && (
+                              <DashboardView onOpenHostTab={openHostDashboardTab} />
+                            )}
+                            {activeSidebar === "hosts" && (
+                              <HostsView
+                                onNewTerminal={() => newTab("terminal")}
+                                onNewSftp={(host?) => openSftpSession(host)}
+                                onConnectHost={(host) => void openSshTerminal(host)}
+                                onOpenDashboard={openHostDashboardTab}
+                                onOpenProviders={() => setActiveSidebar("providers")}
+                              />
+                            )}
+                            {activeSidebar === "providers" && <ProvidersView />}
+                            {activeSidebar === "port-forwarding" && <PortForwardingView />}
+                            {activeSidebar === "snippets" && <SnippetsView />}
+                            {activeSidebar === "ssh-keys" && <SshKeysView />}
+                            {activeSidebar === "logs" && (
+                              <EmptyState
+                                icon={ClipboardList}
+                                title="Connection logs"
+                                subtitle="Audit of recent sessions, transfers and tunnels."
+                              />
+                            )}
+                          </main>
+                        </>
+                      ))}
+                    {t.kind === "sftp" && <SftpView tab={t} />}
+                    {t.kind === "dashboard" && t.dashboardHostId && (
+                      <HostDashboardTabView
+                        hostId={t.dashboardHostId}
+                        initialHost={t.dashboardHost}
+                        onClose={() => closeTab(t.id)}
+                      />
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+
+            {/* Interactive split resize dividers */}
+            {!activeZoomedTabId &&
+              activeLayout?.dividers.map((divider) => (
+                <SplitDivider
+                  key={divider.branchId}
+                  divider={divider}
+                  active={activeDividerId === divider.branchId}
+                  onPointerDown={handleDividerPointerDown}
                 />
-              )}
-            </div>
-          ) : null
+              ))}
+
+            {/* Drop zone preview while dragging a tab or pane */}
+            {splitDragPreview && <SplitDropOverlay preview={splitDragPreview} />}
+          </div>
+        </div>
+
+        {/* Homai assistant docks beside the active workspace so narrow split panes stay usable */}
+        {tabs.map((t) =>
+          canTabUseHomai(t) && isHomaiTabMounted(homaiPanels, t.id) ? (
+            <HomaiMemoryPanel
+              key={`homai-${t.id}`}
+              isVisible={
+                isHomaiTabOpen(homaiPanels, t.id) &&
+                activeWorkspaceLeafIds.has(t.id) &&
+                t.id === activeTab
+              }
+              sessionId={t.kind === "terminal" ? t.sessionId : undefined}
+              selection={t.kind === "terminal" ? homaiSelections[t.id] : undefined}
+              onClearSelection={() => {
+                if (t.kind !== "terminal") return;
+                setHomaiSelections((value) => {
+                  if (value[t.id] !== homaiSelections[t.id]) return value;
+                  const updated = { ...value };
+                  delete updated[t.id];
+                  return updated;
+                });
+              }}
+              hostId={t.kind === "terminal" ? t.hostId : undefined}
+              label={
+                t.kind === "terminal"
+                  ? t.connectionTitle || t.title || "Local terminal"
+                  : t.title || "Termifai"
+              }
+              onClosePanel={() => closeHomaiForTab(t.id)}
+              onOpenSettings={() => void openSettingsWindow("ai")}
+            />
+          ) : null,
         )}
       </div>
+
+      {dragGhost && (
+        <TabDragGhost
+          tab={dragGhost.tab}
+          title={dragGhost.title}
+          x={dragGhost.x}
+          y={dragGhost.y}
+          hint={dragGhost.hint}
+          canFit={dragGhost.canFit}
+          isGrid={dragGhost.isGrid}
+        />
+      )}
 
       {editingHostModal && (
         <HostModal
@@ -903,42 +1649,80 @@ export function AppShell({
 /* ---------------- Title bar with tabs ---------------- */
 
 function TitleBar({
+  barRef,
   onToggleAi,
   aiOpen,
   canUseHomai,
   tabs,
+  tabsById,
+  workspaces,
+  activeWorkspaceId,
   activeTab,
   homaiPanels,
   shortcuts,
-  onSelect,
-  onClose,
+  onSelectWorkspace,
+  onSelectTab,
+  onCloseWorkspace,
+  onCloseTab,
   onNew,
   onDuplicate,
+  onSplitRight,
+  onSplitDown,
   onOpenDashboard,
   onOpenSettings,
-  onRename,
-  onReorder,
+  onRenameWorkspace,
+  onReorderWorkspace,
+  computeSplitPreviewAt,
+  onSplitPreviewChange,
+  onDragGhostChange,
+  onCommitSplitDrop,
   platform,
   variant,
   onRequestClose,
   quickTerminalEdge,
   transparentBg,
 }: {
+  barRef: React.RefObject<HTMLDivElement | null>;
   onToggleAi: () => void;
   aiOpen: boolean;
   canUseHomai: boolean;
   tabs: AppTab[];
+  tabsById: ReadonlyMap<string, AppTab>;
+  workspaces: Workspace[];
+  activeWorkspaceId: string;
   activeTab: string;
   homaiPanels: HomaiTabPanels;
   shortcuts: ShortcutMap;
-  onSelect: (id: string) => void;
-  onClose: (id: string) => void;
+  onSelectWorkspace: (workspaceId: string) => void;
+  onSelectTab: (tabId: string) => void;
+  onCloseWorkspace: (workspaceId: string) => void;
+  onCloseTab: (tabId: string) => void;
   onNew: (kind: TabKind) => void;
-  onDuplicate: (id: string) => void;
-  onOpenDashboard: (id: string) => void;
-  onOpenSettings: (id: string) => void;
-  onRename: (id: string, title: string) => void;
-  onReorder: (fromId: string, toId: string) => void;
+  onDuplicate: (tabId: string) => void;
+  onSplitRight: (tabId: string) => void;
+  onSplitDown: (tabId: string) => void;
+  onOpenDashboard: (tabId: string) => void;
+  onOpenSettings: (tabId: string) => void;
+  onRenameWorkspace: (workspaceId: string, title: string) => void;
+  onReorderWorkspace: (fromWsId: string, toWsId: string) => void;
+  computeSplitPreviewAt: (
+    sourceTabId: string,
+    clientX: number,
+    clientY: number,
+  ) => SplitDragPreview | null;
+  onSplitPreviewChange: (preview: SplitDragPreview | null) => void;
+  onDragGhostChange: (
+    ghost: {
+      tab?: AppTab;
+      title: string;
+      x: number;
+      y: number;
+      hint?: string;
+      canFit?: boolean;
+      isGrid?: boolean;
+    } | null,
+  ) => void;
+  onCommitSplitDrop: (preview: SplitDragPreview) => void;
   platform: string;
   variant: "main" | "quick-terminal";
   onRequestClose?: () => void;
@@ -959,6 +1743,23 @@ function TitleBar({
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
   );
+
+  // Track pointer position during an active tab drag so dragging a single tab
+  // downward out of the tab bar turns into a split drop into the active workspace.
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
+  const lastPreviewRef = useRef<SplitDragPreview | null>(null);
+  const pointerOutsideBarRef = useRef(false);
+
+  const clearActiveDragTracking = useCallback(() => {
+    activeDragCleanupRef.current?.();
+    activeDragCleanupRef.current = null;
+    lastPreviewRef.current = null;
+    pointerOutsideBarRef.current = false;
+    onSplitPreviewChange(null);
+    onDragGhostChange(null);
+  }, [onDragGhostChange, onSplitPreviewChange]);
+
+  useEffect(() => () => clearActiveDragTracking(), [clearActiveDragTracking]);
 
   // On macOS the green zoom button also enters native fullscreen, which hides the
   // traffic lights — collapse their reserved space then so tabs don't sit in a gap.
@@ -988,14 +1789,72 @@ function TitleBar({
     });
   };
 
-  const handleDragEnd = (e: DragEndEvent) => {
-    const { active, over } = e;
-    if (!over || active.id === over.id) return;
-    onReorder(String(active.id), String(over.id));
+  const handleDragStart = (event: { active: { id: string | number } }) => {
+    clearActiveDragTracking();
+    const wsId = String(event.active.id);
+    const ws = workspaces.find((item) => item.id === wsId);
+    if (!ws) return;
+    const leafIds = collectLeafTabIds(ws.root);
+    if (leafIds.length !== 1) return;
+    const sourceTabId = leafIds[0];
+    const sourceTab = tabsById.get(sourceTabId);
+    if (!canSplitTab(sourceTab)) return;
+
+    const onMove = (mv: PointerEvent) => {
+      const barBottom = barRef.current?.getBoundingClientRect().bottom ?? 44;
+      const outside = mv.clientY > barBottom + 6;
+      pointerOutsideBarRef.current = outside;
+      if (!outside) {
+        lastPreviewRef.current = null;
+        onSplitPreviewChange(null);
+        onDragGhostChange(null);
+        return;
+      }
+
+      const preview = computeSplitPreviewAt(sourceTabId, mv.clientX, mv.clientY);
+      lastPreviewRef.current = preview;
+      onSplitPreviewChange(preview);
+      onDragGhostChange({
+        tab: sourceTab,
+        title: sourceTab?.title ?? "Tab",
+        x: mv.clientX,
+        y: mv.clientY,
+        hint: preview
+          ? preview.canFit
+            ? `Split ${preview.zone}`
+            : "Too small"
+          : undefined,
+        canFit: preview ? preview.canFit : true,
+      });
+    };
+
+    window.addEventListener("pointermove", onMove);
+    activeDragCleanupRef.current = () => {
+      window.removeEventListener("pointermove", onMove);
+    };
   };
 
-  const pinnedTabs = tabs.filter((t) => !t.closable);
-  const closableTabs = tabs.filter((t) => t.closable);
+  const handleDragEnd = (e: DragEndEvent) => {
+    const preview = lastPreviewRef.current;
+    const wasOutsideBar = pointerOutsideBarRef.current;
+    clearActiveDragTracking();
+
+    if (wasOutsideBar) {
+      if (preview) onCommitSplitDrop(preview);
+      return;
+    }
+
+    const { active, over } = e;
+    if (!over || active.id === over.id) return;
+    onReorderWorkspace(String(active.id), String(over.id));
+  };
+
+  const handleDragCancel = () => {
+    clearActiveDragTracking();
+  };
+
+  const pinnedWorkspaces = workspaces.filter((ws) => !getWorkspaceClosable(ws, tabsById));
+  const closableWorkspaces = workspaces.filter((ws) => getWorkspaceClosable(ws, tabsById));
   const carouselRef = useRef<HTMLDivElement | null>(null);
   const carouselTrackRef = useRef<HTMLDivElement | null>(null);
   const [tabsOverflow, setTabsOverflow] = useState(false);
@@ -1029,7 +1888,7 @@ function TitleBar({
       updateCarouselState();
       const viewport = carouselRef.current;
       const active = carouselTrackRef.current?.querySelector(
-        `[data-tab-id="${activeTab}"]`
+        `[data-tab-id="${activeWorkspaceId}"]`
       ) as HTMLElement | null;
       if (!viewport || !active) return;
 
@@ -1043,7 +1902,7 @@ function TitleBar({
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [activeTab, tabs, updateCarouselState]);
+  }, [activeWorkspaceId, workspaces, tabs, updateCarouselState]);
 
   const scrollTabs = (direction: -1 | 1) => {
     const viewport = carouselRef.current;
@@ -1056,6 +1915,7 @@ function TitleBar({
 
   return (
     <div
+      ref={barRef}
       className={`flex h-11 shrink-0 items-center border-b border-border select-none ${
         transparentBg ? "bg-transparent" : "bg-[var(--color-surface)]"
       }`}
@@ -1116,46 +1976,81 @@ function TitleBar({
             {...dragRegion}
           >
             {/* تب Hosts پین شده و وارد drag-and-drop نمی‌شه */}
-            {pinnedTabs.map((t) => (
-              <BaseTabChip
-                key={t.id}
-                tab={t}
-                active={t.id === activeTab}
-                homaiOpen={canTabUseHomai(t) && isHomaiTabOpen(homaiPanels, t.id)}
-                shortcuts={shortcuts}
-                onClick={() => onSelect(t.id)}
-                onDuplicate={() => onDuplicate(t.id)}
-                onOpenDashboard={() => onOpenDashboard(t.id)}
-                onOpenSettings={() => onOpenSettings(t.id)}
-                onClose={() => onClose(t.id)}
-                onRename={(title) => onRename(t.id, title)}
-              />
-            ))}
+            {pinnedWorkspaces.map((ws) => {
+              const leafIds = collectLeafTabIds(ws.root);
+              const focusTab = tabsById.get(ws.focusedTabId) ?? tabsById.get(leafIds[0]);
+              if (!focusTab) return null;
+              return (
+                <BaseTabChip
+                  key={ws.id}
+                  chipId={ws.id}
+                  tab={focusTab}
+                  displayTitle={getWorkspaceDisplayTitle(ws, tabsById)}
+                  paneCount={leafIds.length}
+                  splitSummary={getWorkspaceSplitSummary(ws)}
+                  closable={false}
+                  active={ws.id === activeWorkspaceId}
+                  homaiOpen={leafIds.some(
+                    (id) => canTabUseHomai(tabsById.get(id)) && isHomaiTabOpen(homaiPanels, id),
+                  )}
+                  shortcuts={shortcuts}
+                  onClick={() => onSelectWorkspace(ws.id)}
+                  onDuplicate={() => onDuplicate(focusTab.id)}
+                  onSplitRight={() => onSplitRight(focusTab.id)}
+                  onSplitDown={() => onSplitDown(focusTab.id)}
+                  onOpenDashboard={() => onOpenDashboard(focusTab.id)}
+                  onOpenSettings={() => onOpenSettings(focusTab.id)}
+                  onClose={() => onCloseWorkspace(ws.id)}
+                  onClosePane={() => onCloseTab(focusTab.id)}
+                  onRename={(title) => onRenameWorkspace(ws.id, title)}
+                />
+              );
+            })}
 
-            {/* تب‌های قابل‌بستن داخل carousel قابل جابه‌جایی می‌مونن */}
+            {/* تب‌های قابل‌بستن داخل carousel قابل جابه‌جایی و درگ به داخل پنل برای split هستن */}
             <div className="flex items-end gap-1" {...dragRegion}>
               <DndContext
                 sensors={sensors}
                 collisionDetection={closestCenter}
                 modifiers={[restrictToHorizontalAxis, restrictToParentElement]}
+                onDragStart={handleDragStart}
                 onDragEnd={handleDragEnd}
+                onDragCancel={handleDragCancel}
               >
-                <SortableContext items={closableTabs.map((t) => t.id)} strategy={horizontalListSortingStrategy}>
-                  {closableTabs.map((t) => (
-                    <SortableTabChip
-                      key={t.id}
-                      tab={t}
-                      active={t.id === activeTab}
-                      homaiOpen={canTabUseHomai(t) && isHomaiTabOpen(homaiPanels, t.id)}
-                      shortcuts={shortcuts}
-                      onClick={() => onSelect(t.id)}
-                      onDuplicate={() => onDuplicate(t.id)}
-                      onOpenDashboard={() => onOpenDashboard(t.id)}
-                      onOpenSettings={() => onOpenSettings(t.id)}
-                      onClose={() => onClose(t.id)}
-                      onRename={(title) => onRename(t.id, title)}
-                    />
-                  ))}
+                <SortableContext
+                  items={closableWorkspaces.map((ws) => ws.id)}
+                  strategy={horizontalListSortingStrategy}
+                >
+                  {closableWorkspaces.map((ws) => {
+                    const leafIds = collectLeafTabIds(ws.root);
+                    const focusTab = tabsById.get(ws.focusedTabId) ?? tabsById.get(leafIds[0]);
+                    if (!focusTab) return null;
+                    return (
+                      <SortableTabChip
+                        key={ws.id}
+                        chipId={ws.id}
+                        tab={focusTab}
+                        displayTitle={getWorkspaceDisplayTitle(ws, tabsById)}
+                        paneCount={leafIds.length}
+                        splitSummary={getWorkspaceSplitSummary(ws)}
+                        closable={true}
+                        active={ws.id === activeWorkspaceId}
+                        homaiOpen={leafIds.some(
+                          (id) => canTabUseHomai(tabsById.get(id)) && isHomaiTabOpen(homaiPanels, id),
+                        )}
+                        shortcuts={shortcuts}
+                        onClick={() => onSelectWorkspace(ws.id)}
+                        onDuplicate={() => onDuplicate(focusTab.id)}
+                        onSplitRight={() => onSplitRight(focusTab.id)}
+                        onSplitDown={() => onSplitDown(focusTab.id)}
+                        onOpenDashboard={() => onOpenDashboard(focusTab.id)}
+                        onOpenSettings={() => onOpenSettings(focusTab.id)}
+                        onClose={() => onCloseWorkspace(ws.id)}
+                        onClosePane={() => onCloseTab(focusTab.id)}
+                        onRename={(title) => onRenameWorkspace(ws.id, title)}
+                      />
+                    );
+                  })}
                 </SortableContext>
               </DndContext>
             </div>
@@ -1201,7 +2096,7 @@ function TitleBar({
         )}
 
         {tabsOverflow && (
-          <TabListMenu tabs={tabs} activeTab={activeTab} homaiPanels={homaiPanels} onSelect={onSelect} onClose={onClose} />
+          <TabListMenu tabs={tabs} activeTab={activeTab} homaiPanels={homaiPanels} onSelect={onSelectTab} onClose={onCloseTab} />
         )}
       </div>
 
@@ -1477,15 +2372,23 @@ const tabMenuItemCls =
   "flex cursor-pointer select-none items-center gap-2 rounded px-2.5 py-1.5 text-xs text-foreground outline-none data-[highlighted]:bg-[var(--color-surface-2)] data-[disabled]:pointer-events-none data-[disabled]:opacity-40";
 
 interface BaseTabChipProps {
+  chipId: string;
   tab: AppTab;
+  displayTitle: string;
+  paneCount: number;
+  splitSummary: "none" | "horizontal" | "vertical" | "grid";
+  closable: boolean;
   active: boolean;
   homaiOpen?: boolean;
   shortcuts: ShortcutMap;
   onClick: () => void;
   onDuplicate: () => void;
+  onSplitRight: () => void;
+  onSplitDown: () => void;
   onOpenDashboard: () => void;
   onOpenSettings: () => void;
   onClose: () => void;
+  onClosePane: () => void;
   onRename: (title: string) => void;
   style?: React.CSSProperties;
   dragAttributes?: any;
@@ -1495,15 +2398,23 @@ interface BaseTabChipProps {
 
 const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTabChip(
   {
+    chipId,
     tab,
+    displayTitle,
+    paneCount,
+    splitSummary,
+    closable,
     active,
     homaiOpen = false,
     shortcuts,
     onClick,
     onDuplicate,
+    onSplitRight,
+    onSplitDown,
     onOpenDashboard,
     onOpenSettings,
     onClose,
+    onClosePane,
     onRename,
     style,
     dragAttributes,
@@ -1513,7 +2424,7 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
   ref
 ) {
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(tab.title);
+  const [draft, setDraft] = useState(displayTitle);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -1526,15 +2437,30 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
   const commit = () => {
     const v = draft.trim();
     if (v) onRename(v);
-    else setDraft(tab.title);
+    else setDraft(displayTitle);
     setEditing(false);
+  };
+
+  const canSplit = canSplitTab(tab);
+
+  const renderIcon = () => {
+    if (splitSummary === "grid") {
+      return <LayoutGrid className="h-3.5 w-3.5 shrink-0 text-primary" />;
+    }
+    if (splitSummary === "horizontal") {
+      return <Columns2 className="h-3.5 w-3.5 shrink-0 text-primary" />;
+    }
+    if (splitSummary === "vertical") {
+      return <Rows2 className="h-3.5 w-3.5 shrink-0 text-primary" />;
+    }
+    return <TabIcon tab={tab} homaiOpen={homaiOpen} />;
   };
 
   return (
     <ContextMenu.Root>
       <ContextMenu.Trigger asChild disabled={editing}>
         <div
-          data-tab-id={tab.id}
+          data-tab-id={chipId}
           data-homai-open={homaiOpen ? "true" : undefined}
           ref={(node) => {
             setNodeRef?.(node);
@@ -1543,16 +2469,16 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
           }}
           style={style}
           {...(dragAttributes ?? {})}
-          {...(tab.closable && !editing ? dragListeners : {})}
+          {...(closable && !editing ? dragListeners : {})}
           onClick={onClick}
           onDoubleClick={(e) => {
             e.stopPropagation();
-            if (!tab.closable) return;
-            setDraft(tab.title);
+            if (!closable) return;
+            setDraft(displayTitle);
             setEditing(true);
           }}
           onAuxClick={(e) => {
-            if (e.button === 1 && tab.closable) {
+            if (e.button === 1 && closable) {
               e.preventDefault();
               onClose();
             }
@@ -1564,7 +2490,7 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
               : "bg-[var(--color-tab-inactive)] text-muted-foreground hover:text-foreground border-transparent",
           ].join(" ")}
         >
-          <TabIcon tab={tab} homaiOpen={homaiOpen} />
+          {renderIcon()}
           {editing ? (
             <input
               ref={inputRef}
@@ -1574,7 +2500,7 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
               onKeyDown={(e) => {
                 if (e.key === "Enter") commit();
                 else if (e.key === "Escape") {
-                  setDraft(tab.title);
+                  setDraft(displayTitle);
                   setEditing(false);
                 }
               }}
@@ -1584,9 +2510,14 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
               className="h-5 w-24 rounded bg-[var(--color-surface-2)] px-1 text-xs text-foreground outline-none ring-1 ring-ring/40"
             />
           ) : (
-            <span className="whitespace-nowrap">{tab.title}</span>
+            <span className="whitespace-nowrap">{displayTitle}</span>
           )}
-          {tab.closable && (
+          {paneCount >= 3 && !editing && (
+            <span className="rounded bg-[var(--color-surface-2)] px-1 py-0.5 font-mono text-[9px] leading-none text-muted-foreground">
+              {paneCount}
+            </span>
+          )}
+          {closable && (
             <button
               onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
@@ -1602,7 +2533,7 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
       </ContextMenu.Trigger>
       <ContextMenu.Portal>
         <ContextMenu.Content
-          className="z-50 min-w-[180px] overflow-hidden rounded-lg border border-border bg-popover p-1 shadow-xl"
+          className="z-50 min-w-[200px] overflow-hidden rounded-lg border border-border bg-popover p-1 shadow-xl"
           onFocusOutside={(e) => e.preventDefault()}
           onCloseAutoFocus={(e) => e.preventDefault()}
           onClick={(e) => e.stopPropagation()}
@@ -1622,6 +2553,33 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
           </ContextMenu.Item>
           <ContextMenu.Item
             className={tabMenuItemCls}
+            disabled={!canSplit}
+            onSelect={onSplitRight}
+          >
+            <Columns2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+            <span className="flex-1">Split Right</span>
+            {canSplit && (
+              <span className="text-[10px] text-muted-foreground">
+                {formatShortcutLabel(shortcuts["split-horizontal"])}
+              </span>
+            )}
+          </ContextMenu.Item>
+          <ContextMenu.Item
+            className={tabMenuItemCls}
+            disabled={!canSplit}
+            onSelect={onSplitDown}
+          >
+            <Rows2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+            <span className="flex-1">Split Down</span>
+            {canSplit && (
+              <span className="text-[10px] text-muted-foreground">
+                {formatShortcutLabel(shortcuts["split-vertical"])}
+              </span>
+            )}
+          </ContextMenu.Item>
+          <ContextMenu.Separator className="my-1 h-px bg-border" />
+          <ContextMenu.Item
+            className={tabMenuItemCls}
             disabled={!canOpenTabDashboard(tab)}
             onSelect={onOpenDashboard}
           >
@@ -1636,14 +2594,29 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
             <span className="flex-1">Settings</span>
           </ContextMenu.Item>
           <ContextMenu.Separator className="my-1 h-px bg-border" />
+          {paneCount > 1 && (
+            <ContextMenu.Item
+              className={tabMenuItemCls}
+              disabled={!tab.closable}
+              onSelect={onClosePane}
+            >
+              <X className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <span className="flex-1">Close Active Pane</span>
+              {tab.closable && (
+                <span className="text-[10px] text-muted-foreground">
+                  {formatShortcutLabel(shortcuts["close-tab"])}
+                </span>
+              )}
+            </ContextMenu.Item>
+          )}
           <ContextMenu.Item
             className={tabMenuItemCls}
-            disabled={!tab.closable}
+            disabled={!closable}
             onSelect={onClose}
           >
             <X className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-            <span className="flex-1">Close</span>
-            {tab.closable && (
+            <span className="flex-1">{paneCount > 1 ? "Close Workspace" : "Close"}</span>
+            {paneCount === 1 && closable && (
               <span className="text-[10px] text-muted-foreground">
                 {formatShortcutLabel(shortcuts["close-tab"])}
               </span>
@@ -1665,8 +2638,8 @@ function SortableTabChip(props: Omit<BaseTabChipProps, "style" | "dragAttributes
     transition,
     isDragging,
   } = useSortable({
-    id: props.tab.id,
-    disabled: !props.tab.closable,
+    id: props.chipId,
+    disabled: !props.closable,
   });
 
   const style: React.CSSProperties = {

@@ -5,6 +5,8 @@ const isMac = typeof navigator !== "undefined" && navigator.platform.toLowerCase
 export type ShortcutActionId =
   | "new-terminal"
   | "duplicate-tab"
+  | "split-horizontal"
+  | "split-vertical"
   | "close-tab"
   | "next-tab"
   | "previous-tab"
@@ -51,6 +53,18 @@ export const shortcutDefinitions: ShortcutDefinition[] = [
     label: "Duplicate tab",
     description: "Open a duplicate of the current tab",
     defaultBinding: cmdOrCtrl("d", { shiftKey: true, code: "KeyD" }),
+  },
+  {
+    id: "split-horizontal",
+    label: "Split right",
+    description: "Split the active pane horizontally (side by side)",
+    defaultBinding: cmdOrCtrl("\\", { shiftKey: true, code: "Backslash" }),
+  },
+  {
+    id: "split-vertical",
+    label: "Split down",
+    description: "Split the active pane vertically (stacked)",
+    defaultBinding: cmdOrCtrl("-", { shiftKey: true, code: "Minus" }),
   },
   {
     id: "close-tab",
