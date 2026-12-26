@@ -14,12 +14,11 @@ import * as ContextMenu from "@radix-ui/react-context-menu";
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, forwardRef } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { platform } from "@/lib/platform";
-import { posixShellQuote } from "@/lib/shell-quote";
 import { subscribe } from "@/lib/api/transport";
 import { forceQuitApp, openSettingsWindow, quitApp, takePendingOpenFolders } from "@/lib/api/terminal";
 import { listHosts, saveHost } from "@/lib/api/hosts";
-import { listSshKeys } from "@/lib/api/ssh-keys";
-import { HOSTS_CHANGED_EVENT, prepareBastionSshLaunch } from "@/lib/api/bastion";
+import { HOSTS_CHANGED_EVENT } from "@/lib/api/bastion";
+import { prepareSshTerminalLaunch } from "@/lib/ssh-launch";
 import { pushSyncSettingsCache } from "@/lib/sync-settings-cache";
 import { toast } from "sonner";
 import {
@@ -99,7 +98,7 @@ import {
   TabDragGhost,
   type SplitDragPreview,
 } from "./SplitWorkspaceOverlays";
-import { XTerminal } from "./XTerminal";
+import { TerminalWithFloatingSftp } from "./TerminalWithFloatingSftp";
 import type { QuickTerminalEdge } from "@/lib/api/quick-terminal";
 import {
   formatShortcutLabel,
@@ -468,118 +467,16 @@ export function AppShell({
   ) => {
     const suffix = Math.random().toString(36).slice(2, 6);
     const id = `t-ssh-${host.id}-${Date.now()}-${suffix}`;
-    const readyMarker = `__TERMIFAI_CONNECTED_${Date.now()}_${suffix}__`;
 
-    if (host.bastion) {
-      try {
-        const prepared = await prepareBastionSshLaunch(host.id, readyMarker);
-        const baseTitle = prepared.connectionTitle || host.name || host.hostname;
-        const existingCount = tabsRef.current.filter((t) => t.hostId === host.id).length;
-        const title = existingCount > 0 ? `${baseTitle} (${existingCount + 1})` : baseTitle;
-        appendTab(
-          {
-            id,
-            kind: "terminal",
-            title,
-            closable: true,
-            initialCommand: prepared.command,
-            readyMarker,
-            connectionLabel: prepared.connectionLabel,
-            connectionTitle: baseTitle,
-            hostId: host.id,
-            isBastion: true,
-          },
-          options,
-        );
-      } catch (err) {
-        toast.error("SSH connection failed", { description: String(err) });
-      }
+    let launch;
+    try {
+      launch = await prepareSshTerminalLaunch(host, { tabId: id });
+    } catch (err) {
+      toast.error("SSH connection failed", { description: String(err) });
       return;
     }
 
-    let keyArg = "";
-    if (host.sshKeyId) {
-      try {
-        const keys = await listSshKeys();
-        const key = keys.find((item) => item.id === host.sshKeyId);
-        if (key?.privateKeyPath) keyArg = ` -i ${posixShellQuote(key.privateKeyPath)}`;
-      } catch {
-        /* SSH can still use agent/default keys. */
-      }
-    }
-    const portArg = host.port && host.port !== 22 ? ` -p ${host.port}` : "";
-    // مسیر working dir رو quote کن وگرنه فاصله/متاکاراکتر شل ریموت رو می‌شکنه یا تزریق می‌کنه
-    const cdPart = host.workingDirectory?.trim()
-      ? `cd ${posixShellQuote(host.workingDirectory.trim())} 2>/dev/null; `
-      : "";
-    // Stable per-tab tmux session name (fixed at tab creation, reused verbatim
-    // on every reconnect attempt): if tmux is on the remote host, attach to —
-    // or create — this named session instead of spawning a plain login shell,
-    // so a dropped connection resumes the exact same shell (cwd, env, running
-    // jobs, scrollback) rather than a fresh one. Falls back to a plain shell
-    // when tmux isn't installed.
-    //
-    // این مسیر tmux فقط وقتی فعاله که «Resilient Session» روی هاست روشن باشه.
-    // چون tmux موقع خروجی burst (مثل cat یه فایل ۱۰۰ خطی) فقط آخرین صفحه رو
-    // برای ترمینال می‌کشه و خط‌های قبلی هیچ‌وقت به اسکرول‌بک لوکال xterm
-    // نمی‌رسن (رفتار عمدی tmux — issue #1019). vim هم با ترفند smcup@ روی
-    // بافر عادی می‌مونه و چرخ موس به‌جای حرکت کرسر، اسکرول‌بک رو تکون می‌ده.
-    // پیش‌فرض: شل سادهٔ ssh → اسکرول‌بک کامل و رفتار native برای vim/nano.
-    const tmuxSession = id.replace(/[^a-zA-Z0-9_-]/g, "_");
-    const plainShell = "${SHELL:-/bin/sh} -i";
-    // -D detaches every other client from the session when attaching. Without
-    // it, a client left over from a previous connection that died without
-    // detaching (network drop, app quit, reconnect) stays "attached" from
-    // tmux's point of view, and tmux clamps the window to the smallest
-    // attached client — pinning the visible area to that dead client's old
-    // geometry and filling the rest of the pane with its dotted placeholder
-    // pattern. Each tab owns its named session exclusively, so stealing the
-    // attachment is always correct here.
-    //
-    // `\; set-option status off` hides tmux's status bar in these sessions:
-    // tmux here is an invisible resilience layer (the session survives a
-    // dropped connection), not something the user asked for, so its status
-    // line reads as unexplained UI. Session-scoped — a user's own tmux
-    // sessions on the host keep their status bar.
-    //
-    // `smcup@:rmcup@` tells tmux the outer terminal has no alternate
-    // screen, so tmux draws on the NORMAL buffer. That's what keeps the
-    // terminal behaving like a plain (non-tmux) one: lines that scroll off
-    // the top land in xterm.js's own local scrollback, giving the native
-    // scrollbar, instant wheel scrolling with no network round-trip, and no
-    // wheel→arrow-keys translation (xterm.js only does that in the alt
-    // buffer). tmux's mouse mode stays OFF for the same reason — with it
-    // on, tmux owns the wheel (laggy remote copy-mode), drag-selection, and
-    // right-click (its own popup menu instead of the app's). This is the
-    // standard "native scrollback" tmux setup.
-    //
-    // `-L termifai` runs these sessions on a dedicated tmux server socket:
-    // terminal-overrides is server-global, and quietly stripping alt-screen
-    // support from the user's own tmux sessions on the host would corrupt
-    // their setup.
-    //
-    // terminal-overrides must be set BEFORE new-session — it's consulted
-    // when the client attaches. status off is session-scoped, so it comes
-    // after. Plain -g (not -ga) keeps the override idempotent across
-    // reconnects.
-    const tmuxAttach =
-      `tmux -L termifai set-option -g terminal-overrides ",xterm-256color:smcup@:rmcup@"` +
-      ` \\; new-session -AD -s ${tmuxSession}` +
-      ` \\; set-option status off`;
-    const remoteBootstrap = host.resilientSession
-      ? `printf '${readyMarker}\\n'; ${cdPart}` +
-        `if command -v tmux >/dev/null 2>&1; then exec ${tmuxAttach}; else exec ${plainShell}; fi`
-      : `printf '${readyMarker}\\n'; ${cdPart}exec ${plainShell}`;
-    // accept-new: trust a host's key on first contact and record it in the user's
-    // known_hosts, but hard-fail if a previously recorded key changes (unlike
-    // StrictHostKeyChecking=no, which trusted every connection unconditionally).
-    // ServerAlive*: let ssh itself detect a dead connection (3 missed keepalives,
-    // ~15s) instead of us guessing from unanswered keystrokes — that would
-    // misfire on ordinary latency spikes or brief network blips.
-    const command = `ssh -v -tt -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=5 -o ServerAliveCountMax=3${keyArg}${portArg} ${posixShellQuote(`${host.user}@${host.hostname}`)} ${posixShellQuote(remoteBootstrap)}`;
-
-    // Count existing tabs for this host to generate a numbered title
-    const baseTitle = host.name || host.hostname;
+    const baseTitle = launch.connectionTitle || host.name || host.hostname;
     const existingCount = tabsRef.current.filter((t) => t.hostId === host.id).length;
     const title = existingCount > 0 ? `${baseTitle} (${existingCount + 1})` : baseTitle;
     appendTab(
@@ -588,11 +485,14 @@ export function AppShell({
         kind: "terminal",
         title,
         closable: true,
-        initialCommand: command,
-        readyMarker,
-        connectionLabel: `${host.user}@${host.hostname}:${host.port}`,
-        connectionTitle: host.name || host.hostname,
+        initialCommand: launch.command,
+        readyMarker: launch.readyMarker,
+        connectionLabel: launch.connectionLabel,
+        connectionTitle: baseTitle,
         hostId: host.id,
+        isBastion: launch.isBastion,
+        remoteShellSid: launch.remoteShellSid,
+        tmuxSession: launch.tmuxSession,
       },
       options,
     );
@@ -1622,7 +1522,8 @@ export function AppShell({
                   )}
                   <div key="pane-content" className="flex min-h-0 min-w-0 flex-1">
                     {t.kind === "terminal" && (
-                      <XTerminal
+                      <TerminalWithFloatingSftp
+                        tab={t}
                         suppressAutoFocus={isHomaiTabOpen(homaiPanels, t.id)}
                         focusRequest={terminalFocusRequest}
                         onAskHomai={(text) => {
@@ -1635,14 +1536,6 @@ export function AppShell({
                           }));
                           openHomaiForTab(t.id);
                         }}
-                        sessionId={t.sessionId}
-                        initialCommand={t.initialCommand}
-                        cwd={t.cwd}
-                        hostId={t.hostId}
-                        readyMarker={t.readyMarker}
-                        connectionLabel={t.connectionLabel}
-                        connectionTitle={t.connectionTitle}
-                        isBastion={t.isBastion}
                         isActive={isFocused}
                         isVisible={isVisible}
                         onClose={() => closeTab(t.id)}
@@ -1695,7 +1588,9 @@ export function AppShell({
                           </main>
                         </>
                       ))}
-                    {t.kind === "sftp" && <SftpView tab={t} />}
+                    {t.kind === "sftp" && (
+                      <SftpView tab={t} isActive={isFocused} isVisible={isVisible} owner={variant} />
+                    )}
                     {t.kind === "dashboard" && t.dashboardHostId && (
                       <HostDashboardTabView
                         hostId={t.dashboardHostId}

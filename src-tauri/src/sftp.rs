@@ -64,6 +64,91 @@ pub struct SftpSessionInfo {
     pub remote_path: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalCwdRequest {
+    pub initial_path: Option<String>,
+    pub client_hint_path: Option<String>,
+    #[serde(default)]
+    pub client_hint_authoritative: bool,
+    pub remote_shell_sid: Option<String>,
+    pub tmux_session: Option<String>,
+}
+
+/// Restricts shell identifiers embedded into remote probe commands to safe ASCII tokens.
+pub fn is_safe_shell_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn normalize_remote_slashes(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Normalizes a candidate remote directory path, expanding `~` / `~/...` and relative paths
+/// against `home_dir` when available.
+pub fn normalize_remote_candidate_path(raw: &str, home_dir: Option<&str>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\0', '\n', '\r']) {
+        return None;
+    }
+    let resolved = if trimmed == "~" {
+        normalize_remote_slashes(home_dir?)
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        let base = normalize_remote_slashes(home_dir?);
+        let child = rest.trim_start_matches('/');
+        if child.is_empty() {
+            base
+        } else if base == "/" {
+            format!("/{child}")
+        } else {
+            format!("{base}/{child}")
+        }
+    } else if !trimmed.starts_with('/') {
+        let base = normalize_remote_slashes(home_dir?);
+        if base == "/" {
+            format!("/{trimmed}")
+        } else {
+            format!("{base}/{trimmed}")
+        }
+    } else {
+        trimmed.to_string()
+    };
+    Some(normalize_remote_slashes(&resolved))
+}
+
+/// Builds a POSIX `/bin/sh` script that discovers the active working directory of a remote
+/// shell via its tmux session or `/proc/*/environ` entry matching `TERMIFAI_SID`.
+pub fn build_remote_cwd_probe_script(
+    remote_shell_sid: Option<&str>,
+    tmux_session: Option<&str>,
+) -> Option<String> {
+    let tmux = tmux_session.filter(|s| is_safe_shell_identifier(s));
+    let sid = remote_shell_sid.filter(|s| is_safe_shell_identifier(s));
+    if tmux.is_none() && sid.is_none() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if let Some(tmux_name) = tmux {
+        parts.push(format!(
+            "if command -v tmux >/dev/null 2>&1; then p=$(tmux -L termifai display-message -p -t '{tmux_name}' '#{{pane_current_path}}' 2>/dev/null); if [ -n \"$p\" ]; then printf '%s\\n' \"$p\"; exit 0; fi; fi"
+        ));
+    }
+    if let Some(shell_sid) = sid {
+        parts.push(format!(
+            "if [ -d /proc ]; then best=\"\"; fg=\"\"; for e in /proc/[0-9]*/environ; do [ -r \"$e\" ] || continue; if tr '\\0' '\\n' < \"$e\" 2>/dev/null | grep -qxF 'TERMIFAI_SID={shell_sid}'; then pid=${{e#/proc/}}; pid=${{pid%/environ}}; d=$(readlink \"/proc/$pid/cwd\" 2>/dev/null); [ -n \"$d\" ] && best=\"$d\"; st=$(cat \"/proc/$pid/stat\" 2>/dev/null); rest=${{st##*) }}; set -- $rest; if [ -n \"$3\" ] && [ -n \"$6\" ] && [ \"$3\" = \"$6\" ] && [ -n \"$d\" ]; then fg=\"$d\"; fi; fi; done; if [ -n \"$fg\" ]; then printf '%s\\n' \"$fg\"; exit 0; fi; if [ -n \"$best\" ]; then printf '%s\\n' \"$best\"; exit 0; fi; fi"
+        ));
+    }
+    Some(parts.join("; "))
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct LocalFileEntry {
     pub name: String,
@@ -405,6 +490,70 @@ impl SftpEntry {
             }
             raw
         })
+    }
+
+    pub fn probe_remote_shell_cwd(
+        &self,
+        remote_shell_sid: Option<&str>,
+        tmux_session: Option<&str>,
+    ) -> Option<String> {
+        if self.reconnect.provider_kind == Some(BastionProviderKind::Jumpserver) {
+            return None;
+        }
+        let script = build_remote_cwd_probe_script(remote_shell_sid, tmux_session)?;
+        let out = self.exec_command(&script).ok()?;
+        out.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && line.starts_with('/'))
+            .map(|line| line.to_string())
+    }
+
+    pub fn resolve_target_dir(
+        &self,
+        req: &TerminalCwdRequest,
+        fallback_default_path: Option<&str>,
+    ) -> Result<String, String> {
+        // Always probe over SSH exec before opening an SFTP channel handle (libssh2 channel-open -7).
+        let probed = if req.initial_path.is_none() {
+            self.probe_remote_shell_cwd(
+                req.remote_shell_sid.as_deref(),
+                req.tmux_session.as_deref(),
+            )
+        } else {
+            None
+        };
+        let sftp = self.open_sftp()?;
+        let home_dir = sftp
+            .realpath(std::path::Path::new("."))
+            .ok()
+            .map(|p| p.to_string_lossy().to_string());
+        let candidates = [
+            req.initial_path.as_deref(),
+            probed.as_deref(),
+            req.client_hint_path.as_deref(),
+            fallback_default_path,
+            home_dir.as_deref(),
+            Some("/"),
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            let Some(path) = normalize_remote_candidate_path(candidate, home_dir.as_deref()) else {
+                continue;
+            };
+            if let Ok(stat) = sftp.stat(std::path::Path::new(&path)) {
+                if stat.file_type().is_dir() {
+                    return Ok(path);
+                }
+                if let Some(parent) = std::path::Path::new(&path).parent() {
+                    let parent_str = normalize_remote_slashes(&parent.to_string_lossy());
+                    if let Ok(parent_stat) = sftp.stat(std::path::Path::new(&parent_str)) {
+                        if parent_stat.file_type().is_dir() {
+                            return Ok(parent_str);
+                        }
+                    }
+                }
+            }
+        }
+        Ok("/".to_string())
     }
 
     pub fn list_remote(&self, path: &str) -> Result<Vec<RemoteFileEntry>, String> {
@@ -1857,5 +2006,60 @@ mod quit_reset_tests {
         let mut mgr = SftpManager::new();
         mgr.clear_all();
         assert!(mgr.sessions.is_empty());
+    }
+
+    #[test]
+    fn shell_identifier_validation_rejects_unsafe_tokens() {
+        assert!(is_safe_shell_identifier("tf_abc123-XYZ_9"));
+        assert!(!is_safe_shell_identifier(""));
+        assert!(!is_safe_shell_identifier("bad;rm"));
+        assert!(!is_safe_shell_identifier("has space"));
+        assert!(!is_safe_shell_identifier("a'b"));
+        assert!(!is_safe_shell_identifier(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn normalize_remote_candidate_path_handles_tilde_relative_and_trailing_slashes() {
+        assert_eq!(
+            normalize_remote_candidate_path("/opt/test///", None),
+            Some("/opt/test".to_string())
+        );
+        assert_eq!(
+            normalize_remote_candidate_path("/", None),
+            Some("/".to_string())
+        );
+        assert_eq!(
+            normalize_remote_candidate_path("~", Some("/home/alice/")),
+            Some("/home/alice".to_string())
+        );
+        assert_eq!(
+            normalize_remote_candidate_path("~/app/logs/", Some("/home/alice")),
+            Some("/home/alice/app/logs".to_string())
+        );
+        assert_eq!(
+            normalize_remote_candidate_path("projects/demo", Some("/home/alice")),
+            Some("/home/alice/projects/demo".to_string())
+        );
+        assert_eq!(normalize_remote_candidate_path("~", None), None);
+        assert_eq!(normalize_remote_candidate_path("/bad\npath", None), None);
+        assert_eq!(
+            normalize_remote_candidate_path("   ", Some("/home/alice")),
+            None
+        );
+    }
+
+    #[test]
+    fn build_remote_cwd_probe_script_uses_safe_identifiers_only() {
+        assert!(build_remote_cwd_probe_script(None, None).is_none());
+        assert!(build_remote_cwd_probe_script(Some("bad;id"), Some("also bad")).is_none());
+
+        let both = build_remote_cwd_probe_script(Some("tf_sid_1"), Some("t_ssh_1")).unwrap();
+        assert!(both.contains("tmux -L termifai display-message -p -t 't_ssh_1'"));
+        assert!(both.contains("TERMIFAI_SID=tf_sid_1"));
+        assert!(both.contains("/proc/[0-9]*/environ"));
+
+        let sid_only = build_remote_cwd_probe_script(Some("tf_sid_2"), Some("bad'tmux")).unwrap();
+        assert!(!sid_only.contains("tmux -L termifai"));
+        assert!(sid_only.contains("TERMIFAI_SID=tf_sid_2"));
     }
 }

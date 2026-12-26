@@ -18,7 +18,9 @@ export type ShortcutActionId =
   | "clear-terminal"
   | "find-in-terminal"
   | "find-next"
-  | "find-previous";
+  | "find-previous"
+  | "open-terminal-here"
+  | "open-sftp-here";
 
 export interface ShortcutBinding {
   key: string;
@@ -137,6 +139,18 @@ export const shortcutDefinitions: ShortcutDefinition[] = [
     label: "Find previous",
     description: "Jump to the previous find match in the terminal",
     defaultBinding: cmdOrCtrl("g", { shiftKey: true, code: "KeyG" }),
+  },
+  {
+    id: "open-terminal-here",
+    label: "Open terminal here",
+    description: "Toggle the floating terminal in the current SFTP folder",
+    defaultBinding: cmdOrCtrl("t", { shiftKey: true, code: "KeyT" }),
+  },
+  {
+    id: "open-sftp-here",
+    label: "Open SFTP here",
+    description: "Toggle the floating SFTP browser in the host terminal's current folder",
+    defaultBinding: cmdOrCtrl("e", { shiftKey: true, code: "KeyE" }),
   },
 ];
 

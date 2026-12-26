@@ -238,6 +238,8 @@ export interface AppTab {
   connectionTitle?: string;
   hostId?: string; // present for SSH host tabs — used to distinguish from local terminal
   isBastion?: boolean;
+  remoteShellSid?: string;
+  tmuxSession?: string;
   // SFTP-specific fields
   sftpSessionId?: string;     // backend SFTP session ID once connected
   sftpHostId?: string;        // which host this SFTP tab is for

@@ -1514,6 +1514,7 @@ async fn sftp_connect_from_host(
     app: tauri::AppHandle,
     host_id: String,
     session_id: String,
+    cwd_request: Option<sftp::TerminalCwdRequest>,
 ) -> Result<(), String> {
     app.state::<AppState>()
         .otp_broker
@@ -1548,7 +1549,14 @@ async fn sftp_connect_from_host(
                 request.provider_name.clone(),
             );
 
-            let (entry, info) = sftp::open_sftp_entry(request, log, Some(&prompt_cb))?;
+            let (entry, mut info) = sftp::open_sftp_entry(request, log, Some(&prompt_cb))?;
+            if let Some(ref cwd_req) = cwd_request {
+                if let Ok(resolved) = entry
+                    .resolve_target_dir(cwd_req, entry.reconnect.default_remote_path.as_deref())
+                {
+                    info.remote_path = resolved;
+                }
+            }
             let mut manager = state.sftp_manager.lock().unwrap();
             manager.insert_entry(sid, entry);
             Ok::<_, String>(info)
@@ -1576,6 +1584,21 @@ async fn sftp_connect_from_host(
     });
 
     Ok(())
+}
+
+#[tauri::command]
+async fn sftp_resolve_terminal_cwd(
+    app: tauri::AppHandle,
+    session_id: String,
+    cwd_request: sftp::TerminalCwdRequest,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        sftp_op_with_retry(&app, &session_id, |entry| {
+            entry.resolve_target_dir(&cwd_request, entry.reconnect.default_remote_path.as_deref())
+        })
+    })
+    .await
+    .map_err(|e| format!("Thread panic: {}", e))?
 }
 
 #[tauri::command]
@@ -3470,6 +3493,7 @@ pub fn run() {
             remove_snippet_group,
             run_snippet_script,
             sftp_connect_from_host,
+            sftp_resolve_terminal_cwd,
             sftp_disconnect,
             sftp_cancel_transfer,
             sftp_resume_transfer,
