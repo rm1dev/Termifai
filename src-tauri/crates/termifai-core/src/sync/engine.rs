@@ -1,5 +1,5 @@
 use crate::model::forwards::PortForwardRule;
-use crate::model::homai::HomaiMemory;
+use crate::model::homai::{enforce_chat_collection_bounds, HomaiChat, HomaiMemory};
 use crate::model::hosts::{Host, HostGroup};
 use crate::model::snippets::{Snippet, SnippetGroup};
 use crate::model::ssh_keys::SshKey;
@@ -26,6 +26,7 @@ pub struct LocalSnapshot {
     pub groups: Vec<HostGroup>,
     pub snippets: Vec<Snippet>,
     pub homai_memories: Vec<HomaiMemory>,
+    pub homai_chats: Vec<HomaiChat>,
     pub snippet_groups: Vec<SnippetGroup>,
     pub port_forwards: Vec<PortForwardRule>,
     /// `None` when this device has SSH-key sync turned off.
@@ -43,6 +44,7 @@ pub struct SyncOutcome {
     pub groups: Vec<HostGroup>,
     pub snippets: Vec<Snippet>,
     pub homai_memories: Vec<HomaiMemory>,
+    pub homai_chats: Vec<HomaiChat>,
     pub snippet_groups: Vec<SnippetGroup>,
     pub port_forwards: Vec<PortForwardRule>,
     pub ssh_keys: Option<Vec<SshKey>>,
@@ -97,6 +99,15 @@ pub fn merge_snapshot(local: &LocalSnapshot, remote: Option<SyncPayload>) -> Syn
         &local.device_id,
         &remote_device_id,
     );
+    let mut homai_chats = merge_entities(
+        local.homai_chats.clone(),
+        remote.homai_chats,
+        &tombstones,
+        EntityKind::HomaiChat,
+        &local.device_id,
+        &remote_device_id,
+    );
+    enforce_chat_collection_bounds(&mut homai_chats);
     let snippets = merge_entities(
         local.snippets.clone(),
         remote.snippets,
@@ -138,6 +149,7 @@ pub fn merge_snapshot(local: &LocalSnapshot, remote: Option<SyncPayload>) -> Syn
 
     SyncOutcome {
         homai_memories,
+        homai_chats,
         hosts,
         groups,
         snippets,
@@ -169,6 +181,7 @@ fn snapshot_as_payload(local: &LocalSnapshot) -> SyncPayload {
         groups: local.groups.clone(),
         snippets: local.snippets.clone(),
         homai_memories: local.homai_memories.clone(),
+        homai_chats: local.homai_chats.clone(),
         snippet_groups: local.snippet_groups.clone(),
         port_forwards: local.port_forwards.clone(),
         ssh_keys: local.ssh_keys.clone(),
@@ -186,6 +199,7 @@ fn outcome_as_payload(outcome: &SyncOutcome) -> SyncPayload {
         groups: outcome.groups.clone(),
         snippets: outcome.snippets.clone(),
         homai_memories: outcome.homai_memories.clone(),
+        homai_chats: outcome.homai_chats.clone(),
         snippet_groups: outcome.snippet_groups.clone(),
         port_forwards: outcome.port_forwards.clone(),
         ssh_keys: outcome.ssh_keys.clone(),
@@ -198,6 +212,7 @@ fn outcome_as_payload(outcome: &SyncOutcome) -> SyncPayload {
 /// and a post-merge outcome hash the same when content matches.
 fn normalize_payload_for_hash(payload: &mut SyncPayload) {
     payload.homai_memories.sort_by(|a, b| a.id.cmp(&b.id));
+    payload.homai_chats.sort_by(|a, b| a.id.cmp(&b.id));
     payload.hosts.sort_by(|a, b| a.id.cmp(&b.id));
     payload.groups.sort_by(|a, b| a.id.cmp(&b.id));
     payload.snippets.sort_by(|a, b| a.id.cmp(&b.id));
@@ -266,6 +281,8 @@ pub fn run_sync(
             let mut outcome = merge_snapshot(&local, None);
             outcome.hosts = local.hosts;
             outcome.groups = local.groups;
+            outcome.homai_memories = local.homai_memories;
+            outcome.homai_chats = local.homai_chats;
             outcome.snippets = local.snippets;
             outcome.snippet_groups = local.snippet_groups;
             outcome.port_forwards = local.port_forwards;
@@ -467,6 +484,12 @@ fn prepare_delta_upload(
                     index.insert(kind.as_str().to_string(), meta.clone());
                 }
             }
+            continue;
+        }
+        if kind == CollectionKind::HomaiChats
+            && merged.homai_chats.is_empty()
+            && !remote_index.is_some_and(|idx| idx.contains_key(kind.as_str()))
+        {
             continue;
         }
 
@@ -733,6 +756,167 @@ mod tests {
             ..snapshot("dev-b", vec![])
         };
         let noop = run_sync(&backend, again, "test-password", "default").unwrap();
+        assert!(!noop.uploaded);
+        assert!(!noop.local_changed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn homai_chats_omitted_when_empty_converge_and_propagate_deletes_and_clear() {
+        use crate::model::homai::{HomaiChatRole, HomaiSavedMessage};
+        let dir = tmp_dir("homai-chats-sync");
+        let backend = LocalDirBackend::new(&dir);
+        let chat = |id: &str, updated: &str| HomaiChat {
+            id: id.into(),
+            title: format!("Chat {id}"),
+            host_id: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: updated.into(),
+            messages: vec![HomaiSavedMessage {
+                role: HomaiChatRole::User,
+                content: format!("Hello {id}"),
+                interrupted: false,
+                provider: None,
+                model: None,
+            }],
+        };
+
+        // Empty chats must not publish a `homaiChats` collection yet.
+        let initial = snapshot("dev-a", vec![host("h1", "prod", "2026-01-01T00:00:00Z")]);
+        let initial_outcome = run_sync(&backend, initial.clone(), "test-password", "default").unwrap();
+        assert!(!initial_outcome
+            .collections_uploaded
+            .contains(&"homaiChats".into()));
+        let manifest = backend.fetch_manifest().unwrap().unwrap();
+        assert!(!manifest.collections.contains_key("homaiChats"));
+
+        // Saving a chat publishes `homaiChats` and syncs to device B.
+        let mut a = snapshot("dev-a", vec![]);
+        a.homai_chats = vec![chat("c1", "2026-01-01T00:01:00Z")];
+        let first = run_sync(&backend, a.clone(), "test-password", "default").unwrap();
+        assert!(first.collections_uploaded.contains(&"homaiChats".into()));
+
+        let mut b = snapshot("dev-b", vec![]);
+        b.homai_chats = vec![chat("c2", "2026-01-01T00:02:00Z")];
+        let second = run_sync(&backend, b.clone(), "test-password", "default").unwrap();
+        assert_eq!(second.homai_chats.len(), 2);
+
+        // Device A clears all chats (tombstones for c1 & c2): remote already has
+        // `homaiChats`, so clearing MUST upload the empty collection.
+        a.homai_chats = vec![];
+        a.tombstones = vec![
+            Tombstone {
+                entity: EntityKind::HomaiChat,
+                id: "c1".into(),
+                deleted_at: "2026-01-02T00:00:00Z".into(),
+            },
+            Tombstone {
+                entity: EntityKind::HomaiChat,
+                id: "c2".into(),
+                deleted_at: "2026-01-02T00:00:00Z".into(),
+            },
+        ];
+        let cleared = run_sync(&backend, a, "test-password", "default").unwrap();
+        assert!(cleared.collections_uploaded.contains(&"homaiChats".into()));
+        assert!(cleared.homai_chats.is_empty());
+
+        b.homai_chats = second.homai_chats;
+        let after_clear = run_sync(&backend, b, "test-password", "default").unwrap();
+        assert!(after_clear.homai_chats.is_empty());
+
+        let again = LocalSnapshot {
+            homai_chats: after_clear.homai_chats,
+            tombstones: after_clear.tombstones,
+            ..snapshot("dev-b", vec![])
+        };
+        let noop = run_sync(&backend, again, "test-password", "default").unwrap();
+        assert!(!noop.uploaded);
+        assert!(!noop.local_changed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn homai_chat_rebase_and_capacity_bounds_converge_deterministically() {
+        use crate::model::homai::{HomaiChatRole, HomaiSavedMessage, MAX_HOMAI_CHATS};
+        let chat = |id: &str, title: &str, updated: &str| HomaiChat {
+            id: id.into(),
+            title: title.into(),
+            host_id: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: updated.into(),
+            messages: vec![HomaiSavedMessage {
+                role: HomaiChatRole::User,
+                content: title.into(),
+                interrupted: false,
+                provider: None,
+                model: None,
+            }],
+        };
+
+        // Rebase preserves late local add/edit/delete
+        let mut gathered = snapshot("dev-a", vec![]);
+        gathered.homai_chats = vec![
+            chat("a", "to delete", "2026-01-01T00:00:00Z"),
+            chat("b", "old", "2026-01-01T00:00:00Z"),
+        ];
+        let mut remote = snapshot("dev-b", vec![]);
+        remote.homai_chats = vec![
+            gathered.homai_chats[0].clone(),
+            chat("b", "remote edit", "2026-01-02T00:00:00Z"),
+            chat("remote", "remote add", "2026-01-02T00:00:00Z"),
+        ];
+        let stale = merge_snapshot(&gathered, Some(snapshot_as_payload(&remote)));
+        let mut current = gathered;
+        current.homai_chats = vec![
+            chat("b", "late local edit", "2026-01-04T00:00:00Z"),
+            chat("local", "late local add", "2026-01-04T00:00:00Z"),
+        ];
+        current.tombstones.push(Tombstone {
+            entity: EntityKind::HomaiChat,
+            id: "a".into(),
+            deleted_at: "2026-01-03T00:00:00Z".into(),
+        });
+        let rebased = merge_snapshot(&current, Some(outcome_as_payload(&stale)));
+        let titles: Vec<_> = rebased
+            .homai_chats
+            .iter()
+            .map(|c| (c.id.as_str(), c.title.as_str()))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                ("b", "late local edit"),
+                ("local", "late local add"),
+                ("remote", "remote add"),
+            ]
+        );
+
+        // Merging > MAX_HOMAI_CHATS converges deterministically without re-uploading
+        let dir = tmp_dir("homai-chats-cap");
+        let backend = LocalDirBackend::new(&dir);
+        let mut a = snapshot("dev-a", vec![]);
+        let mut b = snapshot("dev-b", vec![]);
+        for i in 0..60 {
+            a.homai_chats.push(chat(
+                &format!("a-{i:03}"),
+                "a",
+                &format!("2026-01-01T00:{i:02}:00Z"),
+            ));
+            b.homai_chats.push(chat(
+                &format!("b-{i:03}"),
+                "b",
+                &format!("2026-01-02T00:{i:02}:00Z"),
+            ));
+        }
+        let first = run_sync(&backend, a, "test-password", "default").unwrap();
+        assert_eq!(first.homai_chats.len(), 60);
+        let merged = run_sync(&backend, b, "test-password", "default").unwrap();
+        assert_eq!(merged.homai_chats.len(), MAX_HOMAI_CHATS);
+        let verify = LocalSnapshot {
+            homai_chats: merged.homai_chats.clone(),
+            ..snapshot("dev-a", vec![])
+        };
+        let noop = run_sync(&backend, verify, "test-password", "default").unwrap();
         assert!(!noop.uploaded);
         assert!(!noop.local_changed);
         std::fs::remove_dir_all(dir).unwrap();

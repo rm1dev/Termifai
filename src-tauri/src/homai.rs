@@ -22,10 +22,7 @@ pub fn list_memories(app: &AppHandle) -> Result<Vec<HomaiMemory>, String> {
 
 pub fn save_memory(app: &AppHandle, request: SaveMemoryRequest) -> Result<HomaiMemory, String> {
     let state = app.state::<AppState>();
-    let _mutation = state
-        .homai_memory_mutations
-        .lock()
-        .map_err(|e| e.to_string())?;
+    let _mutation = state.homai_mutations.lock().map_err(|e| e.to_string())?;
     let content = request.content.trim().to_string();
     if content.is_empty() || content.len() > 16_384 {
         return Err("Memory must contain between 1 and 16384 bytes".into());
@@ -66,10 +63,7 @@ pub fn save_memory(app: &AppHandle, request: SaveMemoryRequest) -> Result<HomaiM
 
 pub fn remove_memory(app: &AppHandle, id: String) -> Result<(), String> {
     let state = app.state::<AppState>();
-    let _mutation = state
-        .homai_memory_mutations
-        .lock()
-        .map_err(|e| e.to_string())?;
+    let _mutation = state.homai_mutations.lock().map_err(|e| e.to_string())?;
     // Persist the tombstone first so an interrupted deletion cannot resurrect
     // the record on a different device.
     crate::tombstones::record(
@@ -133,6 +127,7 @@ impl HomaiRuntimeCache {
                 HomaiProvider::Claude,
                 HomaiProvider::KiroCli,
                 HomaiProvider::OpenCode,
+                HomaiProvider::Antigravity,
             ] {
                 catalogs.remove(&provider);
             }
@@ -143,7 +138,10 @@ impl HomaiRuntimeCache {
         if let Ok(mut checks) = self.capability_checks.lock() {
             let now = std::time::Instant::now();
             for item in diagnostics {
-                if matches!(item.executable.as_str(), "claude" | "codex" | "opencode") {
+                if matches!(
+                    item.executable.as_str(),
+                    "claude" | "codex" | "opencode" | "agy"
+                ) {
                     if matches!(item.status, CliStatus::Ready) {
                         checks.insert(item.executable.clone(), now);
                     } else {
@@ -230,17 +228,20 @@ async fn probe_cli(executable: &str) -> CliDiagnostic {
             "codex" => crate::homai_codex::REQUIRED_FLAGS,
             "claude" => crate::homai_claude::REQUIRED_FLAGS,
             "opencode" => crate::homai_opencode::REQUIRED_FLAGS,
+            "agy" => crate::homai_antigravity::REQUIRED_FLAGS,
             _ => &[],
         };
         if !required.is_empty() {
             let mut help = crate::homai_cli::command(executable);
             if executable == "codex" {
                 help.arg("exec");
+            } else if executable == "agy" {
+                help.arg("acp");
             }
             help.arg("--help");
             match tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                crate::homai_process::run(help, String::new()),
+                crate::homai_process::run_help(help),
             )
             .await
             {
@@ -267,13 +268,14 @@ async fn probe_cli(executable: &str) -> CliDiagnostic {
 }
 
 pub async fn discover_clis() -> Vec<CliDiagnostic> {
-    let (codex, claude, kiro, opencode) = tokio::join!(
+    let (codex, claude, kiro, opencode, antigravity) = tokio::join!(
         probe_cli("codex"),
         probe_cli("claude"),
         probe_cli("kiro-cli"),
-        probe_cli("opencode")
+        probe_cli("opencode"),
+        probe_cli("agy")
     );
-    vec![codex, claude, kiro, opencode]
+    vec![codex, claude, kiro, opencode, antigravity]
 }
 
 pub async fn discover_clis_cached(app: &AppHandle, force: bool) -> Vec<CliDiagnostic> {
@@ -326,6 +328,7 @@ fn changed_providers(
         HomaiProvider::Codex,
         HomaiProvider::KiroCli,
         HomaiProvider::OpenCode,
+        HomaiProvider::Antigravity,
     ]
     .into_iter()
     .filter(|provider| {
@@ -389,6 +392,44 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelSelection {
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+}
+
+impl ModelSelection {
+    async fn validate(&mut self, app: &AppHandle, provider: HomaiProvider) -> Result<(), String> {
+        self.model = validate_model_and_provider(self.model.take(), provider)?;
+        let Some(level) = &self.reasoning_effort else {
+            return Ok(());
+        };
+        let model = self
+            .model
+            .as_deref()
+            .ok_or("Select a model before choosing reasoning")?;
+        if !termifai_core::model::homai::valid_effort(level)
+            || provider == HomaiProvider::Antigravity
+        {
+            return Err("Invalid reasoning level for this model".into());
+        }
+        // OpenCode verifies the active model and effort in the isolated ACP session.
+        if provider != HomaiProvider::OpenCode {
+            let catalog = list_models(app.clone(), provider, true, false, None).await?;
+            if !catalog
+                .iter()
+                .any(|m| m.id == model && m.reasoning_efforts.contains(level))
+            {
+                return Err(
+                    "Reasoning level unavailable for this model. Refresh models and retry.".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatRequest {
@@ -399,8 +440,8 @@ pub struct ChatRequest {
     pub history: Vec<termifai_core::homai_api::ChatMessage>,
     pub context: Option<TerminalContext>,
     pub provider: HomaiProvider,
-    #[serde(default)]
-    pub model: Option<String>,
+    #[serde(flatten)]
+    model_selection: ModelSelection,
     #[serde(default)]
     pub disabled_skills: Vec<String>,
     #[serde(default = "default_true")]
@@ -421,7 +462,7 @@ struct ToolRun<'a> {
     share_live_terminal: bool,
     redaction_options: termifai_core::homai_redact::RedactionOptions,
     provider: HomaiProvider,
-    model: Option<String>,
+    model_selection: ModelSelection,
 }
 
 pub async fn terminal_buffer_stats(
@@ -506,8 +547,8 @@ pub struct SnippetAuthorRequest {
     #[serde(default)]
     pub current_draft: Option<termifai_core::homai_snippets::SnippetDraft>,
     pub provider: HomaiProvider,
-    #[serde(default)]
-    pub model: Option<String>,
+    #[serde(flatten)]
+    model_selection: ModelSelection,
     #[serde(default)]
     pub disabled_skills: Vec<String>,
 }
@@ -536,6 +577,7 @@ fn validate_model_and_provider(
             | HomaiProvider::Claude
             | HomaiProvider::KiroCli
             | HomaiProvider::OpenCode
+            | HomaiProvider::Antigravity
             | HomaiProvider::Codex
     ) {
         return Err("This provider adapter is not implemented yet".into());
@@ -556,13 +598,13 @@ pub async fn api_chat(
         context,
         provider,
         disabled_skills,
-        model,
+        mut model_selection,
         share_live_terminal,
         strict_privacy,
         selection,
         selection_label,
     } = request;
-    let model = validate_model_and_provider(model, provider)?;
+    model_selection.validate(&app, provider).await?;
     if selection.as_ref().is_some_and(|s| s.len() > 32_768) {
         return Err("Attached terminal selection exceeds 32768 byte limit".into());
     }
@@ -657,7 +699,7 @@ pub async fn api_chat(
     .await
     .map_err(|e| e.to_string())??;
     if provider == HomaiProvider::OpenAiCompatible {
-        config.model = config.resolve_model(model.as_deref())?;
+        config.model = config.resolve_model(model_selection.model.as_deref())?;
     }
     let nonce_full = uuid::Uuid::new_v4().simple().to_string();
     let nonce = &nonce_full[..16];
@@ -729,7 +771,7 @@ pub async fn api_chat(
             share_live_terminal,
             redaction_options,
             provider,
-            model,
+            model_selection,
         },
     )
     .await
@@ -793,6 +835,22 @@ mod transport_tests {
             tool_calls: None,
             tool_call_id: None,
         }
+    }
+
+    #[test]
+    fn chat_and_snippet_accept_the_same_optional_reasoning_selection() {
+        let value = serde_json::json!({"requestId":"id","prompt":"test","provider":"codex","model":"test-model","reasoningEffort":"low"});
+        let chat: super::ChatRequest = serde_json::from_value(value.clone()).unwrap();
+        let snippet: super::SnippetAuthorRequest = serde_json::from_value(value).unwrap();
+        for selection in [chat.model_selection, snippet.model_selection] {
+            assert_eq!(selection.model.as_deref(), Some("test-model"));
+            assert_eq!(selection.reasoning_effort.as_deref(), Some("low"));
+        }
+        let legacy: super::ChatRequest = serde_json::from_value(
+            serde_json::json!({"requestId":"id","prompt":"test","provider":"codex"}),
+        )
+        .unwrap();
+        assert!(legacy.model_selection.reasoning_effort.is_none());
     }
 
     #[tokio::test]
@@ -901,6 +959,7 @@ mod transport_tests {
             );
             let request = String::from_utf8(request).unwrap();
             assert!(request.contains("\"stream\":true"));
+            assert!(request.contains(r#""reasoning_effort":"low""#));
             assert!(request
                 .to_ascii_lowercase()
                 .contains("accept: text/event-stream"));
@@ -917,6 +976,7 @@ mod transport_tests {
                 None,
                 &[message()],
                 &[],
+                Some("low"),
                 &|text| {
                     if text == "Hello" {
                         let _ = ack.try_send("partial");
@@ -939,15 +999,19 @@ mod transport_tests {
 
     #[tokio::test]
     async fn model_listing_preserves_deployment_and_credentials_without_a_default_model() {
-        let body =
-            r#"{"data":[{"id":"z-model"},{"id":"a-model"},{"id":"z-model"},{"id":"bad\nmodel"}]}"#;
+        let body = r#"{"data":[{"id":"z-model"},{"id":"a-model","supported_reasoning_efforts":["low","high"]},{"id":"z-model"},{"id":"bad\nmodel"}]}"#;
         let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
         let (mut config, server) = server(response);
         config.model.clear();
         let models = termifai_core::homai_api::list_models(&config, Some("test-key-not-a-secret"))
             .await
             .unwrap();
-        assert_eq!(models, vec!["a-model", "z-model"]);
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["a-model", "z-model"]
+        );
+        assert_eq!(models[0].reasoning_efforts, ["low", "high"]);
+        assert!(models[1].reasoning_efforts.is_empty());
         let request = server.join().unwrap();
         assert!(request.starts_with("GET /custom/v1/models "));
         assert!(request
@@ -1043,10 +1107,10 @@ async fn snippet_author(
         history,
         current_draft,
         provider,
-        model,
+        mut model_selection,
         disabled_skills,
     } = request;
-    let model = validate_model_and_provider(model, provider)?;
+    model_selection.validate(&app, provider).await?;
     termifai_core::homai_context::validate_input(&prompt, &history)?;
 
     let app_for_load = app.clone();
@@ -1067,7 +1131,7 @@ async fn snippet_author(
     .map_err(|e| e.to_string())??;
 
     if provider == HomaiProvider::OpenAiCompatible {
-        config.model = config.resolve_model(model.as_deref())?;
+        config.model = config.resolve_model(model_selection.model.as_deref())?;
     }
 
     let group_summaries = termifai_core::homai_snippets::group_summaries(&groups);
@@ -1086,7 +1150,7 @@ async fn snippet_author(
         &config,
         key.as_ref().map(|k| k.as_str()),
         provider,
-        model.as_deref(),
+        &model_selection,
         prepared.messages,
         &valid_group_ids,
         |round| make_response_sink(&app, &window, &request_id, round),
@@ -1098,7 +1162,7 @@ async fn complete_snippet_author(
     config: &termifai_core::model::homai::CompatibleApiConfig,
     key: Option<&str>,
     provider: HomaiProvider,
-    model: Option<&str>,
+    model_selection: &ModelSelection,
     mut messages: Vec<termifai_core::homai_api::ChatMessage>,
     valid_group_ids: &std::collections::HashSet<String>,
     make_sink: impl Fn(usize) -> crate::homai_stream::StreamSink,
@@ -1108,9 +1172,16 @@ async fn complete_snippet_author(
     for round in 0..4 {
         let sink = make_sink(round);
         (sink.text)("");
-        let response =
-            stream_provider_completion(provider, config, key, &messages, &tools, model, sink)
-                .await?;
+        let response = stream_provider_completion(
+            provider,
+            config,
+            key,
+            &messages,
+            &tools,
+            model_selection,
+            sink,
+        )
+        .await?;
         let calls = response.tool_calls.clone().unwrap_or_default();
         if calls.is_empty() {
             return Ok(SnippetAuthorResponse {
@@ -1620,21 +1691,26 @@ async fn stream_provider_completion(
     key: Option<&str>,
     messages: &[termifai_core::homai_api::ChatMessage],
     tools: &[serde_json::Value],
-    model: Option<&str>,
+    model_selection: &ModelSelection,
     sink: crate::homai_stream::StreamSink,
 ) -> Result<termifai_core::homai_api::ChatMessage, String> {
+    let model = model_selection.model.as_deref();
+    let effort = model_selection.reasoning_effort.as_deref();
     match provider {
         HomaiProvider::Codex => {
-            crate::homai_codex::complete_streaming(messages, tools, model, sink).await
+            crate::homai_codex::complete_streaming(messages, tools, model, effort, sink).await
         }
         HomaiProvider::Claude => {
-            crate::homai_claude::complete_streaming(messages, tools, model, sink).await
+            crate::homai_claude::complete_streaming(messages, tools, model, effort, sink).await
         }
         HomaiProvider::KiroCli => {
-            crate::homai_kiro::complete_streaming(messages, tools, model, sink).await
+            crate::homai_kiro::complete_streaming(messages, tools, model, effort, sink).await
         }
         HomaiProvider::OpenCode => {
-            crate::homai_opencode::complete_streaming(messages, tools, model, sink).await
+            crate::homai_opencode::complete_streaming(messages, tools, model, effort, sink).await
+        }
+        HomaiProvider::Antigravity => {
+            crate::homai_antigravity::complete_streaming(messages, tools, model, sink).await
         }
         HomaiProvider::OpenAiCompatible => {
             termifai_core::homai_api::complete_streaming(
@@ -1642,6 +1718,7 @@ async fn stream_provider_completion(
                 key,
                 messages,
                 tools,
+                effort,
                 sink.text.as_ref(),
                 sink.thinking.as_ref(),
             )
@@ -1685,7 +1762,7 @@ async fn complete_with_tools(
         share_live_terminal,
         redaction_options,
         provider,
-        model,
+        model_selection,
     } = run;
     use termifai_core::{
         homai_actions::{ApprovalQueue, PendingAction, ProposedAction},
@@ -1757,7 +1834,7 @@ async fn complete_with_tools(
             key,
             &messages,
             round_tools,
-            model.as_deref(),
+            &model_selection,
             sink,
         )
         .await?;
@@ -2564,6 +2641,7 @@ pub async fn list_models(
     provider: HomaiProvider,
     available: bool,
     refresh: bool,
+    for_model: Option<String>,
 ) -> Result<Vec<crate::homai_models::Model>, String> {
     const TTL: std::time::Duration = std::time::Duration::from_secs(300);
     let config_app = app.clone();
@@ -2571,42 +2649,72 @@ pub async fn list_models(
         .await
         .map_err(|e| e.to_string())??;
     config.ensure_provider_enabled(provider)?;
-    if provider != HomaiProvider::OpenAiCompatible {
-        if !refresh {
-            if let Ok(catalogs) = app.state::<AppState>().homai_cache.model_catalogs.lock() {
-                if let Some((fetched_at, cached)) = catalogs.get(&provider) {
-                    if fetched_at.elapsed() < TTL {
-                        return Ok(cached.clone());
-                    }
+    if let Some(selected) = validate_model_and_provider(for_model, provider)? {
+        if provider != HomaiProvider::OpenCode {
+            return Err("Only OpenCode requires model-specific discovery".into());
+        }
+        let models = crate::homai_models::discover(provider, Some(&selected)).await?;
+        let active = models
+            .into_iter()
+            .find(|item| item.id == selected && item.is_default)
+            .ok_or("OpenCode could not select the requested model")?;
+        return Ok(vec![active]);
+    }
+    let api = provider == HomaiProvider::OpenAiCompatible;
+    if api && !available {
+        if refresh {
+            app.state::<AppState>()
+                .homai_cache
+                .invalidate_provider(provider);
+        }
+        return Ok(config
+            .configured_models()
+            .into_iter()
+            .map(|id| crate::homai_models::Model {
+                name: id.clone(),
+                is_default: id == config.model,
+                id,
+                description: String::new(),
+                reasoning_efforts: vec![],
+                default_reasoning_effort: None,
+            })
+            .collect());
+    }
+    if !refresh {
+        if let Ok(catalogs) = app.state::<AppState>().homai_cache.model_catalogs.lock() {
+            if let Some((fetched_at, cached)) = catalogs.get(&provider) {
+                if fetched_at.elapsed() < TTL {
+                    return Ok(cached.clone());
                 }
             }
         }
-        let models = crate::homai_models::discover(provider).await?;
-        if let Ok(mut catalogs) = app.state::<AppState>().homai_cache.model_catalogs.lock() {
-            catalogs.insert(provider, (std::time::Instant::now(), models.clone()));
-        }
-        return Ok(models);
     }
-    let ids = if available {
+    let models = if api {
         let scope = config.clone();
         let key = tokio::task::spawn_blocking(move || {
             api_key(&scope).map(|key| key.map(zeroize::Zeroizing::new))
         })
         .await
         .map_err(|e| e.to_string())??;
-        termifai_core::homai_api::list_models(&config, key.as_ref().map(|key| key.as_str())).await?
+        termifai_core::homai_api::list_models(&config, key.as_ref().map(|key| key.as_str()))
+            .await?
+            .into_iter()
+            .map(|entry| crate::homai_models::Model {
+                name: entry.id.clone(),
+                is_default: entry.id == config.model,
+                id: entry.id,
+                description: String::new(),
+                default_reasoning_effort: None,
+                reasoning_efforts: entry.reasoning_efforts,
+            })
+            .collect()
     } else {
-        config.configured_models()
+        crate::homai_models::discover(provider, None).await?
     };
-    Ok(ids
-        .into_iter()
-        .map(|id| crate::homai_models::Model {
-            name: id.clone(),
-            is_default: id == config.model,
-            id,
-            description: String::new(),
-        })
-        .collect())
+    if let Ok(mut catalogs) = app.state::<AppState>().homai_cache.model_catalogs.lock() {
+        catalogs.insert(provider, (std::time::Instant::now(), models.clone()));
+    }
+    Ok(models)
 }
 
 #[cfg(test)]
@@ -2673,6 +2781,14 @@ mod model_cache_invalidation_tests {
         assert_eq!(
             changed_providers(&previous, &opencode, false),
             vec![HomaiProvider::OpenCode]
+        );
+        let mut antigravity = previous.clone();
+        antigravity
+            .enabled_providers
+            .retain(|id| *id != HomaiProvider::Antigravity);
+        assert_eq!(
+            changed_providers(&previous, &antigravity, false),
+            vec![HomaiProvider::Antigravity]
         );
         let mut api = previous.clone();
         api.models = Some(vec!["new-model".into()]);
@@ -2807,7 +2923,7 @@ mod snippet_author_tests {
             &config,
             None,
             HomaiProvider::OpenAiCompatible,
-            None,
+            &ModelSelection::default(),
             prepared.messages,
             &valid_group_ids,
             |_| noop_sink(),
@@ -2908,7 +3024,7 @@ mod snippet_author_tests {
             &config,
             None,
             HomaiProvider::OpenAiCompatible,
-            None,
+            &ModelSelection::default(),
             prepared.messages,
             &std::collections::HashSet::new(),
             |_| noop_sink(),

@@ -11,6 +11,44 @@ pub async fn run(command: tokio::process::Command, prompt: String) -> Result<Vec
     run_with_timeout(command, prompt, std::time::Duration::from_secs(120)).await
 }
 
+/// Capture stdout and stderr for `--help` probes (Go CLIs write usage to stderr).
+/// Never echo stderr on non-zero exit.
+pub async fn run_help(mut command: tokio::process::Command) -> Result<Vec<u8>, String> {
+    let mut child = command
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|_| "Cannot start provider CLI".to_string())?;
+    let mut output = child.stdout.take().ok_or("Provider stdout unavailable")?;
+    let mut errors = child.stderr.take().ok_or("Provider stderr unavailable")?;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async move {
+        let (stdout, stderr, status) = tokio::try_join!(
+            read_bounded(&mut output, 2 * 1024 * 1024),
+            read_bounded(&mut errors, 2 * 1024 * 1024),
+            child.wait()
+        )
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                "Provider CLI response exceeds size limit".to_string()
+            } else {
+                "Provider CLI transport failed".to_string()
+            }
+        })?;
+        if !status.success() {
+            return Err(GENERIC_FAILURE.to_string());
+        }
+        let mut combined = Vec::with_capacity(stdout.len() + stderr.len() + 1);
+        combined.extend_from_slice(&stdout);
+        combined.push(b'\n');
+        combined.extend_from_slice(&stderr);
+        Ok(combined)
+    })
+    .await
+    .map_err(|_| "Provider CLI timed out".to_string())?
+}
+
 async fn run_with_timeout(
     mut command: tokio::process::Command,
     prompt: String,
@@ -399,5 +437,26 @@ mod tests {
         ]);
         let error = run(command, String::new()).await.unwrap_err();
         assert!(!error.contains("private-diagnostic"));
+    }
+
+    #[tokio::test]
+    async fn run_help_captures_stdout_and_stderr_without_leaking_failures() {
+        let mut stderr_only = tokio::process::Command::new("sh");
+        stderr_only.args(["-c", "printf 'usage: --gemini-dir' >&2"]);
+        let out = run_help(stderr_only).await.unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("--gemini-dir"));
+
+        let mut both = tokio::process::Command::new("sh");
+        both.args(["-c", "printf 'out-flag'; printf 'err-flag' >&2"]);
+        let out = run_help(both).await.unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("out-flag"));
+        assert!(text.contains("err-flag"));
+
+        let mut failed = tokio::process::Command::new("sh");
+        failed.args(["-c", "printf 'private-help-error' >&2; exit 2"]);
+        let error = run_help(failed).await.unwrap_err();
+        assert_eq!(error, GENERIC_FAILURE);
+        assert!(!error.contains("private-help-error"));
     }
 }

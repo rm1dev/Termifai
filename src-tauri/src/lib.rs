@@ -2,7 +2,9 @@ mod bastion;
 pub mod dashboard;
 mod global_hotkey;
 mod homai;
+mod homai_antigravity;
 mod homai_approval;
+mod homai_chats;
 mod homai_claude;
 mod homai_cli;
 mod homai_codex;
@@ -130,8 +132,9 @@ struct AppState {
     homai_cache: homai::HomaiRuntimeCache,
     homai_api_store: store::JsonStore<termifai_core::model::homai::CompatibleApiConfig>,
     homai_memory_store: store::JsonStore<Vec<termifai_core::model::homai::HomaiMemory>>,
-    /// Local memory mutations and normal sync finalization share this gate.
-    homai_memory_mutations: std::sync::Mutex<()>,
+    homai_chats_store: store::JsonStore<termifai_core::model::homai::EncryptedHomaiChatsStore>,
+    /// Local memory/chat mutations and sync finalization share this gate.
+    homai_mutations: std::sync::Mutex<()>,
     vault_settings_store: store::JsonStore<vault::VaultSettings>,
     vault_crypto_store: store::JsonStore<vault::CryptoVault>,
     tombstones_store: store::JsonStore<tombstones::TombstonesVault>,
@@ -468,6 +471,7 @@ fn vault_status(app: tauri::AppHandle) -> Result<vault::VaultStatus, String> {
 fn vault_init(app: tauri::AppHandle, master_password: String) -> Result<(), String> {
     vault::op_init(&app, &master_password)?;
     hosts::migrate_plaintext_passwords(&app)?;
+    homai_chats::emit_changed(&app, "vault", None);
     Ok(())
 }
 
@@ -475,6 +479,7 @@ fn vault_init(app: tauri::AppHandle, master_password: String) -> Result<(), Stri
 fn vault_unlock(app: tauri::AppHandle, master_password: String) -> Result<(), String> {
     vault::op_unlock(&app, &master_password)?;
     hosts::migrate_plaintext_passwords(&app)?;
+    homai_chats::emit_changed(&app, "vault", None);
     sync_auto::request_sync_after_unlock();
     Ok(())
 }
@@ -487,6 +492,7 @@ fn vault_lock(app: tauri::AppHandle) {
     state.bastion_launch_secrets.clear();
     vault::op_lock();
     let _ = app.emit("vault-locked", ());
+    homai_chats::emit_changed(&app, "vault", None);
 }
 
 #[tauri::command]
@@ -723,12 +729,14 @@ async fn homai_list_models(
     provider: termifai_core::model::homai::HomaiProvider,
     available: Option<bool>,
     refresh: Option<bool>,
+    for_model: Option<String>,
 ) -> Result<Vec<homai_models::Model>, String> {
     homai::list_models(
         app,
         provider,
         available.unwrap_or(false),
         refresh.unwrap_or(false),
+        for_model,
     )
     .await
 }
@@ -869,6 +877,83 @@ async fn homai_save_memory(
 #[tauri::command]
 async fn homai_remove_memory(app: tauri::AppHandle, id: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || homai::remove_memory(&app, id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_history_status(
+    app: tauri::AppHandle,
+) -> Result<homai_chats::HomaiHistoryStatus, String> {
+    tokio::task::spawn_blocking(move || homai_chats::history_status(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_set_history_enabled(
+    app: tauri::AppHandle,
+    enabled: bool,
+) -> Result<homai_chats::HomaiHistoryStatus, String> {
+    tokio::task::spawn_blocking(move || homai_chats::set_history_enabled(&app, enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_list_chats(
+    app: tauri::AppHandle,
+    request: homai_chats::ListChatsRequest,
+) -> Result<Vec<termifai_core::model::homai::HomaiChatSummary>, String> {
+    tokio::task::spawn_blocking(move || homai_chats::list_chats(&app, request))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_get_chat(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<Option<termifai_core::model::homai::HomaiChatDetail>, String> {
+    tokio::task::spawn_blocking(move || homai_chats::get_chat(&app, id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_save_chat(
+    app: tauri::AppHandle,
+    request: homai_chats::SaveChatRequest,
+) -> Result<termifai_core::model::homai::HomaiChatSummary, String> {
+    tokio::task::spawn_blocking(move || homai_chats::save_chat(&app, request))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_rename_chat(
+    app: tauri::AppHandle,
+    id: String,
+    title: String,
+    expected_updated_at: String,
+) -> Result<termifai_core::model::homai::HomaiChatSummary, String> {
+    tokio::task::spawn_blocking(move || {
+        homai_chats::rename_chat(&app, id, title, expected_updated_at)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_remove_chat(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || homai_chats::remove_chat(&app, id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_clear_chats(app: tauri::AppHandle) -> Result<usize, String> {
+    tokio::task::spawn_blocking(move || homai_chats::clear_chats(&app))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -3369,6 +3454,14 @@ pub fn run() {
             homai_list_memories,
             homai_save_memory,
             homai_remove_memory,
+            homai_history_status,
+            homai_set_history_enabled,
+            homai_list_chats,
+            homai_get_chat,
+            homai_save_chat,
+            homai_rename_chat,
+            homai_remove_chat,
+            homai_clear_chats,
             save_snippet,
             remove_snippets,
             reorder_snippets,
@@ -3535,7 +3628,8 @@ pub fn run() {
                 homai_cache: Default::default(),
                 homai_api_store: store::JsonStore::new(vault_dir.join("homai-api.json")),
                 homai_memory_store: store::JsonStore::new(vault_dir.join("homai-memory.json")),
-                homai_memory_mutations: Default::default(),
+                homai_chats_store: store::JsonStore::new(vault_dir.join("homai-chats.json")),
+                homai_mutations: Default::default(),
                 vault_settings_store: store::JsonStore::new(vault_dir.join("vault_settings.json")),
                 vault_crypto_store: store::JsonStore::new(vault_dir.join("vault.json")),
                 tombstones_store: store::JsonStore::new(vault_dir.join("tombstones.json")),
@@ -3842,6 +3936,7 @@ pub fn run() {
             // auto-unlocks (the default OnRestart policy) would never get migrated.
             if let Ok(true) = vault::op_try_cached_unlock(app.handle()) {
                 let _ = hosts::migrate_plaintext_passwords(app.handle());
+                homai_chats::emit_changed(app.handle(), "vault", None);
                 sync_auto::request_sync_after_unlock();
             }
 

@@ -1,6 +1,6 @@
 use crate::crypto::{self, CryptoError, VaultKey};
 use crate::model::forwards::PortForwardRule;
-use crate::model::homai::HomaiMemory;
+use crate::model::homai::{HomaiChat, HomaiMemory};
 use crate::model::hosts::{Host, HostGroup};
 use crate::model::snippets::{Snippet, SnippetGroup};
 use crate::model::ssh_keys::SshKey;
@@ -55,6 +55,8 @@ pub struct SyncPayload {
     pub snippets: Vec<Snippet>,
     #[serde(default)]
     pub homai_memories: Vec<HomaiMemory>,
+    #[serde(default)]
+    pub homai_chats: Vec<HomaiChat>,
     #[serde(default)]
     pub snippet_groups: Vec<SnippetGroup>,
     #[serde(default)]
@@ -168,6 +170,8 @@ struct CanonicalSyncContent<'a> {
     groups: &'a [HostGroup],
     snippets: &'a [Snippet],
     homai_memories: &'a [HomaiMemory],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    homai_chats: &'a [HomaiChat],
     snippet_groups: &'a [SnippetGroup],
     port_forwards: &'a [PortForwardRule],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -185,6 +189,7 @@ pub fn payload_content_hash(payload: &SyncPayload) -> String {
         groups: &payload.groups,
         snippets: &payload.snippets,
         homai_memories: &payload.homai_memories,
+        homai_chats: &payload.homai_chats,
         snippet_groups: &payload.snippet_groups,
         port_forwards: &payload.port_forwards,
         ssh_keys: payload.ssh_keys.as_deref(),

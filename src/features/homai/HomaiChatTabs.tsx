@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, PanelRightClose, Plus, Settings, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, History, PanelRightClose, Plus, Settings, X } from "lucide-react";
 
 type Chat = { id: string; title: string };
 export function HomaiChatTabs({
@@ -8,6 +8,7 @@ export function HomaiChatTabs({
   onSelect,
   onClose,
   onNew,
+  historyOpen = false, onToggleHistory,
   onOpenSettings,
   onClosePanel,
 }: {
@@ -16,6 +17,7 @@ export function HomaiChatTabs({
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
   onNew: () => void;
+  historyOpen?: boolean; onToggleHistory?: () => void;
   onOpenSettings?: () => void;
   onClosePanel?: () => void;
 }) {
@@ -64,6 +66,7 @@ export function HomaiChatTabs({
     {edges.overflow && <button type="button" aria-label="Scroll chats right" disabled={!edges.right} onClick={() => scroll(1)} className={control}><ChevronRight className="h-4 w-4" /></button>}
     <div className="flex shrink-0 items-center border-l border-border/60 px-1 py-1">
       <button type="button" aria-label="New chat" title="New chat" onClick={onNew} className={control}><Plus className="h-4 w-4" /></button>
+      {onToggleHistory && <button type="button" aria-label="Chat history" title="Chat history" aria-pressed={historyOpen} onClick={onToggleHistory} className={control + " aria-pressed:bg-primary/15 aria-pressed:text-primary"}><History className="h-4 w-4" /></button>}
       {onOpenSettings && <button type="button" aria-label="Open AI settings" title="AI Settings" onClick={onOpenSettings} className={control}><Settings className="h-3.5 w-3.5" /></button>}
       {onClosePanel && <button type="button" aria-label="Close assistant panel" title="Close Homai" onClick={onClosePanel} className={control}><PanelRightClose className="h-3.5 w-3.5" /></button>}
     </div>

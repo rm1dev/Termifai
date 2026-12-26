@@ -1,7 +1,7 @@
 import { call, publish, subscribe } from "./transport";
 import type { SnippetKind, SnippetOsTarget, SnippetVariable } from "@/components/app/types";
 
-export type HomaiProvider = "codex" | "claude" | "kiroCli" | "openCode" | "openAiCompatible";
+export type HomaiProvider = "codex" | "claude" | "kiroCli" | "openCode" | "antigravity" | "openAiCompatible";
 export type HomaiPermissionMode = "chatOnly" | "supervised";
 export interface HomaiMemory {
   id: string;
@@ -43,7 +43,98 @@ export function hasHomaiApiKey(): Promise<boolean> {
 }
 
 export interface HomaiChatMessage { role: "user" | "assistant"; content: string }
+export interface HomaiSavedMessage {
+  role: "user" | "assistant";
+  content: string;
+  interrupted?: boolean;
+  provider?: HomaiProvider;
+  model?: string;
+}
+export interface HomaiChatSummary {
+  id: string;
+  title: string;
+  hostId?: string;
+  createdAt: string;
+  updatedAt: string;
+  messageCount: number;
+  preview: string;
+}
+export interface HomaiChat extends HomaiChatSummary {
+  messages: HomaiSavedMessage[];
+}
+export interface HomaiHistoryStatus {
+  enabled: boolean;
+  vaultReady: boolean;
+  unlocked: boolean;
+}
+export type HomaiChatScope = "current" | "all";
+export interface HomaiListChatsRequest {
+  scope: HomaiChatScope;
+  hostId?: string;
+  query?: string;
+}
+export interface HomaiSaveChatRequest {
+  id: string;
+  hostId?: string;
+  sessionId?: string;
+  strictPrivacy?: boolean;
+  title: string;
+  messages: HomaiSavedMessage[];
+  expectedUpdatedAt?: string;
+}
+export interface HomaiChatsChanged {
+  reason: "save" | "rename" | "delete" | "clear" | "sync" | "settings" | "vault";
+  id?: string;
+}
+export function getHomaiHistoryStatus(): Promise<HomaiHistoryStatus> {
+  return call("homai_history_status");
+}
+export function setHomaiHistoryEnabled(enabled: boolean): Promise<HomaiHistoryStatus> {
+  return call("homai_set_history_enabled", { enabled });
+}
+export function listHomaiChats(request: HomaiListChatsRequest): Promise<HomaiChatSummary[]> {
+  return call("homai_list_chats", {
+    request: {
+      scope: request.scope,
+      hostId: request.hostId ?? null,
+      query: request.query ?? null,
+    },
+  });
+}
+export function getHomaiChat(id: string): Promise<HomaiChat | null> {
+  return call("homai_get_chat", { id });
+}
+export function saveHomaiChat(request: HomaiSaveChatRequest): Promise<HomaiChatSummary> {
+  return call("homai_save_chat", {
+    request: {
+      id: request.id,
+      hostId: request.hostId ?? null,
+      sessionId: request.sessionId ?? null,
+      strictPrivacy: request.strictPrivacy ?? false,
+      title: request.title,
+      messages: request.messages,
+      expectedUpdatedAt: request.expectedUpdatedAt ?? null,
+    },
+  });
+}
+export function renameHomaiChat(
+  id: string,
+  title: string,
+  expectedUpdatedAt: string,
+): Promise<HomaiChatSummary> {
+  return call("homai_rename_chat", { id, title, expectedUpdatedAt });
+}
+export function removeHomaiChat(id: string): Promise<void> {
+  return call("homai_remove_chat", { id });
+}
+export function clearHomaiChats(): Promise<number> {
+  return call("homai_clear_chats");
+}
+export function onHomaiChatsChanged(handler: (event: HomaiChatsChanged) => void) {
+  return subscribe<HomaiChatsChanged>("homai:chats-changed", event => handler(event.payload));
+}
 export interface HomaiChatRequestOptions {
+  reasoningEffort?: string;
   shareLiveTerminal?: boolean;
   strictPrivacy?: boolean;
   selection?: string;
@@ -70,6 +161,7 @@ export function sendHomaiApiMessage(
       provider,
       disabledSkills,
       model: model ?? null,
+      reasoningEffort: options?.reasoningEffort || null,
       shareLiveTerminal: options?.shareLiveTerminal ?? true,
       strictPrivacy: options?.strictPrivacy ?? false,
       selection: options?.selection ?? null,
@@ -104,6 +196,7 @@ export function authorHomaiSnippet(
   provider: HomaiProvider = "openAiCompatible",
   disabledSkills: string[] = [],
   model?: string,
+  reasoningEffort?: string,
 ): Promise<HomaiSnippetAuthorResponse> {
   return call("homai_author_snippet", {
     request: {
@@ -114,6 +207,7 @@ export function authorHomaiSnippet(
       provider,
       disabledSkills,
       model: model ?? null,
+      reasoningEffort: reasoningEffort || null,
     },
   });
 }
@@ -194,8 +288,17 @@ export function onHomaiContext(handler: (context: HomaiContextInfo) => void) {
   return subscribe<HomaiContextInfo>("homai:context", event => handler(event.payload));
 }
 
-export interface HomaiModel { id: string; name: string; description: string; isDefault: boolean }
-export function listHomaiModels(provider: HomaiProvider = "openAiCompatible", available = false, refresh = false): Promise<HomaiModel[]> { return call("homai_list_models", { provider, available, refresh }); }
+export interface HomaiModel {
+  id: string;
+  name: string;
+  description: string;
+  isDefault: boolean;
+  reasoningEfforts?: string[];
+  defaultReasoningEffort?: string;
+}
+export function listHomaiModels(provider: HomaiProvider = "openAiCompatible", available = false, refresh = false, forModel?: string): Promise<HomaiModel[]> {
+  return call("homai_list_models", { provider, available, refresh, forModel });
+}
 
 export interface HomaiResponseUpdate { requestId: string; round?: number; content?: string; thinking?: string }
 export function onHomaiResponse(handler: (update: HomaiResponseUpdate) => void) { return subscribe<HomaiResponseUpdate>("homai:response", event => handler(event.payload)); }

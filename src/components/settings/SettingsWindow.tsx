@@ -1,3 +1,4 @@
+import { HomaiHistorySettings } from "@/features/homai/HomaiHistorySettings";
 import { Sparkles, Palette, Keyboard, Minus, Plus, Check, Shield, RefreshCw, PanelTop, Settings } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask as askDialog, open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -839,7 +840,7 @@ export function SettingsWindow() {
             </TabsTrigger>
           </TabsList>
 
-          <TabsContent value="ai" className="mt-4 space-y-6 pb-10"><HomaiProviderSettings /><HomaiPrivacySettings /><HomaiSkillsSettings /><HomaiMemorySettings /></TabsContent>
+          <TabsContent value="ai" className="mt-4 space-y-6 pb-10"><HomaiProviderSettings /><HomaiPrivacySettings /><HomaiHistorySettings /><HomaiSkillsSettings /><HomaiMemorySettings /></TabsContent>
           <TabsContent value="general" className="mt-4 space-y-4">
             <Card>
               <CardHeader>
@@ -1329,7 +1330,7 @@ export function SettingsWindow() {
               <CardHeader>
                 <CardTitle className="text-sm">Sync Backend</CardTitle>
                 <CardDescription className="text-xs">
-                  Sync hosts, snippets, port forwards, and settings across your devices — via a
+                  Sync hosts, snippets, port forwards, Homai chat history, and settings across your devices — via a
                   local folder, Google Drive, Dropbox, or a host you already manage over SSH.
                 </CardDescription>
               </CardHeader>

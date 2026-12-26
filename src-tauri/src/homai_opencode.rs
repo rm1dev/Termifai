@@ -522,13 +522,31 @@ pub(crate) async fn delete_session(process: &mut crate::homai_rpc::RpcProcess, s
     .await;
 }
 
+fn effort_request(session: &Value, sid: &str, model: &str, level: &str) -> Result<Value, String> {
+    let option = crate::homai_models::acp_effort_option(session, model)
+        .filter(|option| {
+            crate::homai_models::acp_efforts(option)
+                .iter()
+                .any(|entry| entry == level)
+        })
+        .ok_or("Reasoning level unavailable for this OpenCode model. Refresh models and retry.")?;
+    let config_id = option["id"]
+        .as_str()
+        .ok_or("OpenCode returned no effort option ID")?;
+    Ok(json!({
+        "jsonrpc": "2.0", "id": 4, "method": "session/set_config_option",
+        "params": {"sessionId": sid, "configId": config_id, "value": level}
+    }))
+}
+
 pub async fn complete_streaming(
     messages: &[ChatMessage],
     tools: &[Value],
     model: Option<&str>,
+    effort: Option<&str>,
     sink: crate::homai_stream::StreamSink,
 ) -> Result<ChatMessage, String> {
-    complete_inner("opencode", messages, tools, model, Some(sink)).await
+    complete_inner("opencode", messages, tools, model, effort, Some(sink)).await
 }
 
 #[cfg(test)]
@@ -537,7 +555,7 @@ pub async fn complete_with_model(
     tools: &[Value],
     model: Option<&str>,
 ) -> Result<ChatMessage, String> {
-    complete_inner("opencode", messages, tools, model, None).await
+    complete_inner("opencode", messages, tools, model, None, None).await
 }
 
 async fn complete_inner(
@@ -545,6 +563,7 @@ async fn complete_inner(
     messages: &[ChatMessage],
     tools: &[Value],
     model: Option<&str>,
+    effort: Option<&str>,
     sink: Option<crate::homai_stream::StreamSink>,
 ) -> Result<ChatMessage, String> {
     ensure_supported_for_program(program).await?;
@@ -610,13 +629,34 @@ async fn complete_inner(
                         "params": { "cwd": workspace.0, "mcpServers": [] }
                     }))
                     .await?;
-            } else if event["id"] == 2 {
-                let sid = event["result"]["sessionId"]
-                    .as_str()
-                    .ok_or("OpenCode returned no session ID")?
-                    .to_owned();
-                session_id = Some(sid.clone());
-                verify_isolated_mode(&event["result"])?;
+            } else if event["id"] == 2 || (event["id"] == 4 && effort.is_some()) {
+                let session = &event["result"];
+                if event["id"] == 2 {
+                    let sid = session["sessionId"]
+                        .as_str()
+                        .ok_or("OpenCode returned no session ID")?;
+                    session_id = Some(sid.to_owned());
+                    verify_isolated_mode(session)?;
+                    if let Some(level) = effort {
+                        let request =
+                            effort_request(session, sid, model.unwrap_or_default(), level)?;
+                        process.send(request).await?;
+                        continue;
+                    }
+                } else {
+                    let option =
+                        crate::homai_models::acp_effort_option(session, model.unwrap_or_default());
+                    if option.and_then(|opt| opt["currentValue"].as_str()) != effort {
+                        return Err(
+                            "OpenCode did not confirm the requested model and reasoning level"
+                                .into(),
+                        );
+                    }
+                    verify_isolated_mode(session)?;
+                }
+                let sid = session_id
+                    .as_deref()
+                    .ok_or("OpenCode returned no session ID")?;
                 process
                     .send(json!({
                         "jsonrpc": "2.0",
@@ -698,6 +738,18 @@ fn parse_answer(answer: &str) -> Result<ChatMessage, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_requires_the_active_model_and_an_advertised_value() {
+        let session = json!({"configOptions":[
+            {"id":"model","currentValue":"m1"},
+            {"id":"variant","category":"thought_level","options":[{"value":"low"}]}
+        ]});
+        assert!(effort_request(&session, "s", "m1", "high").is_err());
+        assert!(effort_request(&session, "s", "m2", "low").is_err());
+        let request = effort_request(&session, "s", "m1", "low").unwrap();
+        assert_eq!(request["params"]["configId"], "variant");
+    }
 
     #[test]
     fn parses_jsonc_with_comments_strings_and_trailing_commas() {
@@ -937,7 +989,11 @@ while IFS= read -r line; do
       printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
       ;;
     *'"method":"session/new"'*)
-      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"ses_fake","configOptions":[{{"id":"mode","currentValue":"homai-inference"}}],"models":{{"currentModelId":"mock/m1","availableModels":[{{"modelId":"mock/m1","name":"M1"}}]}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"ses_fake","configOptions":[{{"id":"mode","currentValue":"homai-inference"}},{{"id":"effort","category":"thought_level","options":[{{"value":"low"}}]}}],"models":{{"currentModelId":"mock/m1","availableModels":[{{"modelId":"mock/m1","name":"M1"}}]}}}}}}'
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf 'EFFORT=%s\n' "$line" >> "$TRACE"
+      printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{{"configOptions":[{{"id":"mode","currentValue":"homai-inference"}},{{"id":"model","currentValue":"mock/m1"}},{{"id":"effort","currentValue":"low"}}]}}}}'
       ;;
     *'"method":"session/prompt"'*)
       printf '%s\n' '{{"jsonrpc":"2.0","id":50,"method":"session/request_permission","params":{{"tool":"bash"}}}}'
@@ -981,6 +1037,7 @@ done
             &messages,
             &[],
             Some("mock/m1"),
+            Some("low"),
             Some(sink),
         )
         .await
@@ -1007,6 +1064,8 @@ done
         assert!(trace.contains("\"tools\":{\"*\":false}"));
         assert!(trace.contains("\"permission\":{\"*\":\"deny\"}"));
         assert!(trace.contains("\"title\":{\"disable\":true}"));
+        assert!(trace.contains(r#""configId":"effort""#));
+        assert!(trace.contains(r#""value":"low""#));
         assert!(trace.contains("REJECTED="));
         assert!(trace.contains("-32601"));
         assert!(trace.contains("DELETED="));

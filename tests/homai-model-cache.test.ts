@@ -40,3 +40,19 @@ test("a failed catalog can be retried without keeping a rejected promise", async
   await expect(cache.get("codex")).rejects.toThrow("offline");
   expect(await cache.get("codex")).toEqual(models("back"));
 });
+
+test("OpenCode effort discovery is cached per model and cleared with its catalog", async () => {
+  let calls = 0;
+  const cache = new ProviderModelCache(async (_, __, ___, model) => {
+    calls++;
+    return models(model ?? "default");
+  });
+  const a = cache.get("openCode", false, false, "p/a");
+  const b = cache.get("openCode", false, false, "p/b");
+  expect(cache.get("openCode", false, false, "p/a")).toBe(a);
+  expect(await a).toEqual(models("p/a"));
+  expect(await b).toEqual(models("p/b"));
+  await cache.get("openCode", false, true);
+  await cache.get("openCode", false, false, "p/a");
+  expect(calls).toBe(4);
+});

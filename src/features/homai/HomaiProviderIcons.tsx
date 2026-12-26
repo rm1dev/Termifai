@@ -52,3 +52,12 @@ export function OpenCodeIcon(props: SVGProps<SVGSVGElement>) {
     </HarnessIcon>
   );
 }
+
+/** Official Google Antigravity mark (antigravity.google). */
+export function AntigravityIcon(props: SVGProps<SVGSVGElement>) {
+  return (
+    <HarnessIcon {...props}>
+      <path d="M19.25 19.875C20.25 20.625 21.75 20.125 20.375 18.75C16.25 14.75 17.125 3.75 12 3.75C6.875 3.75 7.75 14.75 3.625 18.75C2.125 20.25 3.75 20.625 4.75 19.875C8.625 17.25 8.375 12.625 12 12.625C15.625 12.625 15.375 17.25 19.25 19.875Z" />
+    </HarnessIcon>
+  );
+}

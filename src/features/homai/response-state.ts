@@ -1,8 +1,10 @@
 import { actionResult } from "./action-result";
-import type { HomaiActionProgress, HomaiChatMessage, HomaiContextInfo, HomaiPlanStep, HomaiResponseUpdate } from "@/lib/api/homai";
+import type { HomaiSavedMessage, HomaiProvider, HomaiActionProgress, HomaiChatMessage, HomaiContextInfo, HomaiPlanStep, HomaiResponseUpdate } from "@/lib/api/homai";
 
 export interface ResponseRound { index: number; content: string; thinking: string }
 export interface ChatEntry extends HomaiChatMessage {
+  provider?: HomaiProvider;
+  model?: string;
   requestId?: string;
   displayContent?: string;
   selectionAttachment?: { label: string; content: string };
@@ -44,6 +46,14 @@ export function finishResponse(entry: ChatEntry, content?: string, error?: strin
   const last = entry.rounds?.at(-1)?.index ?? 0;
   const result = content !== undefined ? updateResponse(entry, { requestId: entry.requestId!, round: last, content }) : entry;
   return { ...result, pending: false, interrupted: content === undefined, error, actions: result.actions?.map(action => action.status === "running" || action.status === "awaitingApproval" || action.status === "waitingForInput" ? { ...action, status: "interrupted" } : action) };
+}
+
+// Export the conversation without model history limits or terminal metadata.
+export function chatMarkdown(messages: readonly ChatEntry[]): string {
+  return messages.flatMap(({ role, displayContent, content }) => {
+    const body = displayContent ?? content;
+    return body.trim() ? [`## ${role === "user" ? "You" : "Homai"}\n\n${body}`] : [];
+  }).join("\n\n");
 }
 
 const MAX_HISTORY_MESSAGES = 96;
@@ -112,4 +122,17 @@ export function chatHistory(entries: ChatEntry[]): HomaiChatMessage[] {
   }
   selected.reverse();
   return selected;
+}
+
+export function savedMessages(entries: readonly ChatEntry[]): HomaiSavedMessage[] {
+  return entries.map(({ role, content, displayContent, rounds, interrupted, provider, model }) => ({
+    role, interrupted, provider, model,
+    content: role === "user" ? displayContent ?? content :
+      rounds?.length ? rounds.map(round => round.content).filter(Boolean).join("\n\n") : content,
+  }));
+}
+
+export function restoreMessages(messages: readonly HomaiSavedMessage[]): ChatEntry[] {
+  return messages.map(({ role, content, interrupted, provider, model }) =>
+    ({ role, content, interrupted, provider, model }));
 }

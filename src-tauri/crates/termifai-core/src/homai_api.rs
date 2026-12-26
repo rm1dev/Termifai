@@ -116,11 +116,17 @@ pub async fn complete(
     Ok(message)
 }
 
+#[derive(Debug)]
+pub struct ApiModel {
+    pub id: String,
+    pub reasoning_efforts: Vec<String>,
+}
+
 /// Enumerate the configured server without following credential-bearing redirects.
 pub async fn list_models(
     config: &CompatibleApiConfig,
     api_key: Option<&str>,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<ApiModel>, String> {
     let mut validation = config.clone();
     validation.model = "discovery".into();
     let mut endpoint = validation.chat_endpoint()?;
@@ -162,15 +168,28 @@ pub async fn list_models(
         .get("data")
         .and_then(Value::as_array)
         .ok_or("Invalid model listing")?;
-    let mut models: Vec<String> = data
+    let mut models: Vec<ApiModel> = data
         .iter()
-        .filter_map(|item| item.get("id").and_then(Value::as_str))
-        .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+        .filter_map(|item| {
+            let id = item["id"].as_str().filter(|id| {
+                !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+            })?;
+            // /models has no standard effort field. Accept explicit extensions only.
+            let reasoning_efforts = item
+                .get("supported_reasoning_efforts")
+                .or_else(|| item.get("reasoning_efforts"))
+                .or_else(|| item.get("supportedReasoningEfforts"))
+                .map(crate::model::homai::reasoning_efforts)
+                .unwrap_or_default();
+            Some(ApiModel {
+                id: id.to_owned(),
+                reasoning_efforts,
+            })
+        })
         .take(2000)
-        .map(str::to_owned)
         .collect();
-    models.sort();
-    models.dedup();
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models.dedup_by(|a, b| a.id == b.id);
     Ok(models)
 }
 
@@ -180,11 +199,15 @@ pub async fn complete_streaming(
     api_key: Option<&str>,
     messages: &[ChatMessage],
     tools: &[Value],
+    reasoning_effort: Option<&str>,
     on_text: &(dyn Fn(&str) + Send + Sync),
     on_thinking: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<ChatMessage, String> {
     let client = streaming_client()?;
     let mut body = serde_json::json!({"model":config.model,"messages":messages,"stream":true});
+    if let Some(level) = reasoning_effort {
+        body["reasoning_effort"] = serde_json::json!(level);
+    }
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools.to_vec());
     }
