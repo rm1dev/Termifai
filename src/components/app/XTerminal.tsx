@@ -362,6 +362,8 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   const isVisibleRef = useRef(effectiveVisible);
   const suppressAutoFocusRef = useRef(suppressAutoFocus);
   suppressAutoFocusRef.current = suppressAutoFocus;
+  const onSessionCreatedRef = useRef(onSessionCreated);
+  onSessionCreatedRef.current = onSessionCreated;
   const focusTerminalIfAllowed = useCallback(() => {
     if (isActiveRef.current && !suppressAutoFocusRef.current) termRef.current?.focus();
   }, []);
@@ -507,7 +509,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       confirmedSessionRef.current = newSid;
       notifiedSessionRef.current = newSid;
       lineTrackerRef.current = emptyLineTracker();
-      onSessionCreated?.(newSid);
+      onSessionCreatedRef.current?.(newSid);
 
       if (term?.cols && term?.rows) {
         resizeSession(newSid, term.cols, term.rows).catch(() => {});
@@ -764,7 +766,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       confirmedSessionRef.current = info.id;
       notifiedSessionRef.current = info.id;
       lineTrackerRef.current = emptyLineTracker();
-      onSessionCreated?.(info.id);
+      onSessionCreatedRef.current?.(info.id);
       if (term.cols && term.rows) {
         await resizeSession(info.id, term.cols, term.rows);
       }
@@ -778,7 +780,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       setShowConnectionLogs(true);
       setIsConnecting(true);
     }
-  }, [cwd, hostId, onSessionCreated, owner]);
+  }, [cwd, hostId, owner]);
 
   // Retry once before authentication. Never replay a password or OTP challenge.
   const handshakeRetriedRef = useRef(false);
@@ -1818,7 +1820,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
           confirmedSessionRef.current = info.id;
           notifiedSessionRef.current = info.id;
           lineTrackerRef.current = emptyLineTracker();
-          onSessionCreated?.(info.id);
+          onSessionCreatedRef.current?.(info.id);
           return info.id;
         };
 
@@ -1975,11 +1977,11 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   // Notify parent when session is created
   useEffect(() => {
     const sid = confirmedSessionRef.current;
-    if (sid && onSessionCreated && notifiedSessionRef.current !== sid) {
+    if (sid && onSessionCreatedRef.current && notifiedSessionRef.current !== sid) {
       notifiedSessionRef.current = sid;
-      onSessionCreated(sid);
+      onSessionCreatedRef.current(sid);
     }
-  }, [onSessionCreated]);
+  }, [sessionId]);
 
   // A single requestAnimationFrame after a tab's container flips from
   // display:none to visible isn't reliably enough time for layout to land

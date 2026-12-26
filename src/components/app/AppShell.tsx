@@ -75,6 +75,7 @@ import {
   collectLeafTabIds,
   computeSplitLayout,
   countLeaves,
+  createUniqueWorkspaceId,
   createWorkspace,
   detachTabToNewWorkspace,
   findWorkspaceByTab,
@@ -148,6 +149,55 @@ const sidebarItems: { key: SidebarKey; label: string; icon: typeof Server }[] = 
   // { key: "logs", label: "Logs", icon: ClipboardList },
 ];
 
+const TAB_POINTER_SENSOR_OPTIONS = { activationConstraint: { distance: 5 } };
+const TAB_DND_MODIFIERS = [restrictToHorizontalAxis, restrictToParentElement];
+
+interface DragGhostPayload {
+  tab?: AppTab;
+  title: string;
+  x: number;
+  y: number;
+  hint?: string;
+  canFit?: boolean;
+  isGrid?: boolean;
+}
+
+function isSameSplitDragPreview(
+  a: SplitDragPreview | null,
+  b: SplitDragPreview | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.sourceTabId === b.sourceTabId &&
+    a.targetTabId === b.targetTabId &&
+    a.targetWorkspaceId === b.targetWorkspaceId &&
+    a.zone === b.zone &&
+    a.canFit === b.canFit &&
+    a.requiredWidth === b.requiredWidth &&
+    a.requiredHeight === b.requiredHeight &&
+    a.targetRect.x === b.targetRect.x &&
+    a.targetRect.y === b.targetRect.y &&
+    a.targetRect.width === b.targetRect.width &&
+    a.targetRect.height === b.targetRect.height
+  );
+}
+
+function isSameDragGhostMeta(
+  a: DragGhostPayload | null,
+  b: DragGhostPayload | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.tab?.id === b.tab?.id &&
+    a.title === b.title &&
+    a.hint === b.hint &&
+    Boolean(a.canFit) === Boolean(b.canFit) &&
+    Boolean(a.isGrid) === Boolean(b.isGrid)
+  );
+}
+
 export interface AppShellProps {
   /**
    * "main" (default): standard window with window controls and drag region.
@@ -179,15 +229,9 @@ export function AppShell({
   const [workspaceSize, setWorkspaceSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const [activeDividerId, setActiveDividerId] = useState<string | null>(null);
   const [splitDragPreview, setSplitDragPreview] = useState<SplitDragPreview | null>(null);
-  const [dragGhost, setDragGhost] = useState<{
-    tab?: AppTab;
-    title: string;
-    x: number;
-    y: number;
-    hint?: string;
-    canFit?: boolean;
-    isGrid?: boolean;
-  } | null>(null);
+  const [dragGhost, setDragGhost] = useState<DragGhostPayload | null>(null);
+  const dragGhostElRef = useRef<HTMLDivElement | null>(null);
+  const dragGhostPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const titleBarRef = useRef<HTMLDivElement | null>(null);
   const canvasViewportRef = useRef<HTMLDivElement | null>(null);
   const workspaces = useMemo(() => reconcileWorkspaces(rawWorkspaces, tabs), [rawWorkspaces, tabs]);
@@ -313,6 +357,23 @@ export function AppShell({
     setActiveTab(tabId);
   }, []);
 
+  const updateSplitDragPreview = useCallback((next: SplitDragPreview | null) => {
+    splitDragPreviewRef.current = next;
+    setSplitDragPreview((prev) => (isSameSplitDragPreview(prev, next) ? prev : next));
+  }, []);
+
+  const updateDragGhost = useCallback((next: DragGhostPayload | null) => {
+    if (!next) {
+      setDragGhost((prev) => (prev === null ? prev : null));
+      return;
+    }
+    dragGhostPosRef.current = { x: next.x, y: next.y };
+    if (dragGhostElRef.current) {
+      dragGhostElRef.current.style.transform = `translate3d(${next.x + 14}px, ${next.y + 14}px, 0)`;
+    }
+    setDragGhost((prev) => (isSameDragGhostMeta(prev, next) ? prev : next));
+  }, []);
+
   const appendTab = useCallback(
     (
       newTabObj: AppTab,
@@ -325,7 +386,13 @@ export function AppShell({
         setRawWorkspaces((curr) => {
           const reconciled = reconcileWorkspaces(curr, tabsRef.current);
           const ws = findWorkspaceByTab(reconciled, targetTabId);
-          if (!ws) return [...reconciled, createWorkspace(newTabObj.id, newTabObj.id)];
+          if (!ws) {
+            const wsId = createUniqueWorkspaceId(
+              new Set(reconciled.map((w) => w.id)),
+              newTabObj.id,
+            );
+            return [...reconciled, createWorkspace(newTabObj.id, wsId)];
+          }
           return reconciled.map((item) =>
             item.id === ws.id
               ? {
@@ -339,8 +406,18 @@ export function AppShell({
         const ws = findWorkspaceByTab(workspacesRef.current, targetTabId);
         if (ws) setActiveWorkspaceId(ws.id);
       } else {
-        setRawWorkspaces((curr) => [...curr, createWorkspace(newTabObj.id, newTabObj.id)]);
-        setActiveWorkspaceId(newTabObj.id);
+        const newWsId = createUniqueWorkspaceId(
+          new Set(workspacesRef.current.map((w) => w.id)),
+          newTabObj.id,
+        );
+        setRawWorkspaces((curr) => [
+          ...curr,
+          createWorkspace(
+            newTabObj.id,
+            createUniqueWorkspaceId(new Set(curr.map((w) => w.id)), newWsId),
+          ),
+        ]);
+        setActiveWorkspaceId(newWsId);
       }
       setActiveTab(newTabObj.id);
     },
@@ -541,8 +618,18 @@ export function AppShell({
     if (result.tabs !== tabsRef.current) {
       tabsRef.current = result.tabs;
       setTabs(result.tabs);
-      setRawWorkspaces((curr) => [...curr, createWorkspace(result.activeTabId, result.activeTabId)]);
-      setActiveWorkspaceId(result.activeTabId);
+      const newWsId = createUniqueWorkspaceId(
+        new Set(workspacesRef.current.map((w) => w.id)),
+        result.activeTabId,
+      );
+      setRawWorkspaces((curr) => [
+        ...curr,
+        createWorkspace(
+          result.activeTabId,
+          createUniqueWorkspaceId(new Set(curr.map((w) => w.id)), newWsId),
+        ),
+      ]);
+      setActiveWorkspaceId(newWsId);
       setActiveTab(result.activeTabId);
     } else {
       selectTabOrWorkspace(result.activeTabId);
@@ -849,15 +936,15 @@ export function AppShell({
   };
 
   const detachPaneToTab = useCallback((tabId: string) => {
+    const sourceWs = findWorkspaceByTab(workspacesRef.current, tabId);
     const result = detachTabToNewWorkspace(workspacesRef.current, tabId);
     if (!result.newWorkspaceId) return;
     setRawWorkspaces(result.workspaces);
     setActiveWorkspaceId(result.newWorkspaceId);
     setActiveTab(tabId);
     setZoomedTabByWorkspace((prev) => {
-      const ws = findWorkspaceByTab(workspacesRef.current, tabId);
-      if (!ws || !prev[ws.id]) return prev;
-      return { ...prev, [ws.id]: null };
+      if (!sourceWs || !prev[sourceWs.id]) return prev;
+      return { ...prev, [sourceWs.id]: null };
     });
   }, []);
 
@@ -1035,29 +1122,66 @@ export function AppShell({
       document.body.style.cursor = isHorizontal ? "col-resize" : "row-resize";
       document.body.style.userSelect = "none";
 
+      let rafId: number | null = null;
+      let pendingRatio: number | null = null;
+
+      const applyRatio = (ratio: number) => {
+        setRawWorkspaces((curr) => {
+          let changed = false;
+          const next = curr.map((ws) => {
+            if (ws.id !== wsId) return ws;
+            const nextRoot = updateBranchRatio(ws.root, divider.branchId, ratio);
+            if (nextRoot === ws.root) return ws;
+            changed = true;
+            return { ...ws, root: nextRoot };
+          });
+          return changed ? next : curr;
+        });
+      };
+
       const onMove = (mv: PointerEvent) => {
         const delta = (isHorizontal ? mv.clientX : mv.clientY) - startPos;
         const clampedFirst = Math.min(maxFirst, Math.max(minFirst, startFirst + delta));
-        const nextRatio = clampedFirst / available;
-        setRawWorkspaces((curr) =>
-          curr.map((ws) =>
-            ws.id === wsId
-              ? { ...ws, root: updateBranchRatio(ws.root, divider.branchId, nextRatio) }
-              : ws,
-          ),
-        );
+        pendingRatio = clampedFirst / available;
+        if (rafId === null) {
+          rafId = requestAnimationFrame(() => {
+            rafId = null;
+            if (pendingRatio === null) return;
+            const ratio = pendingRatio;
+            pendingRatio = null;
+            applyRatio(ratio);
+          });
+        }
       };
 
-      const onUp = () => {
+      const cleanup = (flushPending: boolean) => {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        if (flushPending && pendingRatio !== null) {
+          const ratio = pendingRatio;
+          pendingRatio = null;
+          applyRatio(ratio);
+        } else {
+          pendingRatio = null;
+        }
         setActiveDividerId(null);
         document.body.style.cursor = "";
         document.body.style.userSelect = "";
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("blur", onCancel);
       };
+
+      const onUp = () => cleanup(true);
+      const onCancel = () => cleanup(false);
 
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("blur", onCancel);
     },
     [],
   );
@@ -1071,10 +1195,17 @@ export function AppShell({
       const cleanup = () => {
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("blur", onCancel);
         window.removeEventListener("keydown", onKeyDown);
-        setSplitDragPreview(null);
-        setDragGhost(null);
+        updateSplitDragPreview(null);
+        updateDragGhost(null);
         document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+      };
+
+      const onCancel = () => {
+        cleanup();
       };
 
       const onKeyDown = (ke: KeyboardEvent) => {
@@ -1089,14 +1220,15 @@ export function AppShell({
           if (dist < 6) return;
           dragging = true;
           document.body.style.cursor = "grabbing";
+          document.body.style.userSelect = "none";
         }
 
         const tab = tabsRef.current.find((t) => t.id === tabId);
         const titleBarBottom = titleBarRef.current?.getBoundingClientRect().bottom ?? 44;
 
         if (mv.clientY <= titleBarBottom) {
-          setSplitDragPreview(null);
-          setDragGhost({
+          updateSplitDragPreview(null);
+          updateDragGhost({
             tab,
             title: tab?.title ?? "Pane",
             x: mv.clientX,
@@ -1108,8 +1240,8 @@ export function AppShell({
         }
 
         const preview = computeSplitPreviewAt(tabId, mv.clientX, mv.clientY);
-        setSplitDragPreview(preview);
-        setDragGhost({
+        updateSplitDragPreview(preview);
+        updateDragGhost({
           tab,
           title: tab?.title ?? "Pane",
           x: mv.clientX,
@@ -1138,18 +1270,20 @@ export function AppShell({
 
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("blur", onCancel);
       window.addEventListener("keydown", onKeyDown);
     },
-    [commitSplitDrop, computeSplitPreviewAt, detachPaneToTab],
+    [commitSplitDrop, computeSplitPreviewAt, detachPaneToTab, updateDragGhost, updateSplitDragPreview],
   );
 
-  const updateTabSession = (tabId: string, sessionId: string) => {
+  const updateTabSession = useCallback((tabId: string, sessionId: string) => {
     setTabs((curr) =>
       curr.map((t) =>
         t.id === tabId && t.sessionId !== sessionId ? { ...t, sessionId } : t
       )
     );
-  };
+  }, []);
 
   useEffect(() => {
     const refreshVault = () =>
@@ -1397,8 +1531,8 @@ export function AppShell({
         onRenameWorkspace={renameWorkspaceOrTab}
         onReorderWorkspace={reorderWorkspace}
         computeSplitPreviewAt={computeSplitPreviewAt}
-        onSplitPreviewChange={setSplitDragPreview}
-        onDragGhostChange={setDragGhost}
+        onSplitPreviewChange={updateSplitDragPreview}
+        onDragGhostChange={updateDragGhost}
         onCommitSplitDrop={commitSplitDrop}
         platform={platform}
         variant={variant}
@@ -1418,8 +1552,14 @@ export function AppShell({
           <div
             className="relative"
             style={{
-              width: activeLayout && !activeZoomedTabId ? `${activeLayout.canvasWidth}px` : "100%",
-              height: activeLayout && !activeZoomedTabId ? `${activeLayout.canvasHeight}px` : "100%",
+              width:
+                activeLayout && !activeZoomedTabId && activeLayout.canvasWidth > workspaceSize.width
+                  ? `${activeLayout.canvasWidth}px`
+                  : "100%",
+              height:
+                activeLayout && !activeZoomedTabId && activeLayout.canvasHeight > workspaceSize.height
+                  ? `${activeLayout.canvasHeight}px`
+                  : "100%",
               minWidth: "100%",
               minHeight: "100%",
             }}
@@ -1620,10 +1760,11 @@ export function AppShell({
 
       {dragGhost && (
         <TabDragGhost
+          ghostRef={dragGhostElRef}
           tab={dragGhost.tab}
           title={dragGhost.title}
-          x={dragGhost.x}
-          y={dragGhost.y}
+          x={dragGhostPosRef.current.x}
+          y={dragGhostPosRef.current.y}
           hint={dragGhost.hint}
           canFit={dragGhost.canFit}
           isGrid={dragGhost.isGrid}
@@ -1741,7 +1882,7 @@ function TitleBar({
   const dragRegion = isQuickTerminal ? {} : { "data-tauri-drag-region": true };
 
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(PointerSensor, TAB_POINTER_SENSOR_OPTIONS),
   );
 
   // Track pointer position during an active tab drag so dragging a single tab
@@ -1749,6 +1890,18 @@ function TitleBar({
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
   const lastPreviewRef = useRef<SplitDragPreview | null>(null);
   const pointerOutsideBarRef = useRef(false);
+  const workspacesRef = useRef(workspaces);
+  const tabsByIdRef = useRef(tabsById);
+  const computeSplitPreviewAtRef = useRef(computeSplitPreviewAt);
+  const onCommitSplitDropRef = useRef(onCommitSplitDrop);
+  const onReorderWorkspaceRef = useRef(onReorderWorkspace);
+  useEffect(() => {
+    workspacesRef.current = workspaces;
+    tabsByIdRef.current = tabsById;
+    computeSplitPreviewAtRef.current = computeSplitPreviewAt;
+    onCommitSplitDropRef.current = onCommitSplitDrop;
+    onReorderWorkspaceRef.current = onReorderWorkspace;
+  });
 
   const clearActiveDragTracking = useCallback(() => {
     activeDragCleanupRef.current?.();
@@ -1789,72 +1942,96 @@ function TitleBar({
     });
   };
 
-  const handleDragStart = (event: { active: { id: string | number } }) => {
-    clearActiveDragTracking();
-    const wsId = String(event.active.id);
-    const ws = workspaces.find((item) => item.id === wsId);
-    if (!ws) return;
-    const leafIds = collectLeafTabIds(ws.root);
-    if (leafIds.length !== 1) return;
-    const sourceTabId = leafIds[0];
-    const sourceTab = tabsById.get(sourceTabId);
-    if (!canSplitTab(sourceTab)) return;
+  const handleDragStart = useCallback(
+    (event: { active: { id: string | number } }) => {
+      clearActiveDragTracking();
+      const wsId = String(event.active.id);
+      const ws = workspacesRef.current.find((item) => item.id === wsId);
+      if (!ws) return;
+      const leafIds = collectLeafTabIds(ws.root);
+      if (leafIds.length !== 1) return;
+      const sourceTabId = leafIds[0];
+      const sourceTab = tabsByIdRef.current.get(sourceTabId);
+      if (!canSplitTab(sourceTab)) return;
 
-    const onMove = (mv: PointerEvent) => {
-      const barBottom = barRef.current?.getBoundingClientRect().bottom ?? 44;
-      const outside = mv.clientY > barBottom + 6;
-      pointerOutsideBarRef.current = outside;
-      if (!outside) {
-        lastPreviewRef.current = null;
-        onSplitPreviewChange(null);
-        onDragGhostChange(null);
+      const onMove = (mv: PointerEvent) => {
+        const barBottom = barRef.current?.getBoundingClientRect().bottom ?? 44;
+        const outside = mv.clientY > barBottom + 6;
+        pointerOutsideBarRef.current = outside;
+        if (!outside) {
+          lastPreviewRef.current = null;
+          onSplitPreviewChange(null);
+          onDragGhostChange(null);
+          return;
+        }
+
+        const preview = computeSplitPreviewAtRef.current(sourceTabId, mv.clientX, mv.clientY);
+        lastPreviewRef.current = preview;
+        onSplitPreviewChange(preview);
+        onDragGhostChange({
+          tab: sourceTab,
+          title: sourceTab?.title ?? "Tab",
+          x: mv.clientX,
+          y: mv.clientY,
+          hint: preview
+            ? preview.canFit
+              ? `Split ${preview.zone}`
+              : "Too small"
+            : undefined,
+          canFit: preview ? preview.canFit : true,
+        });
+      };
+
+      const onAbort = () => {
+        clearActiveDragTracking();
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointercancel", onAbort);
+      window.addEventListener("blur", onAbort);
+      activeDragCleanupRef.current = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointercancel", onAbort);
+        window.removeEventListener("blur", onAbort);
+      };
+    },
+    [barRef, clearActiveDragTracking, onDragGhostChange, onSplitPreviewChange],
+  );
+
+  const handleDragEnd = useCallback(
+    (e: DragEndEvent) => {
+      const preview = lastPreviewRef.current;
+      const wasOutsideBar = pointerOutsideBarRef.current;
+      clearActiveDragTracking();
+
+      if (wasOutsideBar) {
+        if (preview) onCommitSplitDropRef.current(preview);
         return;
       }
 
-      const preview = computeSplitPreviewAt(sourceTabId, mv.clientX, mv.clientY);
-      lastPreviewRef.current = preview;
-      onSplitPreviewChange(preview);
-      onDragGhostChange({
-        tab: sourceTab,
-        title: sourceTab?.title ?? "Tab",
-        x: mv.clientX,
-        y: mv.clientY,
-        hint: preview
-          ? preview.canFit
-            ? `Split ${preview.zone}`
-            : "Too small"
-          : undefined,
-        canFit: preview ? preview.canFit : true,
-      });
-    };
+      const { active, over } = e;
+      if (!over || active.id === over.id) return;
+      onReorderWorkspaceRef.current(String(active.id), String(over.id));
+    },
+    [clearActiveDragTracking],
+  );
 
-    window.addEventListener("pointermove", onMove);
-    activeDragCleanupRef.current = () => {
-      window.removeEventListener("pointermove", onMove);
-    };
-  };
-
-  const handleDragEnd = (e: DragEndEvent) => {
-    const preview = lastPreviewRef.current;
-    const wasOutsideBar = pointerOutsideBarRef.current;
+  const handleDragCancel = useCallback(() => {
     clearActiveDragTracking();
+  }, [clearActiveDragTracking]);
 
-    if (wasOutsideBar) {
-      if (preview) onCommitSplitDrop(preview);
-      return;
-    }
-
-    const { active, over } = e;
-    if (!over || active.id === over.id) return;
-    onReorderWorkspace(String(active.id), String(over.id));
-  };
-
-  const handleDragCancel = () => {
-    clearActiveDragTracking();
-  };
-
-  const pinnedWorkspaces = workspaces.filter((ws) => !getWorkspaceClosable(ws, tabsById));
-  const closableWorkspaces = workspaces.filter((ws) => getWorkspaceClosable(ws, tabsById));
+  const pinnedWorkspaces = useMemo(
+    () => workspaces.filter((ws) => !getWorkspaceClosable(ws, tabsById)),
+    [workspaces, tabsById],
+  );
+  const closableWorkspaces = useMemo(
+    () => workspaces.filter((ws) => getWorkspaceClosable(ws, tabsById)),
+    [workspaces, tabsById],
+  );
+  const closableWorkspaceIds = useMemo(
+    () => closableWorkspaces.map((ws) => ws.id),
+    [closableWorkspaces],
+  );
   const carouselRef = useRef<HTMLDivElement | null>(null);
   const carouselTrackRef = useRef<HTMLDivElement | null>(null);
   const [tabsOverflow, setTabsOverflow] = useState(false);
@@ -2012,13 +2189,14 @@ function TitleBar({
               <DndContext
                 sensors={sensors}
                 collisionDetection={closestCenter}
-                modifiers={[restrictToHorizontalAxis, restrictToParentElement]}
+                modifiers={TAB_DND_MODIFIERS}
+                autoScroll={false}
                 onDragStart={handleDragStart}
                 onDragEnd={handleDragEnd}
                 onDragCancel={handleDragCancel}
               >
                 <SortableContext
-                  items={closableWorkspaces.map((ws) => ws.id)}
+                  items={closableWorkspaceIds}
                   strategy={horizontalListSortingStrategy}
                 >
                   {closableWorkspaces.map((ws) => {
@@ -2443,6 +2621,15 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
 
   const canSplit = canSplitTab(tab);
 
+  const composedChipRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      setNodeRef?.(node);
+      if (typeof ref === "function") ref(node);
+      else if (ref) (ref as React.MutableRefObject<HTMLDivElement | null>).current = node;
+    },
+    [setNodeRef, ref],
+  );
+
   const renderIcon = () => {
     if (splitSummary === "grid") {
       return <LayoutGrid className="h-3.5 w-3.5 shrink-0 text-primary" />;
@@ -2462,11 +2649,7 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
         <div
           data-tab-id={chipId}
           data-homai-open={homaiOpen ? "true" : undefined}
-          ref={(node) => {
-            setNodeRef?.(node);
-            if (typeof ref === "function") ref(node);
-            else if (ref) (ref as React.MutableRefObject<HTMLElement | null>).current = node;
-          }}
+          ref={composedChipRef}
           style={style}
           {...(dragAttributes ?? {})}
           {...(closable && !editing ? dragListeners : {})}
