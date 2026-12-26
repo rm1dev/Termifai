@@ -7,7 +7,6 @@ import { SftpView } from "@/features/sftp/SftpView";
 import type { TerminalCwdRequestPayload } from "@/lib/api/sftp";
 import { subscribe } from "@/lib/api/transport";
 import {
-  formatShortcutLabel,
   isShortcutMatch,
   loadShortcuts,
   shortcutsChangedEvent,
@@ -114,6 +113,10 @@ export function TerminalWithFloatingSftp({
     [buildCwdRequest, tab.hostId],
   );
 
+  const showFloatingSftp = useCallback(() => {
+    setFloatingSftp((prev) => (prev.mounted ? { ...prev, isOpen: true } : prev));
+  }, []);
+
   const hideFloatingSftp = useCallback(() => {
     setFloatingSftp((prev) => (prev.mounted ? { ...prev, isOpen: false } : prev));
     setTerminalFocusBump((v) => v + 1);
@@ -172,20 +175,22 @@ export function TerminalWithFloatingSftp({
       const isXtermInput = Boolean(target?.closest(".xterm"));
       if (isEditable && !isXtermInput) return;
 
-      if (!isShortcutMatch(event, shortcutsRef.current["open-sftp-here"])) return;
+      if (!isShortcutMatch(event, shortcutsRef.current["toggle-floating-panel"])) return;
       event.preventDefault();
       event.stopPropagation();
 
       const current = floatingSftpRef.current;
       if (current.mounted && current.isOpen) {
         hideFloatingSftp();
+      } else if (current.mounted) {
+        showFloatingSftp();
       } else {
         openOrSyncSftp(cwdReaderRef.current?.() ?? null);
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [hideFloatingSftp, openOrSyncSftp, tab.hostId]);
+  }, [hideFloatingSftp, openOrSyncSftp, showFloatingSftp, tab.hostId]);
 
   const syntheticSftpTab = useMemo<AppTab>(
     () => ({
@@ -259,7 +264,7 @@ export function TerminalWithFloatingSftp({
           title={tab.connectionTitle || tab.title || "SFTP"}
           subtitle={remotePath || undefined}
           icon={<Folder className="h-3.5 w-3.5 text-[oklch(0.65_0.12_145)]" />}
-          shortcutHint={formatShortcutLabel(shortcuts["open-sftp-here"])}
+          shortcut={shortcuts["toggle-floating-panel"]}
           headerActions={
             <>
               <button

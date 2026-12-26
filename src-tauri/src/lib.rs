@@ -212,6 +212,17 @@ fn write_to_session(
 }
 
 #[tauri::command]
+fn silent_cd_session(
+    state: State<AppState>,
+    session_id: String,
+    path: String,
+    clear_screen: Option<bool>,
+) -> Result<(), String> {
+    let manager = state.pty_manager.lock().unwrap();
+    manager.silent_cd(&session_id, &path, clear_screen.unwrap_or(false))
+}
+
+#[tauri::command]
 fn resize_session(
     state: State<AppState>,
     session_id: String,
@@ -3412,6 +3423,7 @@ pub fn run() {
             take_pending_open_folders,
             create_session,
             write_to_session,
+            silent_cd_session,
             resize_session,
             close_session,
             new_window,

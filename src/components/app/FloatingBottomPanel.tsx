@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ChevronDown, Maximize2, Minimize2, X } from "lucide-react";
+import { formatShortcut, formatShortcutLabel, type ShortcutBinding } from "@/lib/shortcuts";
 
 interface FloatingBottomPanelProps {
   panelKind: "terminal" | "sftp";
@@ -8,7 +9,7 @@ interface FloatingBottomPanelProps {
   title: string;
   subtitle?: string;
   icon: React.ReactNode;
-  shortcutHint?: string;
+  shortcut?: ShortcutBinding;
   headerActions?: React.ReactNode;
   onHide: () => void;
   onClose: () => void;
@@ -40,7 +41,7 @@ export function FloatingBottomPanel({
   title,
   subtitle,
   icon,
-  shortcutHint,
+  shortcut,
   headerActions,
   onHide,
   onClose,
@@ -163,10 +164,26 @@ export function FloatingBottomPanel({
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {headerActions}
-          {shortcutHint && (
-            <kbd className="hidden rounded border border-border bg-[var(--color-surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline-block">
-              {shortcutHint}
-            </kbd>
+          {shortcut && (
+            <span
+              dir="ltr"
+              aria-label={`Shortcut ${formatShortcutLabel(shortcut)}`}
+              title={`Toggle panel (${formatShortcutLabel(shortcut)})`}
+              className="mr-0.5 hidden items-center gap-1 sm:inline-flex"
+            >
+              {formatShortcut(shortcut).map((key, idx) => (
+                <kbd
+                  key={`${key}-${idx}`}
+                  className="inline-flex h-5 min-w-5 items-center justify-center rounded border border-border bg-[var(--color-surface-2)] px-1.5 font-sans text-[11px] font-medium leading-none text-muted-foreground"
+                >
+                  {key === "`" ? (
+                    <span className="translate-y-[2.5px] font-mono text-[13px] leading-none">`</span>
+                  ) : (
+                    key
+                  )}
+                </kbd>
+              ))}
+            </span>
           )}
           <button
             type="button"

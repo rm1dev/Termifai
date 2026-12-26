@@ -19,8 +19,7 @@ export type ShortcutActionId =
   | "find-in-terminal"
   | "find-next"
   | "find-previous"
-  | "open-terminal-here"
-  | "open-sftp-here";
+  | "toggle-floating-panel";
 
 export interface ShortcutBinding {
   key: string;
@@ -141,16 +140,10 @@ export const shortcutDefinitions: ShortcutDefinition[] = [
     defaultBinding: cmdOrCtrl("g", { shiftKey: true, code: "KeyG" }),
   },
   {
-    id: "open-terminal-here",
-    label: "Open terminal here",
-    description: "Toggle the floating terminal in the current SFTP folder",
-    defaultBinding: cmdOrCtrl("t", { shiftKey: true, code: "KeyT" }),
-  },
-  {
-    id: "open-sftp-here",
-    label: "Open SFTP here",
-    description: "Toggle the floating SFTP browser in the host terminal's current folder",
-    defaultBinding: cmdOrCtrl("e", { shiftKey: true, code: "KeyE" }),
+    id: "toggle-floating-panel",
+    label: "Toggle floating panel",
+    description: "Toggle the floating Terminal in SFTP or floating SFTP in a host terminal",
+    defaultBinding: binding("`", { ctrlKey: true, code: "Backquote" }),
   },
 ];
 
@@ -211,17 +204,31 @@ export function formatShortcut(binding: ShortcutBinding) {
   return keys;
 }
 
+const MAC_SYMBOL_KEYS = new Set(["⌘", "⌥", "⇧", "⌃"]);
+
 export function formatShortcutLabel(binding: ShortcutBinding): string {
-  return formatShortcut(binding).join(isMac ? "" : "+");
+  const parts = formatShortcut(binding);
+  if (!isMac) return parts.join("+");
+  const compactMac =
+    parts.length > 0 &&
+    parts.slice(0, -1).every((part) => MAC_SYMBOL_KEYS.has(part)) &&
+    (parts[parts.length - 1].length === 1 || MAC_SYMBOL_KEYS.has(parts[parts.length - 1]));
+  return parts.join(compactMac ? "" : "+");
 }
 
 export function isShortcutMatch(event: KeyboardEvent, binding: ShortcutBinding) {
   const eventKey = keyFromEvent(event);
   const bindingKey = normalizeKey(binding.key);
+  const codeMatches =
+    !binding.code ||
+    event.code === binding.code ||
+    (binding.code === "Backquote" &&
+      event.code === "IntlBackslash" &&
+      normalizeKey(event.key) === "`");
 
   return (
     eventKey === bindingKey &&
-    (!binding.code || event.code === binding.code) &&
+    codeMatches &&
     event.metaKey === binding.metaKey &&
     event.ctrlKey === binding.ctrlKey &&
     event.altKey === binding.altKey &&
@@ -304,6 +311,20 @@ function normalizeKey(key: string) {
   return key.length === 1 ? key.toLowerCase() : key;
 }
 
+const CODE_TO_KEY: Record<string, string> = {
+  Backquote: "`",
+  Minus: "-",
+  Equal: "=",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Backslash: "\\",
+  Semicolon: ";",
+  Quote: "'",
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+};
+
 function keyFromEvent(event: KeyboardEvent) {
   if (event.code.startsWith("Key") && event.code.length === 4) {
     return event.code.slice(3).toLowerCase();
@@ -311,6 +332,10 @@ function keyFromEvent(event: KeyboardEvent) {
 
   if (event.code.startsWith("Digit") && event.code.length === 6) {
     return event.code.slice(5);
+  }
+
+  if (event.code in CODE_TO_KEY) {
+    return CODE_TO_KEY[event.code];
   }
 
   return normalizeKey(event.key);

@@ -777,9 +777,13 @@ export function SettingsWindow() {
                 formatShortcut(settings.binding).map((key, i) => (
                   <kbd
                     key={`${action}-${i}`}
-                    className="rounded-md border border-border bg-[var(--color-surface-2)] px-2 py-1 font-mono text-xs text-muted-foreground shadow-sm"
+                    className="inline-flex h-6 min-w-6 items-center justify-center rounded-md border border-border bg-[var(--color-surface-2)] px-2 font-sans text-xs font-medium leading-none text-muted-foreground shadow-sm"
                   >
-                    {key}
+                    {key === "`" ? (
+                      <span className="translate-y-[2.5px] font-mono text-sm leading-none">`</span>
+                    ) : (
+                      key
+                    )}
                   </kbd>
                 ))
               )}
@@ -1083,12 +1087,16 @@ export function SettingsWindow() {
                               Press keys...
                             </span>
                           ) : (
-                            formatShortcut(shortcuts[shortcut.id]).map((key) => (
+                            formatShortcut(shortcuts[shortcut.id]).map((key, i) => (
                               <kbd
-                                key={`${shortcut.id}-${key}`}
-                                className="rounded-md border border-border bg-[var(--color-surface-2)] px-2 py-1 font-mono text-xs text-muted-foreground shadow-sm"
+                                key={`${shortcut.id}-${i}`}
+                                className="inline-flex h-6 min-w-6 items-center justify-center rounded-md border border-border bg-[var(--color-surface-2)] px-2 font-sans text-xs font-medium leading-none text-muted-foreground shadow-sm"
                               >
-                                {key}
+                                {key === "`" ? (
+                                  <span className="translate-y-[2.5px] font-mono text-sm leading-none">`</span>
+                                ) : (
+                                  key
+                                )}
                               </kbd>
                             ))
                           )}

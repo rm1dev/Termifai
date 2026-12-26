@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { Host } from "../src/components/app/types";
 import {
   defaultShortcuts,
+  formatShortcutLabel,
   isShortcutMatch,
   shortcutDefinitions,
   type ShortcutBinding,
@@ -9,6 +10,8 @@ import {
 import {
   extractRemotePathFromPromptLines,
   extractRemotePathFromTitle,
+  isLikelyShellPromptPrefix,
+  isTerminalIdleAtPrompt,
   joinRemotePath,
   parseOsc7Path,
 } from "../src/lib/terminal-cwd";
@@ -26,27 +29,30 @@ function makeKeyEvent(overrides: Partial<ShortcutBinding>): KeyboardEvent {
 }
 
 describe("floating panel shortcuts", () => {
-  test("open-terminal-here and open-sftp-here are registered with Shift+T and Shift+E", () => {
-    const termDef = shortcutDefinitions.find((d) => d.id === "open-terminal-here");
-    const sftpDef = shortcutDefinitions.find((d) => d.id === "open-sftp-here");
-    expect(termDef).toBeDefined();
-    expect(sftpDef).toBeDefined();
-    expect(termDef?.label).toBe("Open terminal here");
-    expect(sftpDef?.label).toBe("Open SFTP here");
-    expect(defaultShortcuts["open-terminal-here"].code).toBe("KeyT");
-    expect(defaultShortcuts["open-terminal-here"].shiftKey).toBe(true);
-    expect(defaultShortcuts["open-sftp-here"].code).toBe("KeyE");
-    expect(defaultShortcuts["open-sftp-here"].shiftKey).toBe(true);
+  test("toggle-floating-panel replaces open-terminal-here and open-sftp-here with Ctrl+`", () => {
+    const toggleDef = shortcutDefinitions.find((d) => d.id === "toggle-floating-panel");
+    const ids = shortcutDefinitions.map((d) => d.id as string);
+    expect(toggleDef).toBeDefined();
+    expect(ids).not.toContain("open-terminal-here");
+    expect(ids).not.toContain("open-sftp-here");
+    expect(toggleDef?.label).toBe("Toggle floating panel");
+    const binding = defaultShortcuts["toggle-floating-panel"];
+    expect(binding.key).toBe("`");
+    expect(binding.code).toBe("Backquote");
+    expect(binding.ctrlKey).toBe(true);
+    expect(binding.metaKey).toBe(false);
+    expect(binding.altKey).toBe(false);
+    expect(binding.shiftKey).toBe(false);
+    expect(formatShortcutLabel(binding)).toBe("Ctrl+`");
   });
 
-  test("matches bindings across English and Persian keyboard layouts via event.code", () => {
-    const termBinding = defaultShortcuts["open-terminal-here"];
-    const sftpBinding = defaultShortcuts["open-sftp-here"];
+  test("matches Ctrl+` across English ANSI, Persian, and ISO layouts and rejects Ctrl+Shift+`", () => {
+    const toggleBinding = defaultShortcuts["toggle-floating-panel"];
 
-    expect(isShortcutMatch(makeKeyEvent({ ...termBinding, key: "ف", code: "KeyT" }), termBinding)).toBe(true);
-    expect(isShortcutMatch(makeKeyEvent({ ...sftpBinding, key: "ث", code: "KeyE" }), sftpBinding)).toBe(true);
-    expect(isShortcutMatch(makeKeyEvent({ ...termBinding, shiftKey: false }), termBinding)).toBe(false);
-    expect(isShortcutMatch(makeKeyEvent({ ...sftpBinding, shiftKey: false }), sftpBinding)).toBe(false);
+    expect(isShortcutMatch(makeKeyEvent({ ...toggleBinding, key: "`", code: "Backquote" }), toggleBinding)).toBe(true);
+    expect(isShortcutMatch(makeKeyEvent({ ...toggleBinding, key: "پ", code: "Backquote" }), toggleBinding)).toBe(true);
+    expect(isShortcutMatch(makeKeyEvent({ ...toggleBinding, key: "`", code: "IntlBackslash" }), toggleBinding)).toBe(true);
+    expect(isShortcutMatch(makeKeyEvent({ ...toggleBinding, shiftKey: true }), toggleBinding)).toBe(false);
   });
 
   test("default shortcuts have no colliding bindings", () => {
@@ -97,6 +103,72 @@ describe("terminal CWD parsers", () => {
     expect(joinRemotePath("/opt/test/", "config.yaml")).toBe("/opt/test/config.yaml");
     expect(joinRemotePath("/opt/test", "/logs")).toBe("/opt/test/logs");
   });
+
+  test("isLikelyShellPromptPrefix accepts shell prompts and rejects REPL/continuation/password prompts", () => {
+    for (const prompt of [
+      "root@devbox:/opt/containerd# ",
+      "alice@prod:~/app$ ",
+      "ops@srv % ",
+      "➜  termifai git:(develop) ❯ ",
+      "λ ",
+      "PS C:\\Users\\admin> ",
+      "C:\\dev\\termifai> ",
+      "user@host /opt> ",
+    ]) {
+      expect(isLikelyShellPromptPrefix(prompt)).toBe(true);
+    }
+
+    for (const nonPrompt of [
+      "",
+      "64 bytes from 8.8.8.8: icmp_seq=10 ttl=115 time=62.5 ms",
+      ">>> ",
+      "... ",
+      "> ",
+      "dquote> ",
+      "pipe> ",
+      "heredoc> ",
+      "mysql> ",
+      "MariaDB [app]> ",
+      "sqlite> ",
+      "postgres=# ",
+      "mydb=> ",
+      "(gdb) ",
+      "Password: ",
+    ]) {
+      expect(isLikelyShellPromptPrefix(nonPrompt)).toBe(false);
+    }
+  });
+
+  test("isTerminalIdleAtPrompt blocks busy commands, alternate buffer, active input, and recent output", () => {
+    const idleBase = {
+      isAlternateBuffer: false,
+      isLineTrackerAtStart: true,
+      cursorX: 25,
+      lineBeforeCursor: "root@devbox:/opt/test# ",
+      lineAfterCursor: "",
+      awaitingOsc7AfterCommand: false,
+      msSinceLastOutput: 500,
+    };
+
+    expect(isTerminalIdleAtPrompt(idleBase)).toBe(true);
+    // Running ping / sleep / tail -f
+    expect(isTerminalIdleAtPrompt({ ...idleBase, cursorX: 0, lineBeforeCursor: "" })).toBe(false);
+    expect(
+      isTerminalIdleAtPrompt({
+        ...idleBase,
+        lineBeforeCursor: "64 bytes from 8.8.8.8: icmp_seq=10 ttl=115 time=62.5 ms",
+      }),
+    ).toBe(false);
+    expect(isTerminalIdleAtPrompt({ ...idleBase, awaitingOsc7AfterCommand: true })).toBe(false);
+    expect(isTerminalIdleAtPrompt({ ...idleBase, msSinceLastOutput: 20 })).toBe(false);
+    expect(isTerminalIdleAtPrompt({ ...idleBase, isAlternateBuffer: true })).toBe(false);
+    expect(isTerminalIdleAtPrompt({ ...idleBase, isLineTrackerAtStart: false })).toBe(false);
+    expect(isTerminalIdleAtPrompt({ ...idleBase, lineAfterCursor: "ls" })).toBe(false);
+    expect(isTerminalIdleAtPrompt({ ...idleBase, lineBeforeCursor: "mysql> " })).toBe(false);
+    expect(isTerminalIdleAtPrompt({ ...idleBase, lineBeforeCursor: ">>> " })).toBe(false);
+    expect(isTerminalIdleAtPrompt({ ...idleBase, lineBeforeCursor: "dquote> " })).toBe(false);
+    expect(isTerminalIdleAtPrompt({ ...idleBase, lineBeforeCursor: "Password: " })).toBe(false);
+  });
 });
 
 describe("prepareSshTerminalLaunch", () => {
@@ -124,6 +196,7 @@ describe("prepareSshTerminalLaunch", () => {
     expect(launch.command).toContain("PROMPT_COMMAND=");
     expect(launch.command).toContain("]7;file://localhost");
     expect(launch.command).toContain("/opt/my app");
+    expect(launch.command).toContain(">/dev/null 2>&1; printf '");
     expect(launch.command).toContain("tmux -L termifai");
     expect(launch.command).toContain("-p 2222");
   });

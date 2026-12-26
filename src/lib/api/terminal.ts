@@ -32,6 +32,14 @@ export function writeToSession(sessionId: string, data: string): Promise<void> {
   return call<void>("write_to_session", { sessionId, data });
 }
 
+export function silentCdSession(
+  sessionId: string,
+  path: string,
+  clearScreen = false,
+): Promise<void> {
+  return call<void>("silent_cd_session", { sessionId, path, clearScreen });
+}
+
 export function resizeSession(sessionId: string, cols: number, rows: number): Promise<void> {
   return call<void>("resize_session", { sessionId, cols, rows });
 }

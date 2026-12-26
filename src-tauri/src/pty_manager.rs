@@ -45,6 +45,118 @@ pub struct SessionMetadata {
     pub initial_directory: Option<String>,
 }
 
+struct SilentCdFilter {
+    marker: String,
+    clear_screen: bool,
+    pending: String,
+    started_at: std::time::Instant,
+    finished: bool,
+}
+
+impl SilentCdFilter {
+    const MAX_PENDING_BYTES: usize = 16_384;
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+    fn new(marker: String, clear_screen: bool) -> Self {
+        Self {
+            marker,
+            clear_screen,
+            pending: String::new(),
+            started_at: std::time::Instant::now(),
+            finished: false,
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.finished
+    }
+
+    fn feed(&mut self, data: &str) -> String {
+        if self.finished {
+            return data.to_string();
+        }
+        if self.started_at.elapsed() > Self::TIMEOUT {
+            self.finished = true;
+            let mut out = std::mem::take(&mut self.pending);
+            out.push_str(data);
+            return out;
+        }
+        self.pending.push_str(data);
+        if let Some(idx) = self.pending.find(&self.marker) {
+            let after_marker = &self.pending[idx + self.marker.len()..];
+            if after_marker.is_empty() || after_marker == "\r" {
+                return String::new();
+            }
+            let rest = after_marker
+                .strip_prefix("\r\n")
+                .or_else(|| after_marker.strip_prefix('\n'))
+                .unwrap_or(after_marker);
+            let prefix = if self.clear_screen {
+                "\x1b[3J\x1b[2J\x1b[H"
+            } else {
+                "\r\x1b[2K"
+            };
+            self.finished = true;
+            let out = format!("{prefix}{rest}");
+            self.pending.clear();
+            return out;
+        }
+        if self.pending.len() > Self::MAX_PENDING_BYTES {
+            self.finished = true;
+            return std::mem::take(&mut self.pending);
+        }
+        String::new()
+    }
+}
+
+fn silent_cd_display_output(filter: &Mutex<Option<SilentCdFilter>>, data: &str) -> String {
+    if let Ok(mut filter) = filter.lock() {
+        if let Some(display) = filter.as_mut() {
+            let visible = display.feed(data);
+            if display.finished() {
+                *filter = None;
+            }
+            return visible;
+        }
+    }
+    data.to_string()
+}
+
+fn build_silent_cd_payload(
+    shell: termifai_core::homai_shell::TerminalShell,
+    path: &str,
+    nonce: &str,
+) -> Result<(String, String), String> {
+    if path.is_empty() || path.len() > 4096 || path.contains(['\0', '\r', '\n']) {
+        return Err("Invalid directory path".into());
+    }
+    let marker = format!("__TF_CD_{nonce}__");
+    let cmd = match shell {
+        termifai_core::homai_shell::TerminalShell::Posix => {
+            let quoted = format!("'{}'", path.replace('\'', "'\\''"));
+            format!(" cd {quoted} >/dev/null 2>&1; printf '%s%s\\n' '__TF_CD_' '{nonce}__'\r")
+        }
+        termifai_core::homai_shell::TerminalShell::Fish => {
+            let quoted = format!("'{}'", path.replace('\\', "\\\\").replace('\'', "\\'"));
+            format!(" cd {quoted} >/dev/null 2>&1; printf '%s%s\\n' '__TF_CD_' '{nonce}__'\r")
+        }
+        termifai_core::homai_shell::TerminalShell::PowerShell => {
+            let quoted = format!("'{}'", path.replace('\'', "''"));
+            format!(" Set-Location -LiteralPath {quoted} -ErrorAction SilentlyContinue; [Console]::WriteLine('__TF_CD_' + '{nonce}__')\r")
+        }
+        termifai_core::homai_shell::TerminalShell::Unsupported => {
+            if cfg!(windows) {
+                let escaped = path.replace('"', "");
+                format!(" cd /d \"{escaped}\" >nul 2>&1 & echo __TF_CD_%__TF_EMPTY%{nonce}__\r")
+            } else {
+                let quoted = format!("'{}'", path.replace('\'', "'\\''"));
+                format!(" cd {quoted} >/dev/null 2>&1; printf '%s%s\\n' '__TF_CD_' '{nonce}__'\r")
+            }
+        }
+    };
+    Ok((cmd, marker))
+}
+
 struct Session {
     homai_shell: termifai_core::homai_shell::TerminalShell,
     homai_state: Arc<crate::homai_dispatch::SessionState>,
@@ -56,6 +168,7 @@ struct Session {
     initial_directory: Option<String>,
     action_display: Arc<Mutex<Option<termifai_core::homai_display::ActionDisplay>>>,
     snippet_display: Arc<Mutex<Option<crate::snippet_exec::SnippetOutputFilter>>>,
+    silent_cd_display: Arc<Mutex<Option<SilentCdFilter>>>,
     terminal_buffer: Arc<Mutex<termifai_core::homai_terminal_buffer::TerminalBuffer>>,
     alive: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
@@ -295,6 +408,8 @@ impl PtyManager {
         let snippet_display =
             Arc::new(Mutex::new(None::<crate::snippet_exec::SnippetOutputFilter>));
         let snippet_display_for_reader = snippet_display.clone();
+        let silent_cd_display = Arc::new(Mutex::new(None::<SilentCdFilter>));
+        let silent_cd_display_for_reader = silent_cd_display.clone();
         let mut initial_buffer =
             termifai_core::homai_terminal_buffer::TerminalBuffer::new(rows, cols);
         if let Some(secret) = password_for_prompt.as_deref() {
@@ -307,6 +422,7 @@ impl PtyManager {
             homai_state: Default::default(),
             action_display,
             snippet_display,
+            silent_cd_display,
             terminal_buffer,
             input_revision: 0,
             initial_directory: cwd_path,
@@ -612,6 +728,8 @@ impl PtyManager {
                             let visible = action_display_output(&display_for_reader, &data);
                             let visible =
                                 snippet_display_output(&snippet_display_for_reader, &visible);
+                            let visible =
+                                silent_cd_display_output(&silent_cd_display_for_reader, &visible);
                             if !visible.is_empty() {
                                 if let Ok(mut buffer) = buffer_for_reader.lock() {
                                     buffer.feed(&visible);
@@ -811,6 +929,41 @@ impl PtyManager {
         self.write_checked(session_id, data, None, None, None)
     }
 
+    pub fn silent_cd(
+        &self,
+        session_id: &str,
+        path: &str,
+        clear_screen: bool,
+    ) -> Result<(), String> {
+        let mut sessions = self.sessions.lock().map_err(|e| e.to_string())?;
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or("Terminal session no longer exists")?;
+        if !session.alive.load(Ordering::Acquire) {
+            return Err("Terminal session has disconnected".into());
+        }
+        if !session.ready.load(Ordering::Acquire) {
+            return Err("Terminal is still connecting; wait for the shell prompt".into());
+        }
+        check_local_foreground(session)?;
+        let nonce = crate::snippet_exec::short_id();
+        let (payload, marker) = build_silent_cd_payload(session.homai_shell, path, &nonce)?;
+        session.input_revision = session
+            .input_revision
+            .checked_add(1)
+            .ok_or("Terminal input counter exhausted; reconnect")?;
+        *session
+            .silent_cd_display
+            .lock()
+            .map_err(|e| e.to_string())? = Some(SilentCdFilter::new(marker, clear_screen));
+        session
+            .writer
+            .write_all(payload.as_bytes())
+            .map_err(|e| format!("Write failed: {}", e))?;
+        let _ = session.writer.flush();
+        Ok(())
+    }
+
     /// Compare and dispatch under the same session lock. Any user input since
     /// consent invalidates Homai's right to inject into that shell prompt.
     #[cfg(test)]
@@ -944,6 +1097,11 @@ impl PtyManager {
                 .input_revision
                 .checked_add(1)
                 .ok_or("Terminal input counter exhausted; reconnect")?;
+        }
+        if !is_terminal_protocol_report(data) && data.contains('\u{3}') {
+            if let Ok(mut filter) = session.silent_cd_display.lock() {
+                *filter = None;
+            }
         }
         if let Some(display) = display {
             *session.action_display.lock().map_err(|e| e.to_string())? = Some(display);
@@ -2025,6 +2183,7 @@ mod tests {
                 initial_directory: None,
                 action_display: Default::default(),
                 snippet_display: Default::default(),
+                silent_cd_display: Default::default(),
                 terminal_buffer: Arc::new(Mutex::new(
                     termifai_core::homai_terminal_buffer::TerminalBuffer::new(24, 80),
                 )),
@@ -2311,6 +2470,7 @@ mod tests {
                 initial_directory: None,
                 action_display: display,
                 snippet_display: Default::default(),
+                silent_cd_display: Default::default(),
                 terminal_buffer: Arc::new(Mutex::new(
                     termifai_core::homai_terminal_buffer::TerminalBuffer::new(24, 160),
                 )),
@@ -2502,6 +2662,7 @@ mod tests {
                 initial_directory: None,
                 action_display: display,
                 snippet_display: Default::default(),
+                silent_cd_display: Default::default(),
                 terminal_buffer: Arc::new(Mutex::new(
                     termifai_core::homai_terminal_buffer::TerminalBuffer::new(24, 80),
                 )),
@@ -2675,6 +2836,7 @@ mod tests {
                 initial_directory: None,
                 action_display: Default::default(),
                 snippet_display: Default::default(),
+                silent_cd_display: Default::default(),
                 terminal_buffer: Arc::new(Mutex::new(
                     termifai_core::homai_terminal_buffer::TerminalBuffer::new(24, 80),
                 )),
@@ -2904,6 +3066,7 @@ mod tests {
                 initial_directory: None,
                 action_display: Default::default(),
                 snippet_display: Default::default(),
+                silent_cd_display: Default::default(),
                 terminal_buffer: Arc::new(Mutex::new(
                     termifai_core::homai_terminal_buffer::TerminalBuffer::new(24, 80),
                 )),
@@ -2931,5 +3094,66 @@ mod tests {
         assert!(mgr.write_to_session("t1", "must-not-run\r").is_err());
         mgr.kill_all();
         assert!(mgr.sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn silent_cd_filter_hides_echo_and_marker_across_all_splits() {
+        let nonce = "a1b2c3d4";
+        let marker = format!("__TF_CD_{nonce}__");
+        let raw = format!(
+            " cd '/opt/test' >/dev/null 2>&1; printf '%s%s\\n' '__TF_CD_' '{nonce}__'\r\n{marker}\r\nroot@devbox:/opt/test# "
+        );
+        for (clear_screen, expected_prefix) in
+            [(false, "\r\x1b[2K"), (true, "\x1b[3J\x1b[2J\x1b[H")]
+        {
+            let expected = format!("{expected_prefix}root@devbox:/opt/test# ");
+            for split in raw.char_indices().map(|(idx, _)| idx).chain([raw.len()]) {
+                let mut filter = SilentCdFilter::new(marker.clone(), clear_screen);
+                let out = filter.feed(&raw[..split]) + &filter.feed(&raw[split..]);
+                assert_eq!(out, expected, "split={split}, clear_screen={clear_screen}");
+                assert!(filter.finished());
+            }
+        }
+        // Verify splitting specifically between '\r' and '\n' after the marker does not leak '\n'.
+        let marker_end = raw.find(&marker).unwrap() + marker.len();
+        let mut filter = SilentCdFilter::new(marker, false);
+        let first = filter.feed(&raw[..marker_end + 1]);
+        assert_eq!(first, "");
+        assert!(!filter.finished());
+        let second = filter.feed(&raw[marker_end + 1..]);
+        assert_eq!(second, "\r\x1b[2Kroot@devbox:/opt/test# ");
+        assert!(filter.finished());
+    }
+
+    #[test]
+    fn build_silent_cd_payload_never_contains_literal_marker() {
+        let nonce = "deadbeef";
+        for shell in [
+            termifai_core::homai_shell::TerminalShell::Posix,
+            termifai_core::homai_shell::TerminalShell::Fish,
+            termifai_core::homai_shell::TerminalShell::PowerShell,
+            termifai_core::homai_shell::TerminalShell::Unsupported,
+        ] {
+            let (payload, marker) =
+                build_silent_cd_payload(shell, "/opt/my app's dir", nonce).expect("payload");
+            assert_eq!(marker, format!("__TF_CD_{nonce}__"));
+            assert!(
+                !payload.contains(&marker),
+                "payload for {shell:?} must not contain literal marker: {payload}"
+            );
+            assert!(payload.ends_with('\r'));
+        }
+        assert!(build_silent_cd_payload(
+            termifai_core::homai_shell::TerminalShell::Posix,
+            "/opt/bad\npath",
+            nonce,
+        )
+        .is_err());
+        assert!(build_silent_cd_payload(
+            termifai_core::homai_shell::TerminalShell::Posix,
+            "",
+            nonce,
+        )
+        .is_err());
     }
 }

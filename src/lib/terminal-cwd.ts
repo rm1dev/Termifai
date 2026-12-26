@@ -136,3 +136,49 @@ export function joinRemotePath(baseDir: string, name: string): string {
   if (!baseDir || baseDir === "/") return `/${cleanName}`;
   return `${baseDir.replace(/\/+$/, "")}/${cleanName}`;
 }
+
+export function isLikelyShellPromptPrefix(lineBeforeCursor: string): boolean {
+  const trimmed = lineBeforeCursor.trim();
+  if (!trimmed || trimmed.length > 240) return false;
+  if (/^(?:>>>|\.\.\.)$/.test(trimmed)) return false;
+  if (
+    /^(?:[a-z_]*quote|heredoc|pipe|cmdsubst|subsh|then|else|do|for|while|if|case|function|select|until|cursh|math)?\s*>$/i.test(
+      trimmed,
+    )
+  ) {
+    return false;
+  }
+  if (
+    /^(?:mysql|mariadb(?:\s*\[[^\]]*\])?|sqlite3?|ftp|sftp|smb|telnet|redis[^>\s]*|irb[^>\s]*|pry[^>\s]*|\((?:gdb|lldb|pdb|ipdb)\)|ghci|lua|julia|scala)\s*>$/i.test(
+      trimmed,
+    )
+  ) {
+    return false;
+  }
+  if (/^[a-zA-Z0-9_.-]+(?:\([^)]*\))?[=-][#>]$/.test(trimmed)) return false;
+  if (/[$#%❯➜λ]$/.test(trimmed)) return true;
+  return (
+    trimmed.endsWith(">") &&
+    (/[A-Za-z]:\\/.test(trimmed) || /(?:^|[\s:[(])(?:~|\/)/.test(trimmed))
+  );
+}
+
+export interface TerminalIdleCheckInput {
+  isAlternateBuffer: boolean;
+  isLineTrackerAtStart: boolean;
+  cursorX: number;
+  lineBeforeCursor: string;
+  lineAfterCursor: string;
+  awaitingOsc7AfterCommand?: boolean;
+  msSinceLastOutput?: number;
+}
+
+export function isTerminalIdleAtPrompt(input: TerminalIdleCheckInput): boolean {
+  if (input.isAlternateBuffer) return false;
+  if (!input.isLineTrackerAtStart) return false;
+  if (input.cursorX <= 0) return false;
+  if (input.lineAfterCursor.trim().length > 0) return false;
+  if (input.msSinceLastOutput !== undefined && input.msSinceLastOutput < 80) return false;
+  if (input.awaitingOsc7AfterCommand) return false;
+  return isLikelyShellPromptPrefix(input.lineBeforeCursor);
+}

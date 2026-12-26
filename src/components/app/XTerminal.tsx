@@ -14,6 +14,7 @@ import {
   removeKnownHost,
   resizeSession,
   runSnippetScript,
+  silentCdSession,
   writeToSession,
 } from "@/lib/api/terminal";
 import { subscribe, type UnlistenFn } from "@/lib/api/transport";
@@ -21,10 +22,11 @@ import { readClipboardText } from "@/lib/api/clipboard";
 import { writeOnlyOsc52ClipboardProvider } from "@/lib/osc52-clipboard";
 import { open as openExternalUrl } from "@tauri-apps/plugin-shell";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { posixShellQuote, quotePathForShell } from "@/lib/shell-quote";
+import { quotePathForShell } from "@/lib/shell-quote";
 import {
   extractRemotePathFromPromptLines,
   extractRemotePathFromTitle,
+  isTerminalIdleAtPrompt,
   parseOsc7Path,
   type TerminalCwdHint,
 } from "@/lib/terminal-cwd";
@@ -54,7 +56,7 @@ import {
   type AppTheme,
 } from "@/lib/app-theme";
 import {
-  formatShortcut,
+  formatShortcutLabel,
   isShortcutMatch,
   loadShortcuts,
   shortcutsChangedEvent,
@@ -124,7 +126,7 @@ interface Props {
    */
   transparentBackground?: boolean;
   owner: "main" | "quick-terminal";
-  navigateRequest?: { path: string; seq: number };
+  navigateRequest?: { path: string; seq: number; silentIfBusy?: boolean };
   initialPostConnectCd?: string;
   onCwdHintChange?: (hint: TerminalCwdHint) => void;
   cwdReaderRef?: React.MutableRefObject<(() => TerminalCwdHint | null) | null>;
@@ -172,12 +174,15 @@ interface ReconnectState {
 // noise from then on. Persisted so it stays dismissed across restarts.
 const linkHintDismissedKey = "termifai:link-hint-dismissed";
 
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const SHELL_PROMPT_TAIL_RE = /[#$%>❯➜λ]\s*$/;
+
 const menuItemCls =
   "flex cursor-pointer select-none items-center gap-2 rounded px-2.5 py-1.5 text-xs text-foreground outline-none data-[highlighted]:bg-[var(--color-surface-2)] data-[disabled]:pointer-events-none data-[disabled]:opacity-40";
 
 function MenuShortcut({ binding }: { binding?: ShortcutBinding }) {
   if (!binding) return null;
-  return <span className="text-[10px] text-muted-foreground">{formatShortcut(binding)}</span>;
+  return <span className="text-[10px] text-muted-foreground">{formatShortcutLabel(binding)}</span>;
 }
 
 function EnumDropdown({
@@ -353,7 +358,26 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   const initialPostConnectCdRef = useRef(initialPostConnectCd);
   initialPostConnectCdRef.current = initialPostConnectCd;
   const postConnectCdSentRef = useRef(false);
+  const postConnectTailRef = useRef("");
+  const postConnectCdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const postConnectDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const postConnectAwaitingCleanOutputRef = useRef(false);
+  const clearPostConnectTimers = useCallback(() => {
+    if (postConnectCdTimerRef.current) {
+      clearTimeout(postConnectCdTimerRef.current);
+      postConnectCdTimerRef.current = null;
+    }
+    if (postConnectDismissTimerRef.current) {
+      clearTimeout(postConnectDismissTimerRef.current);
+      postConnectDismissTimerRef.current = null;
+    }
+    postConnectAwaitingCleanOutputRef.current = false;
+  }, []);
   const lastNavSeqRef = useRef<number>(navigateRequest?.seq ?? 0);
+  const lastOutputAtRef = useRef<number>(0);
+  const osc7ActiveRef = useRef(false);
+  const awaitingOsc7CommandDoneRef = useRef(false);
+  const sawInterruptSinceEnterRef = useRef(false);
   const isInitializedRef = useRef(false);
   const mountCountRef = useRef(0);
   const notifiedSessionRef = useRef<string | null>(sessionId ?? null);
@@ -528,6 +552,9 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       confirmedSessionRef.current = newSid;
       notifiedSessionRef.current = newSid;
       lineTrackerRef.current = emptyLineTracker();
+      osc7ActiveRef.current = false;
+      awaitingOsc7CommandDoneRef.current = false;
+      sawInterruptSinceEnterRef.current = false;
       onSessionCreatedRef.current?.(newSid);
 
       if (term?.cols && term?.rows) {
@@ -606,6 +633,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
 
       localUnlistenOutput = await onSessionOutput(newSid, (chunk) => {
         if (gen !== reconnectGenerationRef.current) return;
+        if (chunk.length > 0) lastOutputAtRef.current = Date.now();
         termRef.current?.write(chunk);
       });
       localUnlistenExit = await onSessionExited(newSid, () => {
@@ -679,6 +707,8 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       clearTimeout(connectingDismissTimerRef.current);
       connectingDismissTimerRef.current = null;
     }
+    clearPostConnectTimers();
+    postConnectTailRef.current = "";
     if (sessionRef.current) {
       closeSession(sessionRef.current).catch(() => {});
       sessionRef.current = null;
@@ -752,6 +782,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
 
       const unlistenOutput = await onSessionOutput(newSid, (chunk) => {
         if (gen !== reconnectGenerationRef.current) return;
+        if (chunk.length > 0) lastOutputAtRef.current = Date.now();
         termRef.current?.write(chunk);
       });
       const unlistenExit = await onSessionExited(newSid, () => {
@@ -785,6 +816,9 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       confirmedSessionRef.current = info.id;
       notifiedSessionRef.current = info.id;
       lineTrackerRef.current = emptyLineTracker();
+      osc7ActiveRef.current = false;
+      awaitingOsc7CommandDoneRef.current = false;
+      sawInterruptSinceEnterRef.current = false;
       onSessionCreatedRef.current?.(info.id);
       if (term.cols && term.rows) {
         await resizeSession(info.id, term.cols, term.rows);
@@ -928,22 +962,48 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   useEffect(() => {
     if (!navigateRequest || navigateRequest.seq === lastNavSeqRef.current) return;
     lastNavSeqRef.current = navigateRequest.seq;
+    if (!initialConnectDoneRef.current) {
+      if (!postConnectCdSentRef.current) {
+        initialPostConnectCdRef.current = navigateRequest.path;
+      }
+      return;
+    }
     const term = termRef.current;
     const sid = sessionRef.current;
-    if (!term || !sid || !initialConnectDoneRef.current) return;
-    if (term.buffer.active.type === "alternate" || !isAtLineStart(lineTrackerRef.current)) {
-      toast.info("Terminal is busy — return to an empty shell prompt before switching folders.");
+    if (!term || !sid) return;
+    const buf = term.buffer.active;
+    const cursorLine = buf.getLine(buf.baseY + buf.cursorY);
+    const lineBeforeCursor = cursorLine ? cursorLine.translateToString(false, 0, buf.cursorX) : "";
+    const lineAfterCursor = cursorLine ? cursorLine.translateToString(true, buf.cursorX) : "";
+    const isIdle = isTerminalIdleAtPrompt({
+      isAlternateBuffer: buf.type === "alternate",
+      isLineTrackerAtStart: isAtLineStart(lineTrackerRef.current),
+      cursorX: buf.cursorX,
+      lineBeforeCursor,
+      lineAfterCursor,
+      awaitingOsc7AfterCommand:
+        osc7ActiveRef.current &&
+        awaitingOsc7CommandDoneRef.current &&
+        !sawInterruptSinceEnterRef.current,
+      msSinceLastOutput: lastOutputAtRef.current > 0 ? Date.now() - lastOutputAtRef.current : undefined,
+    });
+    if (!isIdle) {
+      if (!navigateRequest.silentIfBusy) {
+        toast.info("Terminal is busy — return to an empty shell prompt before switching folders.");
+      }
       refocusTerminal();
       return;
     }
-    const quoted = hostId ? posixShellQuote(navigateRequest.path) : quotePathForShell(navigateRequest.path);
-    const cmd = `cd ${quoted}\r`;
-    noteInjectedInput(cmd);
-    cwdHintRef.current = { path: navigateRequest.path, authoritative: true };
-    onCwdHintChangeRef.current?.(cwdHintRef.current);
-    writeToSession(sid, cmd).catch((err) => toast.error(String(err)));
+    const targetPath = navigateRequest.path;
+    silentCdSession(sid, targetPath, false)
+      .then(() => {
+        lineTrackerRef.current = emptyLineTracker();
+        cwdHintRef.current = { path: targetPath, authoritative: true };
+        onCwdHintChangeRef.current?.(cwdHintRef.current);
+      })
+      .catch((err) => toast.info(String(err)));
     refocusTerminal();
-  }, [navigateRequest, hostId, refocusTerminal]);
+  }, [navigateRequest, refocusTerminal]);
 
   useEffect(() => {
     findOptionsRef.current = findOptions;
@@ -1397,11 +1457,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
         return false;
       }
 
-      if (shortcuts["open-terminal-here"] && isShortcutMatch(event, shortcuts["open-terminal-here"])) {
-        return false;
-      }
-
-      if (shortcuts["open-sftp-here"] && isShortcutMatch(event, shortcuts["open-sftp-here"])) {
+      if (shortcuts["toggle-floating-panel"] && isShortcutMatch(event, shortcuts["toggle-floating-panel"])) {
         return false;
       }
 
@@ -1641,6 +1697,9 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
     const osc7Disp = term.parser.registerOscHandler(7, (data) => {
       const parsed = parseOsc7Path(data);
       if (parsed) {
+        osc7ActiveRef.current = true;
+        awaitingOsc7CommandDoneRef.current = false;
+        sawInterruptSinceEnterRef.current = false;
         const hint: TerminalCwdHint = { path: parsed, authoritative: true };
         cwdHintRef.current = hint;
         onCwdHintChangeRef.current?.(hint);
@@ -1754,6 +1813,22 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
         return;
       }
 
+      if (data.includes("\x03")) {
+        sawInterruptSinceEnterRef.current = true;
+      }
+      if (data.includes("\r") || data.includes("\n")) {
+        const beforeBreak = data.split(/[\r\n]/)[0] ?? "";
+        const submitted = (lineTrackerRef.current.text + beforeBreak).trim();
+        if (submitted.length > 0) {
+          if (/^(?:exec\s+|sudo\s+(?:-[A-Za-z]+\s+)*)?(?:su|bash|zsh|sh|dash|ash|ksh|fish|csh|tcsh|ssh)\b/.test(submitted)) {
+            osc7ActiveRef.current = false;
+            awaitingOsc7CommandDoneRef.current = false;
+          } else if (osc7ActiveRef.current) {
+            awaitingOsc7CommandDoneRef.current = true;
+            sawInterruptSinceEnterRef.current = false;
+          }
+        }
+      }
       lineTrackerRef.current = applyRawInputToLineTracker(lineTrackerRef.current, data);
       send(data);
 
@@ -1802,6 +1877,36 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
 
     // Create PTY session and subscribe to output
     const setup = async () => {
+      const triggerInitialPostConnectCd = () => {
+        if (destroyed) return;
+        const postCd = initialPostConnectCdRef.current;
+        const readySid = sessionRef.current;
+        if (!postCd || !readySid || postConnectCdSentRef.current || !initialConnectDoneRef.current) {
+          return;
+        }
+        postConnectCdSentRef.current = true;
+        if (postConnectCdTimerRef.current) {
+          clearTimeout(postConnectCdTimerRef.current);
+          postConnectCdTimerRef.current = null;
+        }
+        cwdHintRef.current = { path: postCd, authoritative: true };
+        onCwdHintChangeRef.current?.(cwdHintRef.current);
+        postConnectAwaitingCleanOutputRef.current = true;
+        postConnectDismissTimerRef.current = setTimeout(() => {
+          postConnectDismissTimerRef.current = null;
+          postConnectAwaitingCleanOutputRef.current = false;
+          setIsConnecting(false);
+        }, 1200);
+        silentCdSession(readySid, postCd, true).catch(() => {
+          if (postConnectDismissTimerRef.current) {
+            clearTimeout(postConnectDismissTimerRef.current);
+            postConnectDismissTimerRef.current = null;
+          }
+          postConnectAwaitingCleanOutputRef.current = false;
+          setIsConnecting(false);
+        });
+      };
+
       try {
         if (readyMarker) {
           const unlistenStatus = await onConnectionStatus<ConnectionStatusPayload>(
@@ -1820,18 +1925,21 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
                 initialConnectDoneRef.current = true;
                 unlistenConnectionRef.current?.();
                 unlistenConnectionRef.current = null;
-                const postCd = initialPostConnectCdRef.current;
-                const readySid = sessionRef.current;
-                if (postCd && readySid && !postConnectCdSentRef.current) {
-                  postConnectCdSentRef.current = true;
-                  const cmd = `cd ${posixShellQuote(postCd)}\r`;
-                  noteInjectedInput(cmd);
-                  writeToSession(readySid, cmd).catch(() => {});
+                if (initialPostConnectCdRef.current && !postConnectCdSentRef.current) {
+                  if (SHELL_PROMPT_TAIL_RE.test(postConnectTailRef.current)) {
+                    triggerInitialPostConnectCd();
+                  } else {
+                    postConnectCdTimerRef.current = setTimeout(() => {
+                      postConnectCdTimerRef.current = null;
+                      triggerInitialPostConnectCd();
+                    }, 900);
+                  }
+                } else {
+                  connectingDismissTimerRef.current = setTimeout(() => {
+                    connectingDismissTimerRef.current = null;
+                    setIsConnecting(false);
+                  }, 350);
                 }
-                connectingDismissTimerRef.current = setTimeout(() => {
-                  connectingDismissTimerRef.current = null;
-                  setIsConnecting(false);
-                }, 350);
               } else if (payload.status === "failed") {
                 setIsConnecting(true);
                 setShowConnectionLogs(true);
@@ -1874,7 +1982,26 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
 
           const unlistenOutput = await onSessionOutput(newSid, (chunk) => {
             if (!readyMarker) setIsConnecting(false);
+            if (chunk.length > 0) lastOutputAtRef.current = Date.now();
             term.write(chunk);
+            if (initialPostConnectCdRef.current && !postConnectCdSentRef.current) {
+              postConnectTailRef.current = (
+                postConnectTailRef.current + chunk.replace(ANSI_ESCAPE_RE, "")
+              ).slice(-512);
+              if (initialConnectDoneRef.current && SHELL_PROMPT_TAIL_RE.test(postConnectTailRef.current)) {
+                triggerInitialPostConnectCd();
+              }
+            } else if (
+              postConnectAwaitingCleanOutputRef.current &&
+              chunk.includes("\x1b[3J\x1b[2J\x1b[H")
+            ) {
+              if (postConnectDismissTimerRef.current) {
+                clearTimeout(postConnectDismissTimerRef.current);
+                postConnectDismissTimerRef.current = null;
+              }
+              postConnectAwaitingCleanOutputRef.current = false;
+              setIsConnecting(false);
+            }
           });
           const unlistenExit = await onSessionExited(newSid, () => {
             if (!readyMarker) setIsConnecting(false);
@@ -1953,6 +2080,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
             }
             const unlistenOutput = await onSessionOutput(sid, (chunk) => {
               if (!readyMarker) setIsConnecting(false);
+              if (chunk.length > 0) lastOutputAtRef.current = Date.now();
               term.write(chunk);
             });
             const unlistenExit = await onSessionExited(sid, () => {
@@ -1999,6 +2127,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       if (mountId !== mountCountRef.current) {
         // Strict Mode double-invoke: this mount is old, just clean up
         destroyed = true;
+        clearPostConnectTimers();
         clearTerminalRef.current = null;
         searchAddonRef.current = null;
         highlighterRef.current = null;
@@ -2024,6 +2153,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
         clearTimeout(connectingDismissTimerRef.current);
         connectingDismissTimerRef.current = null;
       }
+      clearPostConnectTimers();
       clearTerminalRef.current = null;
       searchAddonRef.current = null;
       highlighterRef.current = null;
@@ -2620,7 +2750,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
                     }}
                   >
                     <span className="flex-1">Open SFTP Here</span>
-                    <MenuShortcut binding={shortcutsRefLocal.current["open-sftp-here"]} />
+                    <MenuShortcut binding={shortcutsRefLocal.current["toggle-floating-panel"]} />
                   </ContextMenu.Item>
                 </>
               )}

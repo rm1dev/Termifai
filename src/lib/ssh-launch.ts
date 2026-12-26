@@ -60,7 +60,7 @@ export async function prepareSshTerminalLaunch(
   const remoteShellSid = `tf_${options.tabId.replace(/[^a-zA-Z0-9]/g, "").slice(-24)}_${suffix}`;
   const portArg = host.port && host.port !== 22 ? ` -p ${host.port}` : "";
   const cdPart = effectiveWorkingDir
-    ? `cd ${posixShellQuote(effectiveWorkingDir)} 2>/dev/null; `
+    ? `cd ${posixShellQuote(effectiveWorkingDir)} >/dev/null 2>&1; `
     : "";
   const osc7PromptCmd =
     `export TERMIFAI_SID=${remoteShellSid}; ` +
@@ -75,9 +75,9 @@ export async function prepareSshTerminalLaunch(
       ` \\; set-option status off`
     : "";
   const remoteBootstrap = useTmux
-    ? `printf '${readyMarker}\\n'; ${osc7PromptCmd}${cdPart}` +
+    ? `${osc7PromptCmd}${cdPart}printf '${readyMarker}\\n'; ` +
       `if command -v tmux >/dev/null 2>&1; then exec ${tmuxAttach}; else exec ${plainShell}; fi`
-    : `printf '${readyMarker}\\n'; ${osc7PromptCmd}${cdPart}exec ${plainShell}`;
+    : `${osc7PromptCmd}${cdPart}printf '${readyMarker}\\n'; exec ${plainShell}`;
 
   const command = `ssh -v -tt -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=5 -o ServerAliveCountMax=3${keyArg}${portArg} ${posixShellQuote(`${host.user}@${host.hostname}`)} ${posixShellQuote(remoteBootstrap)}`;
 

@@ -31,7 +31,6 @@ import { SftpNewFolderDialog } from "@/components/app/SftpNewFolderDialog";
 import { FloatingBottomPanel } from "@/components/app/FloatingBottomPanel";
 import { XTerminal } from "@/components/app/XTerminal";
 import {
-  formatShortcutLabel,
   isShortcutMatch,
   loadShortcuts,
   shortcutsChangedEvent,
@@ -67,7 +66,7 @@ interface FloatingTerminalState {
   connectionTitle?: string;
   isBastion?: boolean;
   initialPostConnectCd?: string;
-  navigateRequest?: { path: string; seq: number };
+  navigateRequest?: { path: string; seq: number; silentIfBusy?: boolean };
   focusRequest: number;
 }
 
@@ -351,6 +350,7 @@ export function SftpView({
   const [floatingTerminal, setFloatingTerminal] = useState<FloatingTerminalState | null>(null);
   const floatingTerminalRef = useRef<FloatingTerminalState | null>(null);
   floatingTerminalRef.current = floatingTerminal;
+  const floatingTerminalCwdRef = useRef<string | null>(null);
   const navSeqRef = useRef(0);
   const lastSyncCwdSeqRef = useRef<number>(syncCwdRequest?.seq ?? 0);
   const lastUploadTriggerSeqRef = useRef<number>(uploadTriggerSeq);
@@ -385,6 +385,8 @@ export function SftpView({
   const [connectHostTitle, setConnectHostTitle] = useState(tab.sftpHostId ? (tab.title || "SFTP") : "");
   const [connectHostLabel, setConnectHostLabel] = useState("");
   const [remotePath, setRemotePath] = useState("/");
+  const remotePathRef = useRef(remotePath);
+  remotePathRef.current = remotePath;
   const [remoteFiles, setRemoteFiles] = useState<RemoteFileEntry[]>([]);
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [remoteError, setRemoteError] = useState<string | null>(null);
@@ -1189,7 +1191,7 @@ export function SftpView({
       cwdRequest: syncCwdRequest.request,
     })
       .then((resolved) => {
-        if (!cancelled) return loadRemoteDir(resolved);
+        if (!cancelled && resolved !== remotePathRef.current) return loadRemoteDir(resolved);
       })
       .catch(() => {});
     return () => {
@@ -1230,7 +1232,10 @@ export function SftpView({
   }, [remoteOnly]);
 
   const openFloatingTerminal = useCallback(
-    async (target: { kind: "local" | "remote"; path: string }, forceNavigate = true) => {
+    async (
+      target: { kind: "local" | "remote"; path: string },
+      options?: { silentIfBusy?: boolean },
+    ) => {
       if (remoteOnly) return;
       const targetHostId = target.kind === "remote" ? pickedHostId : undefined;
       if (target.kind === "remote" && !targetHostId) {
@@ -1244,22 +1249,24 @@ export function SftpView({
         existing.kind === target.kind &&
         existing.hostId === targetHostId
       ) {
-        const shouldNavigate = forceNavigate || existing.currentPath !== target.path;
+        const currentKnownPath = floatingTerminalCwdRef.current ?? existing.currentPath;
+        const shouldNavigate = currentKnownPath !== target.path;
         const nextNavSeq = shouldNavigate ? ++navSeqRef.current : existing.navigateRequest?.seq;
         setFloatingTerminal({
           ...existing,
           isOpen: true,
-          currentPath: target.path,
+          currentPath: existing.currentPath,
           focusRequest: existing.focusRequest + 1,
           navigateRequest:
             shouldNavigate && nextNavSeq !== undefined
-              ? { path: target.path, seq: nextNavSeq }
+              ? { path: target.path, seq: nextNavSeq, silentIfBusy: options?.silentIfBusy }
               : existing.navigateRequest,
         });
         return;
       }
 
       if (target.kind === "local") {
+        floatingTerminalCwdRef.current = target.path;
         setFloatingTerminal({
           instanceKey: `ft-local-${Date.now()}`,
           isOpen: true,
@@ -1287,6 +1294,7 @@ export function SftpView({
           workingDirectoryOverride: target.path,
           disableTmux: true,
         });
+        floatingTerminalCwdRef.current = target.path;
         setFloatingTerminal({
           instanceKey: `ft-ssh-${host.id}-${Date.now()}`,
           isOpen: true,
@@ -1321,7 +1329,7 @@ export function SftpView({
       const isXtermInput = Boolean(target?.closest(".xterm"));
       if (isEditable && !isXtermInput) return;
 
-      if (!isShortcutMatch(event, shortcutsRef.current["open-terminal-here"])) return;
+      if (!isShortcutMatch(event, shortcutsRef.current["toggle-floating-panel"])) return;
       event.preventDefault();
       event.stopPropagation();
 
@@ -1332,14 +1340,14 @@ export function SftpView({
 
       if (activePane === "remote") {
         if (isConnectedRef.current && pickedHostId) {
-          void openFloatingTerminal({ kind: "remote", path: remotePath }, false);
+          void openFloatingTerminal({ kind: "remote", path: remotePath }, { silentIfBusy: true });
         } else if (isConnecting) {
           toast.info("Wait for SFTP connection to finish");
         } else {
-          void openFloatingTerminal({ kind: "local", path: localPath }, false);
+          void openFloatingTerminal({ kind: "local", path: localPath }, { silentIfBusy: true });
         }
       } else {
-        void openFloatingTerminal({ kind: "local", path: localPath }, false);
+        void openFloatingTerminal({ kind: "local", path: localPath }, { silentIfBusy: true });
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -1689,7 +1697,7 @@ export function SftpView({
           </div>
           <SftpEmptyContextMenu
             onOpenTerminal={() => void openFloatingTerminal({ kind: "local", path: localPath })}
-            openTerminalShortcut={shortcuts["open-terminal-here"]}
+            openTerminalShortcut={shortcuts["toggle-floating-panel"]}
             onNewFolder={() => setNewFolderTarget("local")}
             onRefresh={() => void loadLocalDir(localPath)}
           >
@@ -1724,7 +1732,7 @@ export function SftpView({
                     onOpen={() => handleOpenLocal(f.path)}
                     onOpenWith={() => setOpenWithTarget({ path: f.path, isLocal: true })}
                     onOpenTerminal={f.is_dir ? () => void openFloatingTerminal({ kind: "local", path: f.path }) : undefined}
-                    openTerminalShortcut={shortcuts["open-terminal-here"]}
+                    openTerminalShortcut={shortcuts["toggle-floating-panel"]}
                     onDownload={() => {}}
                     onUpload={() => void handleUpload(selectedLocal.has(f.path) ? [...selectedLocal] : [f.path])}
                     onCopy={() => handleCopyLocal(selectedLocal.size > 0 ? [...selectedLocal] : [f.path])}
@@ -1973,7 +1981,7 @@ export function SftpView({
               </div>
               <SftpEmptyContextMenu
                 onOpenTerminal={!remoteOnly ? () => void openFloatingTerminal({ kind: "remote", path: remotePath }) : undefined}
-                openTerminalShortcut={shortcuts["open-terminal-here"]}
+                openTerminalShortcut={shortcuts["toggle-floating-panel"]}
                 onUploadFiles={remoteOnly ? () => void handlePickUploadFiles() : undefined}
                 onNewFolder={() => setNewFolderTarget("remote")}
                 onRefresh={() => remotePath && void loadRemoteDir(remotePath)}
@@ -2012,7 +2020,7 @@ export function SftpView({
                         onOpen={() => void handleOpenRemote(f.path).catch((e: unknown) => toast.error(String(e)))}
                         onOpenWith={() => setOpenWithTarget({ path: f.path, isLocal: false })}
                         onOpenTerminal={!remoteOnly && f.is_dir ? () => void openFloatingTerminal({ kind: "remote", path: f.path }) : undefined}
-                        openTerminalShortcut={shortcuts["open-terminal-here"]}
+                        openTerminalShortcut={shortcuts["toggle-floating-panel"]}
                         onDownload={() => void handleDownload(selectedRemote.has(f.path) ? [...selectedRemote] : [f.path])}
                         onUpload={() => {}}
                         onCopy={() => handleCopyRemote(selectedRemote.size > 0 ? [...selectedRemote] : [f.path])}
@@ -2357,9 +2365,12 @@ export function SftpView({
               }`}
             />
           }
-          shortcutHint={formatShortcutLabel(shortcuts["open-terminal-here"])}
+          shortcut={shortcuts["toggle-floating-panel"]}
           onHide={() => setFloatingTerminal((prev) => (prev ? { ...prev, isOpen: false } : null))}
-          onClose={() => setFloatingTerminal(null)}
+          onClose={() => {
+            floatingTerminalCwdRef.current = null;
+            setFloatingTerminal(null);
+          }}
         >
           <XTerminal
             key={floatingTerminal.instanceKey}
@@ -2375,7 +2386,17 @@ export function SftpView({
             focusRequest={floatingTerminal.focusRequest}
             isActive={isActive && floatingTerminal.isOpen}
             isVisible={isVisible && floatingTerminal.isOpen}
-            onClose={() => setFloatingTerminal(null)}
+            onCwdHintChange={(hint) => {
+              if (!hint.authoritative) return;
+              floatingTerminalCwdRef.current = hint.path;
+              setFloatingTerminal((prev) =>
+                prev && prev.currentPath !== hint.path ? { ...prev, currentPath: hint.path } : prev,
+              );
+            }}
+            onClose={() => {
+              floatingTerminalCwdRef.current = null;
+              setFloatingTerminal(null);
+            }}
             owner={owner}
           />
         </FloatingBottomPanel>
