@@ -267,23 +267,28 @@ export function DashboardView({
   // Load hosts that have showStatusInDashboard enabled
   useEffect(() => {
     let cancelled = false;
-    listHosts()
-      .then((v) => {
-        if (cancelled) return;
-        setHosts(v.hosts.filter((h) => h.showStatusInDashboard !== false));
-        setGroups(v.groups || []);
-        setHostsLoaded(true);
-      })
-      .catch(console.error);
+    const loadHosts = () => {
+      listHosts()
+        .then((v) => {
+          if (cancelled) return;
+          setHosts(v.hosts.filter((h) => h.showStatusInDashboard !== false));
+          setGroups(v.groups || []);
+          setHostsLoaded(true);
+        })
+        .catch(console.error);
+    };
+    loadHosts();
+    window.addEventListener(HOSTS_CHANGED_EVENT, loadHosts);
     return () => {
       cancelled = true;
+      window.removeEventListener(HOSTS_CHANGED_EVENT, loadHosts);
     };
   }, []);
 
   const hostIds = hosts.map((h) => h.id);
   // Pass null until the host list has actually loaded — an empty array during that
   // window would otherwise look like "all hosts were removed" to the store.
-  const { stats, status } = useDashboard(hostsLoaded ? hostIds : null);
+  const { stats, status, reconnect } = useDashboard(hostsLoaded ? hostIds : null);
 
   const filteredHosts = useMemo(
     () => filterDashboardHosts(hosts, groups, stats, searchQuery),
@@ -477,7 +482,8 @@ export function DashboardView({
 
   const total = hosts.length;
   const online = hosts.filter((h) => status[h.id]?.phase === "online").length;
-  const offline = hosts.filter((h) => status[h.id]?.phase === "offline").length;
+  const offlineHosts = hosts.filter((h) => status[h.id]?.phase === "offline");
+  const offline = offlineHosts.length;
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col">
@@ -536,9 +542,21 @@ export function DashboardView({
           </div>
           <div className="rounded-xl border border-border bg-[var(--color-surface)] p-4">
             <div className="text-xs text-muted-foreground">Offline Servers</div>
-            <div className="mt-1 flex items-center gap-2">
-              <span className="h-2.5 w-2.5 rounded-full bg-[oklch(0.65_0.2_25)]" />
-              <span className="text-xl font-bold text-foreground">{offline}</span>
+            <div className="mt-1 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="h-2.5 w-2.5 rounded-full bg-[oklch(0.65_0.2_25)]" />
+                <span className="text-xl font-bold text-foreground">{offline}</span>
+              </div>
+              {offline > 0 && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2.5 text-xs"
+                  onClick={() => reconnect(offlineHosts.map((h) => h.id))}
+                >
+                  Reconnect
+                </Button>
+              )}
             </div>
           </div>
         </div>
@@ -926,7 +944,7 @@ export function HostDashboardView({
   // detail comes straight from the shared dashboardStore — already seeded from the
   // overview poll, so it's non-null the moment any poll for this host has landed,
   // even before this view mounts.
-  const { detail: poll, status: storeStatus } = useHostDetail(host.id);
+  const { detail: poll, status: storeStatus, reconnect } = useHostDetail(host.id);
   const hostStatus = storeStatus ?? hostStatusProp;
   const sys = poll?.system ?? null;
   const pollProcesses = poll?.processes ?? null;
@@ -1101,6 +1119,22 @@ export function HostDashboardView({
             </div>
           </div>
         </header>
+
+        {phase === "offline" && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[oklch(0.55_0.2_25)]/40 bg-[oklch(0.55_0.2_25)]/10 px-4 py-2.5 text-xs text-[oklch(0.75_0.16_25)]">
+            <span className="min-w-0 break-words">
+              {hostStatus?.error || "Unable to connect to host."}
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 shrink-0 border-[oklch(0.55_0.2_25)]/40 bg-transparent text-xs hover:bg-[oklch(0.55_0.2_25)]/20"
+              onClick={reconnect}
+            >
+              Reconnect
+            </Button>
+          </div>
+        )}
 
         {/* ─── CPU USAGE ──────────────────────────────────────────── */}
         <CpuUsageChart

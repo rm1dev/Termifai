@@ -8,13 +8,13 @@ function storage(initial: string | null = null) {
 
 test("legacy chat defaults retain provider and start in Supervised", () => {
   const saved = storage(JSON.stringify({ provider: "codex", disabledSkills: [] }));
-  expect(readHomaiPreferences(saved)).toEqual({ provider: "codex", model: "", mode: "supervised", disabledSkills: [] });
+  expect(readHomaiPreferences(saved)).toEqual({ provider: "codex", model: "", mode: "supervised", disabledSkills: [], shareLiveTerminal: true, strictPrivacy: false });
 });
 
 test("a new preference reader restores the selected model and permission mode", () => {
   const saved = storage();
-  saveHomaiPreferences({ provider: "claude", model: "selected-model", mode: "fullAccess" }, saved);
-  expect(readHomaiPreferences(saved)).toMatchObject({ provider: "claude", model: "selected-model", mode: "fullAccess" });
+  saveHomaiPreferences({ provider: "claude", model: "selected-model", mode: "supervised" }, saved);
+  expect(readHomaiPreferences(saved)).toMatchObject({ provider: "claude", model: "selected-model", mode: "supervised" });
   saveHomaiPreferences({ mode: "chatOnly" }, saved);
   expect(readHomaiPreferences(saved)).toMatchObject({ provider: "claude", model: "selected-model", mode: "chatOnly" });
   saveHomaiPreferences({ disabledSkills: [] }, saved);
@@ -43,4 +43,16 @@ test("invalid saved selections fall back without restoring a terminal binding", 
   const raw = JSON.parse(saved.getItem("")!);
   expect(raw).not.toHaveProperty("sessionId");
   expect(raw).not.toHaveProperty("inputRevision");
+});
+
+test("legacy fullAccess mode falls back to supervised", () => {
+  const saved = storage(JSON.stringify({ provider: "claude", model: "saved-model", mode: "fullAccess" }));
+  expect(readHomaiPreferences(saved)).toMatchObject({ provider: "claude", model: "saved-model", mode: "supervised" });
+});
+
+test("live terminal sharing and strict privacy persist and fall back safely on invalid values", () => {
+  const saved = storage();
+  saveHomaiPreferences({ shareLiveTerminal: false, strictPrivacy: true }, saved);
+  expect(readHomaiPreferences(saved)).toMatchObject({ shareLiveTerminal: false, strictPrivacy: true });
+  expect(readHomaiPreferences(storage(JSON.stringify({ shareLiveTerminal: "yes", strictPrivacy: 1 })))).toMatchObject({ shareLiveTerminal: true, strictPrivacy: false });
 });

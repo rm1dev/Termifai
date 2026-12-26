@@ -357,3 +357,21 @@ test("DashboardStore restarts container watch and polls when dash:status transit
     store.reconcile([]);
   }
 });
+
+test("DashboardStore reconnect invokes dashboard_reconnect and skips empty arrays", async () => {
+  const { transport, calls, flush } = createMockTransport();
+  const store = new DashboardStore(transport, 60_000);
+
+  store.reconnect([]);
+  await flush();
+  expect(calls).toEqual([]);
+
+  store.reconnect(["h-1", "h-2"]);
+  await flush();
+  expect(calls).toEqual([
+    {
+      cmd: "dashboard_reconnect",
+      args: { hostIds: ["h-1", "h-2"] },
+    },
+  ]);
+});

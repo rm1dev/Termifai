@@ -21,3 +21,5 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
 tokio = { version = "1", features = ["time"] }
 oauth2 = "4"
+regex = "1"
+vt100 = "0.16.2"

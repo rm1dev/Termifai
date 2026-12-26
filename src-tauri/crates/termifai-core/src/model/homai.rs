@@ -17,7 +17,6 @@ pub enum PermissionMode {
     #[default]
     Supervised,
     ChatOnly,
-    FullAccess,
 }
 
 impl PermissionMode {
@@ -26,7 +25,7 @@ impl PermissionMode {
     }
 
     pub fn requires_approval(self) -> bool {
-        self != Self::FullAccess
+        true
     }
 }
 
@@ -52,15 +51,14 @@ mod tests {
     fn permission_modes_default_to_supervised_and_deny_chat_actions() {
         assert_eq!(PermissionMode::default(), PermissionMode::Supervised);
         assert!(!PermissionMode::ChatOnly.allows_actions());
+        assert!(PermissionMode::ChatOnly.requires_approval());
         assert!(PermissionMode::Supervised.allows_actions());
         assert!(PermissionMode::Supervised.requires_approval());
-        assert!(PermissionMode::FullAccess.allows_actions());
-        assert!(!PermissionMode::FullAccess.requires_approval());
         assert_eq!(
             serde_json::to_string(&PermissionMode::ChatOnly).unwrap(),
             "\"chatOnly\""
         );
-        for removed in ["auto", "autoAcceptEdits"] {
+        for removed in ["auto", "autoAcceptEdits", "fullAccess"] {
             assert!(serde_json::from_value::<PermissionMode>(serde_json::json!(removed)).is_err());
         }
     }

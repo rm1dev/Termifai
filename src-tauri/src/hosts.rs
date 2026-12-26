@@ -1118,6 +1118,7 @@ mod tests {
             external_asset_id: "a1".into(),
             remote_target_hint: None,
             account_name: None,
+            account_alias: None,
             org_id: None,
             org_name: None,
             protocols: vec![],

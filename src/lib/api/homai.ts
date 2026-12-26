@@ -2,7 +2,7 @@ import { call, publish, subscribe } from "./transport";
 import type { SnippetKind, SnippetOsTarget, SnippetVariable } from "@/components/app/types";
 
 export type HomaiProvider = "codex" | "claude" | "kiroCli" | "openCode" | "openAiCompatible";
-export type HomaiPermissionMode = "chatOnly" | "supervised" | "fullAccess";
+export type HomaiPermissionMode = "chatOnly" | "supervised";
 export interface HomaiMemory {
   id: string;
   content: string;
@@ -43,8 +43,39 @@ export function hasHomaiApiKey(): Promise<boolean> {
 }
 
 export interface HomaiChatMessage { role: "user" | "assistant"; content: string }
-export function sendHomaiApiMessage(prompt: string, hostId?: string, history: HomaiChatMessage[] = [], requestId: string = crypto.randomUUID(), context?: HomaiTerminalContext, provider: HomaiProvider = "openAiCompatible", disabledSkills: string[] = [], model?: string): Promise<string> {
-  return call("homai_api_chat", { request: { prompt, hostId: hostId ?? null, history, requestId, context: context ?? null, provider, disabledSkills, model: model ?? null } });
+export interface HomaiChatRequestOptions {
+  shareLiveTerminal?: boolean;
+  strictPrivacy?: boolean;
+  selection?: string;
+  selectionLabel?: string;
+}
+export function sendHomaiApiMessage(
+  prompt: string,
+  hostId?: string,
+  history: HomaiChatMessage[] = [],
+  requestId: string = crypto.randomUUID(),
+  context?: HomaiTerminalContext,
+  provider: HomaiProvider = "openAiCompatible",
+  disabledSkills: string[] = [],
+  model?: string,
+  options?: HomaiChatRequestOptions,
+): Promise<string> {
+  return call("homai_api_chat", {
+    request: {
+      prompt,
+      hostId: hostId ?? null,
+      history,
+      requestId,
+      context: context ?? null,
+      provider,
+      disabledSkills,
+      model: model ?? null,
+      shareLiveTerminal: options?.shareLiveTerminal ?? true,
+      strictPrivacy: options?.strictPrivacy ?? false,
+      selection: options?.selection ?? null,
+      selectionLabel: options?.selectionLabel ?? null,
+    },
+  });
 }
 
 export interface HomaiSnippetDraft {
@@ -135,7 +166,30 @@ export function resetHomaiTerminalState(sessionId: string): Promise<number> {
   return call("homai_reset_terminal_state", { sessionId });
 }
 
-export interface HomaiContextInfo { requestId: string; skills: string[]; references: string[]; memoryCount: number; omittedMemoryCount: number }
+export interface HomaiTerminalBufferStats {
+  totalLines: number;
+  droppedLines: number;
+  alternateScreen: boolean;
+  cols: number;
+  rows: number;
+  liveRevision: number;
+}
+export function getHomaiTerminalBufferStats(sessionId: string): Promise<HomaiTerminalBufferStats> {
+  return call("homai_terminal_buffer_stats", { sessionId });
+}
+
+export interface HomaiContextInfo {
+  requestId: string;
+  skills: string[];
+  references: string[];
+  memoryCount: number;
+  omittedMemoryCount: number;
+  terminalLive?: boolean;
+  terminalLinesIncluded?: number;
+  terminalTotalLines?: number;
+  terminalRedactedCount?: number;
+  strictPrivacy?: boolean;
+}
 export function onHomaiContext(handler: (context: HomaiContextInfo) => void) {
   return subscribe<HomaiContextInfo>("homai:context", event => handler(event.payload));
 }

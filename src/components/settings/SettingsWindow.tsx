@@ -2,6 +2,7 @@ import { Sparkles, Palette, Keyboard, Minus, Plus, Check, Shield, RefreshCw, Pan
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask as askDialog, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
+import { HomaiPrivacySettings } from "@/features/homai/HomaiPrivacySettings";
 import { HomaiSkillsSettings } from "@/features/homai/HomaiSkillsSettings";
 import { HomaiProviderSettings } from "@/features/homai/HomaiProviderSettings";
 import { HomaiMemorySettings } from "@/features/homai/HomaiMemorySettings";
@@ -838,7 +839,7 @@ export function SettingsWindow() {
             </TabsTrigger>
           </TabsList>
 
-          <TabsContent value="ai" className="mt-4 space-y-6 pb-10"><HomaiProviderSettings /><HomaiSkillsSettings /><HomaiMemorySettings /></TabsContent>
+          <TabsContent value="ai" className="mt-4 space-y-6 pb-10"><HomaiProviderSettings /><HomaiPrivacySettings /><HomaiSkillsSettings /><HomaiMemorySettings /></TabsContent>
           <TabsContent value="general" className="mt-4 space-y-4">
             <Card>
               <CardHeader>

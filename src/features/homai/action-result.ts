@@ -1,4 +1,4 @@
-export interface ActionResult { text: string; exitCode?: number; truncated?: boolean }
+export interface ActionResult { text: string; exitCode?: number; truncated?: boolean; redactedCount?: number; envValuesMasked?: boolean }
 /** Keep result metadata out of the command/output transcript. */
 export function actionResult(result: string | null): ActionResult {
   if (!result) return { text: "" };
@@ -9,7 +9,10 @@ export function actionResult(result: string | null): ActionResult {
     const data = value as Record<string, unknown>;
     if (typeof data.output === "string" || typeof data.error === "string") {
       const parts = [typeof data.output === "string" ? compact(data.output) : "", typeof data.error === "string" ? `Error: ${data.error}` : ""].filter(Boolean);
-      return { text: parts.join("\n"), exitCode: typeof data.exitCode === "number" ? data.exitCode : undefined, truncated: data.truncated === true };
+      const parsed: ActionResult = { text: parts.join("\n"), exitCode: typeof data.exitCode === "number" ? data.exitCode : undefined, truncated: data.truncated === true };
+      if (typeof data.redactedCount === "number" && data.redactedCount > 0) parsed.redactedCount = data.redactedCount;
+      if (data.envValuesMasked === true) parsed.envValuesMasked = true;
+      return parsed;
     }
     return { text: JSON.stringify(value, null, 2) };
   } catch { return { text: compact(result) }; }

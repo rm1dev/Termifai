@@ -773,6 +773,19 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
     }
   }, [cwd, hostId, onSessionCreated, owner]);
 
+  // Retry once before authentication. Never replay a password or OTP challenge.
+  const handshakeRetriedRef = useRef(false);
+  useEffect(() => {
+    if (!hostId || handshakeRetriedRef.current || initialConnectDoneRef.current ||
+        connectionStatus.status !== "failed" || connectionStatus.stage !== "handshaking" ||
+        connectionStatus.message !== "SSH handshake timed out before authentication.") return;
+    const timer = setTimeout(() => {
+      handshakeRetriedRef.current = true;
+      void retryInitialConnect();
+    }, 2000);
+    return () => clearTimeout(timer);
+  }, [connectionStatus, hostId, retryInitialConnect]);
+
   const [isResettingHostKey, setIsResettingHostKey] = useState(false);
 
   const isHostKeyChanged =
@@ -1664,9 +1677,10 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
     const setup = async () => {
       try {
         if (readyMarker) {
-          unlistenConnectionRef.current = await onConnectionStatus<ConnectionStatusPayload>(
+          const unlistenStatus = await onConnectionStatus<ConnectionStatusPayload>(
             readyMarker,
             (payload) => {
+              if (destroyed) return;
               if (payload.log) {
                 setConnectionLogs((logs) => [...logs.slice(-80), payload.log as string]);
               }
@@ -1689,6 +1703,11 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
               }
             }
           );
+          if (destroyed) {
+            unlistenStatus();
+            return;
+          }
+          unlistenConnectionRef.current = unlistenStatus;
         }
 
         // Registers listeners for a brand-new session id *before* calling

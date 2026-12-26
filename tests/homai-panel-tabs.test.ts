@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { AppTab } from "../src/components/app/types";
 import { TabIcon } from "../src/components/app/TabIcon";
 import {
+  canTabUseHomai,
   closeHomaiTab,
   isHomaiTabMounted,
   isHomaiTabOpen,
@@ -78,11 +79,21 @@ test("TabIcon distinguishes local terminal tabs only when Homai is open", () => 
   const openHtml = renderToStaticMarkup(createElement(TabIcon, { tab: localTerminal, homaiOpen: true }));
   expect(openHtml).toContain('data-homai-open="true"');
   expect(openHtml).toContain("text-[var(--color-brand-green)]");
-  expect(openHtml).toContain("homai-animated-icon");
+  expect(openHtml).toContain("homai-animated-icon absolute");
+  expect(openHtml).toContain("relative inline-flex size-3.5");
+  expect(openHtml).not.toContain("ring-1");
   expect(openHtml).toContain("text-[var(--color-brand-yellow)]");
 });
 
-test("TabIcon preserves base colors and adds Homai indicator for SSH, SFTP, and Hosts tabs", () => {
+test("canTabUseHomai allows terminal, SFTP, and dashboard tabs while excluding Hosts (vaults)", () => {
+  expect(canTabUseHomai({ kind: "terminal" })).toBe(true);
+  expect(canTabUseHomai({ kind: "sftp" })).toBe(true);
+  expect(canTabUseHomai({ kind: "dashboard" })).toBe(true);
+  expect(canTabUseHomai({ kind: "vaults" })).toBe(false);
+  expect(canTabUseHomai(undefined)).toBe(false);
+});
+
+test("TabIcon preserves base colors and adds Homai indicator for SSH and SFTP tabs, never Hosts", () => {
   const sshTab: AppTab = { id: "t-ssh", kind: "terminal", title: "Prod", closable: true, hostId: "h-1" };
   const sftpTab: AppTab = { id: "t-sftp", kind: "sftp", title: "SFTP", closable: true };
   const vaultsTab: AppTab = { id: "t-vaults", kind: "vaults", title: "Hosts", closable: false };
@@ -102,6 +113,7 @@ test("TabIcon preserves base colors and adds Homai indicator for SSH, SFTP, and 
   const vaultsClosed = renderToStaticMarkup(createElement(TabIcon, { tab: vaultsTab, homaiOpen: false }));
   const vaultsOpen = renderToStaticMarkup(createElement(TabIcon, { tab: vaultsTab, homaiOpen: true }));
   expect(vaultsClosed).not.toContain("data-homai-open");
-  expect(vaultsOpen).toContain('data-homai-open="true"');
-  expect(vaultsOpen).toContain("homai-animated-icon");
+  expect(vaultsClosed).not.toContain("homai-animated-icon");
+  expect(vaultsOpen).not.toContain("data-homai-open");
+  expect(vaultsOpen).not.toContain("homai-animated-icon");
 });

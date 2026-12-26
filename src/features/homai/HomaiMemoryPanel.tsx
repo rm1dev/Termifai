@@ -160,7 +160,7 @@ export function HomaiMemoryPanel({
             role="tabpanel"
             aria-labelledby={`chat-tab-${chat.id}`}
             hidden={chat.id !== activeChat}
-            className={chat.id === activeChat ? "min-h-0 min-w-0 flex-1 overflow-hidden p-3" : "hidden"}
+            className={chat.id === activeChat ? "min-h-0 min-w-0 flex-1 overflow-hidden" : "hidden"}
           >
             <HomaiChat
               active={isVisible && chat.id === activeChat}

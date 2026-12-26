@@ -149,6 +149,11 @@ export class DashboardStore {
       .catch(console.error);
   };
 
+  reconnect = (hostIds: string[]): void => {
+    if (hostIds.length === 0) return;
+    this.transport.call("dashboard_reconnect", { hostIds }).catch(console.error);
+  };
+
   setVisible(visible: boolean) {
     if (this.visible === visible) return;
     this.visible = visible;

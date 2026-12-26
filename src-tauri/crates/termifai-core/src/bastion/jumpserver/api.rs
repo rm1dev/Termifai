@@ -1,6 +1,7 @@
 use crate::bastion::{
-    BastionError, DecryptedSecrets, InteractiveChallenge, InteractiveChallengeHandler,
-    InteractiveChallengeKind, SyncHostsOutput, SyncedGroup, SyncedHost,
+    BastionError, BastionSessionCache, CachedJumpServerAuth, ConnectionProtocol, DecryptedSecrets,
+    InteractiveChallenge, InteractiveChallengeHandler, InteractiveChallengeKind, SyncHostsOutput,
+    SyncedGroup, SyncedHost,
 };
 use crate::model::bastion::{BastionProviderKind, JumpServerAuthMethod, JumpServerProviderConfig};
 use crate::model::hosts::OsKind;
@@ -9,11 +10,14 @@ use base64::Engine;
 use hmac::{Hmac, Mac};
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, DATE};
+use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::fmt;
+use std::time::{Duration, SystemTime};
+use zeroize::Zeroize;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -249,6 +253,8 @@ pub struct RawJumpServerAccount {
     pub name: Option<String>,
     #[serde(default)]
     pub username: Option<String>,
+    #[serde(default)]
+    pub alias: Option<String>,
     #[serde(default)]
     pub actions: Option<Vec<RawAction>>,
 }
@@ -567,6 +573,7 @@ pub fn normalize_jumpserver_sync(
                 port,
                 os,
                 account_name: None,
+                account_alias: None,
                 group_external_id,
                 remote_target_hint: Some(addr),
                 org_id: asset.org_id.clone(),
@@ -587,6 +594,14 @@ pub fn normalize_jumpserver_sync(
                     .map(str::trim)
                     .unwrap_or("root")
                     .to_string();
+                let acc_alias = acc
+                    .alias
+                    .as_deref()
+                    .or(acc.name.as_deref())
+                    .or(acc.username.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let display_name = if multi {
                     format!("{base_name} ({acc_user})")
                 } else {
@@ -599,6 +614,7 @@ pub fn normalize_jumpserver_sync(
                     port,
                     os: os.clone(),
                     account_name: Some(acc_user),
+                    account_alias: acc_alias,
                     group_external_id: group_external_id.clone(),
                     remote_target_hint: Some(addr.clone()),
                     org_id: asset.org_id.clone(),
@@ -634,37 +650,119 @@ pub struct JumpServerProfile {
     pub name: Option<String>,
 }
 
-enum AuthState {
-    AccessKey {
-        key_id: String,
-        secret: String,
-    },
-    PrivateToken {
-        token: String,
-    },
-    BearerToken {
-        keyword: String,
-        token: String,
-        cookies: Vec<String>,
-    },
-    CookieSession {
-        cookies: Vec<String>,
-    },
+#[derive(Clone, PartialEq, Eq)]
+pub struct JumpServerConnectionToken {
+    pub id: String,
+    pub value: String,
+    pub is_active: bool,
+    pub date_expired: Option<String>,
+    pub acl_requirements: Vec<String>,
 }
 
-pub struct JumpServerApiClient {
+impl Drop for JumpServerConnectionToken {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
+}
+
+impl fmt::Debug for JumpServerConnectionToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JumpServerConnectionToken")
+            .field("id", &self.id)
+            .field(
+                "value",
+                &if self.value.is_empty() {
+                    "<none>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("is_active", &self.is_active)
+            .field("date_expired", &self.date_expired)
+            .field("acl_requirements", &self.acl_requirements)
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+pub enum CreateTokenOutcome {
+    Created(JumpServerConnectionToken),
+    AccountInvalid(String),
+    MethodOrProtocolRejected(String),
+    UnsupportedEndpoint,
+}
+
+pub fn compute_config_fingerprint(
+    cfg: &JumpServerProviderConfig,
+    secrets: &DecryptedSecrets,
+) -> String {
+    let mut hasher = Sha256::new();
+    let method = match cfg.auth_method {
+        JumpServerAuthMethod::AccessKey => "access_key",
+        JumpServerAuthMethod::PrivateToken => "private_token",
+        JumpServerAuthMethod::Password => "password",
+    };
+    let parts = [
+        cfg.base_url.trim(),
+        cfg.username.trim(),
+        method,
+        cfg.org_id.as_deref().unwrap_or("").trim(),
+        if cfg.insecure_skip_tls_verify {
+            "1"
+        } else {
+            "0"
+        },
+        cfg.access_key_id.as_deref().unwrap_or("").trim(),
+        match cfg.auth_method {
+            JumpServerAuthMethod::AccessKey => secrets.access_key_secret.as_deref().unwrap_or(""),
+            JumpServerAuthMethod::PrivateToken => secrets.private_token.as_deref().unwrap_or(""),
+            JumpServerAuthMethod::Password => secrets.password.as_deref().unwrap_or(""),
+        },
+    ];
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            hasher.update([0u8]);
+        }
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        hex.push_str(&format!("{:02x}", b));
+    }
+    hex
+}
+
+enum AuthState {
+    AccessKey { key_id: String, secret: String },
+    PrivateToken { token: String },
+    Cached(CachedJumpServerAuth),
+}
+
+pub struct JumpServerApiClient<'a> {
+    provider_id: &'a str,
+    provider_name: &'a str,
+    username: &'a str,
+    auth_method: JumpServerAuthMethod,
+    password: Option<&'a str>,
+    fingerprint: String,
     base_url: reqwest::Url,
     org_id: Option<String>,
     http: Client,
     auth: AuthState,
+    auth_generation: Option<u64>,
+    session_cache: Option<&'a BastionSessionCache>,
+    challenge_handler: Option<&'a dyn InteractiveChallengeHandler>,
 }
 
-impl JumpServerApiClient {
+impl<'a> JumpServerApiClient<'a> {
     pub fn connect(
-        provider_name: &str,
-        cfg: &JumpServerProviderConfig,
-        secrets: &DecryptedSecrets,
-        challenge_handler: Option<&dyn InteractiveChallengeHandler>,
+        provider_id: &'a str,
+        provider_name: &'a str,
+        cfg: &'a JumpServerProviderConfig,
+        secrets: &'a DecryptedSecrets,
+        challenge_handler: Option<&'a dyn InteractiveChallengeHandler>,
+        session_cache: Option<&'a BastionSessionCache>,
     ) -> Result<Self, BastionError> {
         let base_url = validate_base_url(&cfg.base_url)?;
         let http = Client::builder()
@@ -679,8 +777,9 @@ impl JumpServerApiClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let fingerprint = compute_config_fingerprint(cfg, secrets);
 
-        let auth = match cfg.auth_method {
+        let (auth, auth_generation) = match cfg.auth_method {
             JumpServerAuthMethod::AccessKey => {
                 let key_id = cfg
                     .access_key_id
@@ -699,7 +798,7 @@ impl JumpServerApiClient {
                         BastionError::Config("JumpServer Access Key Secret is required".into())
                     })?
                     .to_string();
-                AuthState::AccessKey { key_id, secret }
+                (AuthState::AccessKey { key_id, secret }, None)
             }
             JumpServerAuthMethod::PrivateToken => {
                 let token = secrets
@@ -711,7 +810,7 @@ impl JumpServerApiClient {
                         BastionError::Config("JumpServer Private Token is required".into())
                     })?
                     .to_string();
-                AuthState::PrivateToken { token }
+                (AuthState::PrivateToken { token }, None)
             }
             JumpServerAuthMethod::Password => {
                 let password = secrets
@@ -721,27 +820,53 @@ impl JumpServerApiClient {
                     .ok_or_else(|| {
                         BastionError::Config("JumpServer password is required".into())
                     })?;
-                authenticate_with_password_and_mfa(
-                    &http,
-                    &base_url,
-                    org_id.as_deref(),
-                    provider_name,
-                    cfg.username.trim(),
-                    password,
-                    challenge_handler,
-                )?
+                if let Some(cache) = session_cache {
+                    let (cached, generation) =
+                        cache.get_or_authenticate(provider_id, &fingerprint, || {
+                            authenticate_with_password_and_mfa(
+                                &http,
+                                &base_url,
+                                org_id.as_deref(),
+                                provider_name,
+                                cfg.username.trim(),
+                                password,
+                                challenge_handler,
+                            )
+                        })?;
+                    (AuthState::Cached(cached), Some(generation))
+                } else {
+                    let (fresh, _) = authenticate_with_password_and_mfa(
+                        &http,
+                        &base_url,
+                        org_id.as_deref(),
+                        provider_name,
+                        cfg.username.trim(),
+                        password,
+                        challenge_handler,
+                    )?;
+                    (AuthState::Cached(fresh), None)
+                }
             }
         };
 
         Ok(Self {
+            provider_id,
+            provider_name,
+            username: cfg.username.trim(),
+            auth_method: cfg.auth_method,
+            password: secrets.password.as_deref().filter(|s| !s.is_empty()),
+            fingerprint,
             base_url,
             org_id,
             http,
             auth,
+            auth_generation,
+            session_cache,
+            challenge_handler,
         })
     }
 
-    pub fn verify_profile(&self) -> Result<JumpServerProfile, BastionError> {
+    pub fn verify_profile(&mut self) -> Result<JumpServerProfile, BastionError> {
         let body = self.get_text("/api/v1/users/profile/")?;
         serde_json::from_str(&body).map_err(|e| BastionError::Api {
             status: 200,
@@ -749,7 +874,7 @@ impl JumpServerApiClient {
         })
     }
 
-    pub fn fetch_nodes(&self) -> Result<Vec<RawJumpServerNode>, BastionError> {
+    pub fn fetch_nodes(&mut self) -> Result<Vec<RawJumpServerNode>, BastionError> {
         let body = match self.get_text("/api/v1/perms/users/self/nodes/") {
             Ok(text) => text,
             Err(BastionError::Api { status: 404, .. }) => {
@@ -761,7 +886,7 @@ impl JumpServerApiClient {
         Ok(parsed.items)
     }
 
-    pub fn fetch_assets(&self) -> Result<Vec<RawJumpServerAsset>, BastionError> {
+    pub fn fetch_assets(&mut self) -> Result<Vec<RawJumpServerAsset>, BastionError> {
         let mut base_path = "/api/v1/perms/users/self/assets/";
         let mut offset = 0usize;
         let mut all = Vec::new();
@@ -836,100 +961,292 @@ impl JumpServerApiClient {
         Ok(all)
     }
 
-    fn get_text(&self, request_target: &str) -> Result<String, BastionError> {
-        let mut url = self.base_url.clone();
-        let (path, query) = match request_target.split_once('?') {
-            Some((p, q)) => (p, Some(q)),
-            None => (request_target, None),
-        };
-        let base_prefix = self.base_url.path().trim_end_matches('/');
-        let full_path = if path.starts_with('/') {
-            format!("{base_prefix}{path}")
+    pub fn create_connection_token(
+        &mut self,
+        asset_id: &str,
+        account: &str,
+        protocol: &str,
+        connect_method: &str,
+        org_override: Option<&str>,
+    ) -> Result<CreateTokenOutcome, BastionError> {
+        let body = serde_json::json!({
+            "asset": asset_id,
+            "account": account,
+            "protocol": protocol,
+            "connect_method": connect_method,
+        });
+        let (status, text) = self.send_authed(
+            Method::POST,
+            "/api/v1/authentication/connection-token/",
+            org_override,
+            Some(&body),
+        )?;
+
+        if (200..300).contains(&status) {
+            return parse_connection_token_response(&text).map(CreateTokenOutcome::Created);
+        }
+        if status == 404 || status == 405 {
+            return Ok(CreateTokenOutcome::UnsupportedEndpoint);
+        }
+
+        let (code, msg) = extract_api_code_and_message(&text, status);
+        let code_low = code.as_deref().unwrap_or("").to_ascii_lowercase();
+        let msg_low = msg.to_ascii_lowercase();
+
+        if status == 400 || status == 403 {
+            if code_low == "perm_account_invalid" || msg_low.contains("account not found") {
+                return Ok(CreateTokenOutcome::AccountInvalid(msg));
+            }
+            if code_low == "connect_method_rejected"
+                || msg_low.contains("connect method")
+                || (msg_low.contains("protocol")
+                    && (msg_low.contains("not support")
+                        || msg_low.contains("invalid")
+                        || msg_low.contains("disabled")))
+            {
+                return Ok(CreateTokenOutcome::MethodOrProtocolRejected(msg));
+            }
+            if code_low == "acl_reject" || code_low == "perm_expired" {
+                let conn_proto = if protocol.eq_ignore_ascii_case("sftp") {
+                    ConnectionProtocol::Sftp
+                } else {
+                    ConnectionProtocol::Ssh
+                };
+                return Err(BastionError::AclDenied {
+                    protocol: conn_proto,
+                    reason: msg,
+                });
+            }
+        }
+
+        if status == 401 || status == 403 {
+            Err(BastionError::Auth(msg))
         } else {
-            format!("{base_prefix}/{path}")
-        };
-        url.set_path(&full_path);
-        url.set_query(query);
-
-        let signing_target = match url.query() {
-            Some(q) => format!("{}?{}", url.path(), q),
-            None => url.path().to_string(),
-        };
-
-        let mut headers = HeaderMap::new();
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        if let Some(ref org) = self.org_id {
-            if let Ok(val) = HeaderValue::from_str(org) {
-                headers.insert("X-JMS-ORG", val);
-            }
+            Err(BastionError::Api {
+                status,
+                message: msg,
+            })
         }
+    }
 
-        match &self.auth {
-            AuthState::AccessKey { key_id, secret } => {
-                let date_gmt = format_http_date_gmt(time::OffsetDateTime::now_utc());
-                let sig = build_http_signature_header(
-                    key_id,
-                    secret,
-                    "get",
-                    &signing_target,
-                    "application/json",
-                    &date_gmt,
-                )?;
-                headers.insert(
-                    DATE,
-                    HeaderValue::from_str(&date_gmt)
-                        .map_err(|e| BastionError::Config(format!("Invalid Date header: {e}")))?,
-                );
-                headers.insert(
-                    AUTHORIZATION,
-                    HeaderValue::from_str(&sig).map_err(|e| {
-                        BastionError::Config(format!("Invalid signature header: {e}"))
-                    })?,
-                );
+    pub fn fetch_asset_account_alias(
+        &mut self,
+        asset_id: &str,
+        org_override: Option<&str>,
+        target_account: &str,
+    ) -> Result<Option<String>, BastionError> {
+        let primary = format!("/api/v1/perms/users/self/assets/{asset_id}/");
+        let (status, text) = self.send_authed(Method::GET, &primary, org_override, None)?;
+        let text = if status == 404 {
+            let fallback = format!("/api/v1/perms/users/assets/{asset_id}/");
+            let (fb_status, fb_text) =
+                self.send_authed(Method::GET, &fallback, org_override, None)?;
+            if !(200..300).contains(&fb_status) {
+                return if fb_status == 401 || fb_status == 403 {
+                    Err(BastionError::Auth(extract_api_error_message(
+                        &fb_text, fb_status,
+                    )))
+                } else {
+                    Err(BastionError::Api {
+                        status: fb_status,
+                        message: extract_api_error_message(&fb_text, fb_status),
+                    })
+                };
             }
-            AuthState::PrivateToken { token } => {
-                let val = HeaderValue::from_str(&format!("Token {token}"))
-                    .map_err(|_| BastionError::Config("Invalid Private Token characters".into()))?;
-                headers.insert(AUTHORIZATION, val);
-            }
-            AuthState::BearerToken {
-                keyword,
-                token,
-                cookies,
-            } => {
-                let val = HeaderValue::from_str(&format!("{keyword} {token}")).map_err(|_| {
-                    BastionError::Auth("Invalid auth token returned by server".into())
-                })?;
-                headers.insert(AUTHORIZATION, val);
-                attach_cookies(&mut headers, cookies);
-            }
-            AuthState::CookieSession { cookies } => {
-                attach_cookies(&mut headers, cookies);
-            }
+            fb_text
+        } else if (200..300).contains(&status) {
+            text
+        } else if status == 401 || status == 403 {
+            return Err(BastionError::Auth(extract_api_error_message(&text, status)));
+        } else {
+            return Err(BastionError::Api {
+                status,
+                message: extract_api_error_message(&text, status),
+            });
+        };
+
+        let detail: RawJumpServerAsset =
+            serde_json::from_str(&text).map_err(|e| BastionError::Api {
+                status: 200,
+                message: format!("Failed to parse JumpServer asset detail: {e}"),
+            })?;
+        let target = target_account.trim();
+        let accounts = detail.resolved_accounts();
+        let matched = accounts
+            .iter()
+            .find(|a| a.alias.as_deref().map(str::trim) == Some(target))
+            .or_else(|| {
+                accounts
+                    .iter()
+                    .find(|a| a.username.as_deref().map(str::trim) == Some(target))
+            })
+            .or_else(|| {
+                accounts
+                    .iter()
+                    .find(|a| a.name.as_deref().map(str::trim) == Some(target))
+            });
+        Ok(matched.and_then(|acc| {
+            acc.alias
+                .as_deref()
+                .or(acc.name.as_deref())
+                .or(acc.username.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        }))
+    }
+
+    fn get_text(&mut self, request_target: &str) -> Result<String, BastionError> {
+        let (status, text) = self.send_authed(Method::GET, request_target, None, None)?;
+        if (200..300).contains(&status) {
+            Ok(text)
+        } else if status == 401 || status == 403 {
+            Err(BastionError::Auth(extract_api_error_message(&text, status)))
+        } else {
+            Err(BastionError::Api {
+                status,
+                message: extract_api_error_message(&text, status),
+            })
         }
+    }
 
-        let resp =
-            self.http.get(url).headers(headers).send().map_err(|e| {
+    fn send_authed(
+        &mut self,
+        method: Method,
+        request_target: &str,
+        org_override: Option<&str>,
+        json_body: Option<&serde_json::Value>,
+    ) -> Result<(u16, String), BastionError> {
+        let mut did_refresh = false;
+        loop {
+            let mut url = self.base_url.clone();
+            let (path, query) = match request_target.split_once('?') {
+                Some((p, q)) => (p, Some(q)),
+                None => (request_target, None),
+            };
+            let base_prefix = self.base_url.path().trim_end_matches('/');
+            let full_path = if path.starts_with('/') {
+                format!("{base_prefix}{path}")
+            } else {
+                format!("{base_prefix}/{path}")
+            };
+            url.set_path(&full_path);
+            url.set_query(query);
+
+            let signing_target = match url.query() {
+                Some(q) => format!("{}?{}", url.path(), q),
+                None => url.path().to_string(),
+            };
+
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+            if json_body.is_some() {
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            }
+            let effective_org = org_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(self.org_id.as_deref());
+            if let Some(org) = effective_org {
+                if let Ok(val) = HeaderValue::from_str(org) {
+                    headers.insert("X-JMS-ORG", val);
+                }
+            }
+
+            let method_lower = method.as_str().to_ascii_lowercase();
+            match &self.auth {
+                AuthState::AccessKey { key_id, secret } => {
+                    let date_gmt = format_http_date_gmt(time::OffsetDateTime::now_utc());
+                    let sig = build_http_signature_header(
+                        key_id,
+                        secret,
+                        &method_lower,
+                        &signing_target,
+                        "application/json",
+                        &date_gmt,
+                    )?;
+                    headers.insert(
+                        DATE,
+                        HeaderValue::from_str(&date_gmt).map_err(|e| {
+                            BastionError::Config(format!("Invalid Date header: {e}"))
+                        })?,
+                    );
+                    headers.insert(
+                        AUTHORIZATION,
+                        HeaderValue::from_str(&sig).map_err(|e| {
+                            BastionError::Config(format!("Invalid signature header: {e}"))
+                        })?,
+                    );
+                }
+                AuthState::PrivateToken { token } => {
+                    let val = HeaderValue::from_str(&format!("Token {token}")).map_err(|_| {
+                        BastionError::Config("Invalid Private Token characters".into())
+                    })?;
+                    headers.insert(AUTHORIZATION, val);
+                }
+                AuthState::Cached(CachedJumpServerAuth::BearerToken {
+                    keyword,
+                    token,
+                    cookies,
+                }) => {
+                    let val =
+                        HeaderValue::from_str(&format!("{keyword} {token}")).map_err(|_| {
+                            BastionError::Auth("Invalid auth token returned by server".into())
+                        })?;
+                    headers.insert(AUTHORIZATION, val);
+                    attach_cookies(&mut headers, cookies);
+                }
+                AuthState::Cached(CachedJumpServerAuth::CookieSession { cookies }) => {
+                    attach_cookies(&mut headers, cookies);
+                    if method == Method::POST {
+                        if let Some(csrf) = extract_cookie_value(cookies, "csrftoken") {
+                            if let Ok(val) = HeaderValue::from_str(csrf) {
+                                headers.insert("X-CSRFToken", val);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut req_builder = self.http.request(method.clone(), url).headers(headers);
+            if let Some(body) = json_body {
+                req_builder = req_builder.json(body);
+            }
+
+            let resp = req_builder.send().map_err(|e| {
                 BastionError::Network(format!("JumpServer HTTP request failed: {e}"))
             })?;
 
-        let status = resp.status();
-        let text = resp.text().map_err(|e| {
-            BastionError::Network(format!("Failed reading JumpServer response: {e}"))
-        })?;
+            let status = resp.status().as_u16();
+            let text = resp.text().map_err(|e| {
+                BastionError::Network(format!("Failed reading JumpServer response: {e}"))
+            })?;
 
-        if status.is_success() {
-            Ok(text)
-        } else if status.as_u16() == 401 || status.as_u16() == 403 {
-            Err(BastionError::Auth(extract_api_error_message(
-                &text,
-                status.as_u16(),
-            )))
-        } else {
-            Err(BastionError::Api {
-                status: status.as_u16(),
-                message: extract_api_error_message(&text, status.as_u16()),
-            })
+            if status == 401 && !did_refresh && self.auth_method == JumpServerAuthMethod::Password {
+                if let (Some(cache), Some(password)) = (self.session_cache, self.password) {
+                    did_refresh = true;
+                    if let Some(gen) = self.auth_generation {
+                        cache.invalidate_if_generation(self.provider_id, gen);
+                    }
+                    let (fresh_auth, new_gen) =
+                        cache.get_or_authenticate(self.provider_id, &self.fingerprint, || {
+                            authenticate_with_password_and_mfa(
+                                &self.http,
+                                &self.base_url,
+                                self.org_id.as_deref(),
+                                self.provider_name,
+                                self.username,
+                                password,
+                                self.challenge_handler,
+                            )
+                        })?;
+                    self.auth = AuthState::Cached(fresh_auth);
+                    self.auth_generation = Some(new_gen);
+                    continue;
+                }
+            }
+
+            return Ok((status, text));
         }
     }
 }
@@ -1001,6 +1318,92 @@ fn collect_set_cookies(headers: &HeaderMap, existing: &mut Vec<String>) {
     }
 }
 
+fn extract_cookie_value<'a>(cookies: &'a [String], name: &str) -> Option<&'a str> {
+    let prefix = format!("{name}=");
+    for cookie in cookies {
+        if let Some(val) = cookie.strip_prefix(&prefix) {
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn extract_api_code_and_message(body: &str, status: u16) -> (Option<String>, String) {
+    let code = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|val| {
+            val.get("code")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    (code, extract_api_error_message(body, status))
+}
+
+fn parse_connection_token_response(body: &str) -> Result<JumpServerConnectionToken, BastionError> {
+    let val: serde_json::Value = serde_json::from_str(body).map_err(|e| BastionError::Api {
+        status: 200,
+        message: format!("Invalid connection-token JSON from JumpServer: {e}"),
+    })?;
+    let id = val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BastionError::Api {
+            status: 200,
+            message: "JumpServer connection-token response is missing 'id'".into(),
+        })?
+        .to_string();
+    let value = val
+        .get("value")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BastionError::Api {
+            status: 200,
+            message: "JumpServer connection-token response is missing 'value'".into(),
+        })?
+        .to_string();
+    let has_ticket = val.get("from_ticket").is_some_and(|v| match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    });
+    let is_active = val
+        .get("is_active")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+        && !has_ticket;
+    let date_expired = val
+        .get("date_expired")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut acl_requirements = Vec::new();
+    if let Some(reqs) = val
+        .get("acl")
+        .and_then(|a| a.get("requirements"))
+        .and_then(|r| r.as_object())
+    {
+        for (k, v) in reqs {
+            if v.as_str() != Some("passed") {
+                acl_requirements.push(k.clone());
+            }
+        }
+    }
+    Ok(JumpServerConnectionToken {
+        id,
+        value,
+        is_active,
+        date_expired,
+        acl_requirements,
+    })
+}
+
 fn extract_api_error_message(body: &str, status: u16) -> String {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
         for key in ["detail", "msg", "message", "error_description", "error"] {
@@ -1022,7 +1425,12 @@ fn extract_api_error_message(body: &str, status: u16) -> String {
 fn response_requires_mfa(status: u16, body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
-        if val.get("mfa_choices").is_some() || val.get("choices").is_some() {
+        if val.get("mfa_choices").is_some()
+            || val.get("choices").is_some()
+            || val
+                .get("data")
+                .is_some_and(|d| d.get("choices").is_some() || d.get("mfa_choices").is_some())
+        {
             return true;
         }
         for key in ["code", "error", "msg", "detail"] {
@@ -1047,7 +1455,7 @@ fn authenticate_with_password_and_mfa(
     username: &str,
     password: &str,
     challenge_handler: Option<&dyn InteractiveChallengeHandler>,
-) -> Result<AuthState, BastionError> {
+) -> Result<(CachedJumpServerAuth, Option<SystemTime>), BastionError> {
     if username.is_empty() {
         return Err(BastionError::Config(
             "JumpServer username is required".into(),
@@ -1073,7 +1481,7 @@ fn authenticate_with_password_and_mfa(
             return Ok(auth);
         }
         if !response_requires_mfa(status, &text) && !cookies.is_empty() {
-            return Ok(AuthState::CookieSession { cookies });
+            return Ok((CachedJumpServerAuth::CookieSession { cookies }, None));
         }
     }
 
@@ -1134,7 +1542,7 @@ fn authenticate_with_password_and_mfa(
             }
         }
         if !cookies.is_empty() {
-            return Ok(AuthState::CookieSession { cookies });
+            return Ok((CachedJumpServerAuth::CookieSession { cookies }, None));
         }
     }
 
@@ -1157,7 +1565,7 @@ fn authenticate_with_password_and_mfa(
             return Ok(auth);
         }
         if !cookies.is_empty() {
-            return Ok(AuthState::CookieSession { cookies });
+            return Ok((CachedJumpServerAuth::CookieSession { cookies }, None));
         }
     }
 
@@ -1171,7 +1579,10 @@ fn authenticate_with_password_and_mfa(
     )))
 }
 
-fn parse_token_auth(body: &str, cookies: &[String]) -> Option<AuthState> {
+fn parse_token_auth(
+    body: &str,
+    cookies: &[String],
+) -> Option<(CachedJumpServerAuth, Option<SystemTime>)> {
     let val: serde_json::Value = serde_json::from_str(body).ok()?;
     let token = val.get("token").and_then(|v| v.as_str()).map(str::trim)?;
     if token.is_empty() {
@@ -1184,11 +1595,24 @@ fn parse_token_auth(body: &str, cookies: &[String]) -> Option<AuthState> {
         .filter(|s| !s.is_empty())
         .unwrap_or("Bearer")
         .to_string();
-    Some(AuthState::BearerToken {
-        keyword,
-        token: token.to_string(),
-        cookies: cookies.to_vec(),
-    })
+    let expires_at = val
+        .get("date_expired")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| {
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+                .ok()
+                .map(SystemTime::from)
+        });
+    Some((
+        CachedJumpServerAuth::BearerToken {
+            keyword,
+            token: token.to_string(),
+            cookies: cookies.to_vec(),
+        },
+        expires_at,
+    ))
 }
 
 fn build_endpoint_url(base_url: &reqwest::Url, path: &str) -> Result<reqwest::Url, BastionError> {

@@ -1,5 +1,5 @@
 import { actionResult } from "./action-result";
-import type { HomaiActionProgress, HomaiChatMessage, HomaiPlanStep, HomaiResponseUpdate } from "@/lib/api/homai";
+import type { HomaiActionProgress, HomaiChatMessage, HomaiContextInfo, HomaiPlanStep, HomaiResponseUpdate } from "@/lib/api/homai";
 
 export interface ResponseRound { index: number; content: string; thinking: string }
 export interface ChatEntry extends HomaiChatMessage {
@@ -10,6 +10,7 @@ export interface ChatEntry extends HomaiChatMessage {
   rounds?: ResponseRound[];
   actions?: HomaiActionProgress[];
   plan?: HomaiPlanStep[];
+  context?: HomaiContextInfo;
   pending?: boolean;
   interrupted?: boolean;
   error?: string;
@@ -34,6 +35,10 @@ export function updateAction(entry: ChatEntry, action: HomaiActionProgress): Cha
   if (action.round !== undefined && !rounds.some(round => round.index === action.round)) rounds.push({ index: action.round, content: "", thinking: "" });
   rounds.sort((a, b) => a.index - b.index);
   return { ...entry, actions, rounds };
+}
+export function updateContext(entry: ChatEntry, context: HomaiContextInfo): ChatEntry {
+  if (entry.role !== "assistant" || entry.requestId !== context.requestId) return entry;
+  return { ...entry, context };
 }
 export function finishResponse(entry: ChatEntry, content?: string, error?: string): ChatEntry {
   const last = entry.rounds?.at(-1)?.index ?? 0;

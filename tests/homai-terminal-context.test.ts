@@ -2,16 +2,12 @@ import { expect, test } from "bun:test";
 import { terminalContext } from "../src/features/homai/terminal-context";
 import { chatHistory, finishResponse, type ChatEntry } from "../src/features/homai/response-state";
 
-test("Full access and Supervised bind tools to the current revision", async () => {
-  for (const mode of ["supervised", "fullAccess"] as const) {
-    expect(await terminalContext("terminal", mode, async () => 7)).toEqual({ sessionId: "terminal", shellReady: true, permissionMode: mode, inputRevision: 7 });
-  }
+test("Supervised binds tools to the current revision", async () => {
+  expect(await terminalContext("terminal", "supervised", async () => 7)).toEqual({ sessionId: "terminal", shellReady: true, permissionMode: "supervised", inputRevision: 7 });
 });
 test("terminal failures cannot silently turn an action request into chat only", async () => {
-  for (const mode of ["supervised", "fullAccess"] as const) {
-    await expect(terminalContext("terminal", mode, async () => { throw Error("disconnected"); })).rejects.toThrow("Terminal actions unavailable");
-    await expect(terminalContext(undefined, mode, async () => 0)).rejects.toThrow("No connected terminal");
-  }
+  await expect(terminalContext("terminal", "supervised", async () => { throw Error("disconnected"); })).rejects.toThrow("Terminal actions unavailable");
+  await expect(terminalContext(undefined, "supervised", async () => 0)).rejects.toThrow("No connected terminal");
 });
 test("Chat only does not request an action revision or grant tools", async () => {
   const forbidden = async () => { throw Error("must not run"); };

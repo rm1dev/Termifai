@@ -340,6 +340,7 @@ mod tests {
             external_asset_id: "uuid-999".into(),
             remote_target_hint: Some("10.0.0.10".into()),
             account_name: Some("ops".into()),
+            account_alias: None,
             org_id: None,
             org_name: None,
             protocols: vec!["ssh/22".into()],

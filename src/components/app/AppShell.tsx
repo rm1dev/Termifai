@@ -1,6 +1,7 @@
 import { HomaiIcon } from "@/features/homai/HomaiIcon";
 import { HomaiMemoryPanel } from "@/features/homai/HomaiMemoryPanel";
 import {
+  canTabUseHomai,
   closeHomaiTab,
   isHomaiTabMounted,
   isHomaiTabOpen,
@@ -138,6 +139,8 @@ export function AppShell({
   const [homaiPanels, setHomaiPanels] = useState<HomaiTabPanels>({});
   const [terminalFocusRequest, setTerminalFocusRequest] = useState(0);
   const openHomaiForTab = (tabId: string) => {
+    const tab = tabsRef.current.find((item) => item.id === tabId);
+    if (!canTabUseHomai(tab)) return;
     setHomaiPanels((prev) => openHomaiTab(prev, tabId));
   };
   const closeHomaiForTab = (tabId: string) => {
@@ -728,7 +731,9 @@ export function AppShell({
     };
   }, []);
 
-  const activeHomaiOpen = isHomaiTabOpen(homaiPanels, activeTab);
+  const activeTabObj = tabs.find((item) => item.id === activeTab);
+  const canUseHomai = canTabUseHomai(activeTabObj);
+  const activeHomaiOpen = canUseHomai && isHomaiTabOpen(homaiPanels, activeTab);
   const glassClasses = variant === "main" ? "qt-glass" : "";
   const alphaStyle = variant === "main" ? { ["--qt-alpha" as string]: mainWindowOpacity } : {};
 
@@ -744,10 +749,12 @@ export function AppShell({
         activeTab={activeTab}
         homaiPanels={homaiPanels}
         onToggleAi={() => {
+          if (!canUseHomai) return;
           if (activeHomaiOpen) closeHomaiForTab(activeTab);
           else openHomaiForTab(activeTab);
         }}
         aiOpen={activeHomaiOpen}
+        canUseHomai={canUseHomai}
         onSelect={setActiveTab}
         onClose={closeTab}
         onNew={newTab}
@@ -863,7 +870,7 @@ export function AppShell({
                   />
                 )}
               </div>
-              {isHomaiTabMounted(homaiPanels, t.id) && (
+              {canTabUseHomai(t) && isHomaiTabMounted(homaiPanels, t.id) && (
                 <HomaiMemoryPanel
                   isVisible={isHomaiTabOpen(homaiPanels, t.id) && t.id === activeTab}
                   label={t.title || "Termifai"}
@@ -896,7 +903,9 @@ export function AppShell({
 /* ---------------- Title bar with tabs ---------------- */
 
 function TitleBar({
-  onToggleAi, aiOpen,
+  onToggleAi,
+  aiOpen,
+  canUseHomai,
   tabs,
   activeTab,
   homaiPanels,
@@ -917,6 +926,7 @@ function TitleBar({
 }: {
   onToggleAi: () => void;
   aiOpen: boolean;
+  canUseHomai: boolean;
   tabs: AppTab[];
   activeTab: string;
   homaiPanels: HomaiTabPanels;
@@ -1111,7 +1121,7 @@ function TitleBar({
                 key={t.id}
                 tab={t}
                 active={t.id === activeTab}
-                homaiOpen={isHomaiTabOpen(homaiPanels, t.id)}
+                homaiOpen={canTabUseHomai(t) && isHomaiTabOpen(homaiPanels, t.id)}
                 shortcuts={shortcuts}
                 onClick={() => onSelect(t.id)}
                 onDuplicate={() => onDuplicate(t.id)}
@@ -1136,7 +1146,7 @@ function TitleBar({
                       key={t.id}
                       tab={t}
                       active={t.id === activeTab}
-                      homaiOpen={isHomaiTabOpen(homaiPanels, t.id)}
+                      homaiOpen={canTabUseHomai(t) && isHomaiTabOpen(homaiPanels, t.id)}
                       shortcuts={shortcuts}
                       onClick={() => onSelect(t.id)}
                       onDuplicate={() => onDuplicate(t.id)}
@@ -1175,18 +1185,20 @@ function TitleBar({
           <Plus className="h-4 w-4" />
         </button>
 
-        <button
-          type="button"
-          onClick={onToggleAi}
-          aria-label={aiOpen ? "Close DevOps assistant" : "Open DevOps assistant"}
-          title={aiOpen ? "Close Homai" : "Open Homai"}
-          aria-expanded={aiOpen}
-          className={`homai-toggle self-center mr-2 flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--color-brand-yellow)] transition-colors hover:bg-[var(--color-surface-2)] ${
-            aiOpen ? "bg-[var(--color-brand-yellow)]/15 ring-1 ring-inset ring-[var(--color-brand-yellow)]/35" : ""
-          }`}
-        >
-          <HomaiIcon className="h-4 w-4" />
-        </button>
+        {canUseHomai && (
+          <button
+            type="button"
+            onClick={onToggleAi}
+            aria-label={aiOpen ? "Close DevOps assistant" : "Open DevOps assistant"}
+            title={aiOpen ? "Close Homai" : "Open Homai"}
+            aria-expanded={aiOpen}
+            className={`homai-toggle self-center mr-2 flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--color-brand-yellow)] transition-colors hover:bg-[var(--color-surface-2)] ${
+              aiOpen ? "bg-[var(--color-brand-yellow)]/15 ring-1 ring-inset ring-[var(--color-brand-yellow)]/35" : ""
+            }`}
+          >
+            <HomaiIcon className="h-4 w-4" />
+          </button>
+        )}
 
         {tabsOverflow && (
           <TabListMenu tabs={tabs} activeTab={activeTab} homaiPanels={homaiPanels} onSelect={onSelect} onClose={onClose} />
@@ -1309,7 +1321,7 @@ function TabListMenu({
                 }}
                 className="group min-w-0 cursor-pointer py-2"
               >
-                <TabIcon tab={tab} homaiOpen={isHomaiTabOpen(homaiPanels, tab.id)} />
+                <TabIcon tab={tab} homaiOpen={canTabUseHomai(tab) && isHomaiTabOpen(homaiPanels, tab.id)} />
                 <span className="min-w-0 flex-1 truncate">{tab.title}</span>
                 {tab.id === activeTab && (
                   <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" aria-label="Active tab" />

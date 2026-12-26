@@ -56,6 +56,7 @@ struct Session {
     initial_directory: Option<String>,
     action_display: Arc<Mutex<Option<termifai_core::homai_display::ActionDisplay>>>,
     snippet_display: Arc<Mutex<Option<crate::snippet_exec::SnippetOutputFilter>>>,
+    terminal_buffer: Arc<Mutex<termifai_core::homai_terminal_buffer::TerminalBuffer>>,
     alive: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     owner: SessionOwner,
@@ -294,11 +295,19 @@ impl PtyManager {
         let snippet_display =
             Arc::new(Mutex::new(None::<crate::snippet_exec::SnippetOutputFilter>));
         let snippet_display_for_reader = snippet_display.clone();
+        let mut initial_buffer =
+            termifai_core::homai_terminal_buffer::TerminalBuffer::new(rows, cols);
+        if let Some(secret) = password_for_prompt.as_deref() {
+            initial_buffer.register_session_secret(secret);
+        }
+        let terminal_buffer = Arc::new(Mutex::new(initial_buffer));
+        let buffer_for_reader = terminal_buffer.clone();
         let session = Session {
             homai_shell,
             homai_state: Default::default(),
             action_display,
             snippet_display,
+            terminal_buffer,
             input_revision: 0,
             initial_directory: cwd_path,
             master: pair.master,
@@ -603,6 +612,11 @@ impl PtyManager {
                             let visible = action_display_output(&display_for_reader, &data);
                             let visible =
                                 snippet_display_output(&snippet_display_for_reader, &visible);
+                            if !visible.is_empty() {
+                                if let Ok(mut buffer) = buffer_for_reader.lock() {
+                                    buffer.feed(&visible);
+                                }
+                            }
                             // Finish presentation framing before waking the tool
                             // loop, which may immediately dispatch its next action.
                             let _ = output_for_reader.send(Some(raw));
@@ -637,6 +651,9 @@ impl PtyManager {
                                     .trim_start_matches('\n')
                                     .to_string();
                                 if !cleaned.is_empty() {
+                                    if let Ok(mut buffer) = buffer_for_reader.lock() {
+                                        buffer.feed(&cleaned);
+                                    }
                                     let _ = tx.send(cleaned);
                                 }
                                 pending_output.clear();
@@ -651,6 +668,9 @@ impl PtyManager {
                                     cleaned.push_str("\r\n");
                                 }
                                 if !cleaned.is_empty() {
+                                    if let Ok(mut buffer) = buffer_for_reader.lock() {
+                                        buffer.feed(&cleaned);
+                                    }
                                     let _ = tx.send(cleaned);
                                 }
                                 pending_output.clear();
@@ -977,20 +997,53 @@ impl PtyManager {
         Ok(session.host_id.clone())
     }
 
-    pub fn resize_session(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), String> {
-        let sessions = self.sessions.lock().unwrap();
+    pub fn terminal_buffer(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<Mutex<termifai_core::homai_terminal_buffer::TerminalBuffer>>, String> {
+        let sessions = self.sessions.lock().map_err(|e| e.to_string())?;
         let session = sessions
             .get(session_id)
-            .ok_or_else(|| format!("Session not found: {}", session_id))?;
-        session
-            .master
-            .resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| format!("Resize failed: {}", e))?;
+            .ok_or("Terminal session no longer exists")?;
+        if !session.alive.load(Ordering::Acquire) {
+            return Err("Terminal session has disconnected".into());
+        }
+        Ok(session.terminal_buffer.clone())
+    }
+
+    pub fn set_terminal_capture_suppressed(&self, session_id: &str, suppressed: bool) {
+        let buffer = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|sessions| sessions.get(session_id).map(|s| s.terminal_buffer.clone()));
+        if let Some(buffer) = buffer {
+            if let Ok(mut guard) = buffer.lock() {
+                guard.set_suppressed(suppressed);
+            }
+        }
+    }
+
+    pub fn resize_session(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), String> {
+        let buffer = {
+            let sessions = self.sessions.lock().unwrap();
+            let session = sessions
+                .get(session_id)
+                .ok_or_else(|| format!("Session not found: {}", session_id))?;
+            session
+                .master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| format!("Resize failed: {}", e))?;
+            session.terminal_buffer.clone()
+        };
+        if let Ok(mut guard) = buffer.lock() {
+            guard.resize(rows, cols);
+        }
         Ok(())
     }
 
@@ -1290,6 +1343,17 @@ fn classify_connection_output(
             stage: "connecting",
             message: "SSH connection was refused by the server.",
         })
+    } else if lower.split(['\r', '\n']).any(|line| {
+        line.trim().starts_with("connection to ") && line.trim().ends_with(" timed out")
+    }) {
+        Some(ConnectionOutputUpdate::Fail {
+            stage: current_stage,
+            message: if current_stage == "handshaking" {
+                "SSH handshake timed out before authentication."
+            } else {
+                "SSH connection timed out."
+            },
+        })
     } else if lower.contains("operation timed out")
         || lower.contains("connection timed out")
         || lower.contains("no route to host")
@@ -1347,8 +1411,7 @@ fn classify_connection_output(
             stage: "shell",
             message: "Opening remote shell...",
         })
-    } else if lower.contains("authenticating to")
-        || lower.contains("authentications that can continue")
+    } else if lower.contains("authentications that can continue")
         || lower.contains("next authentication method")
         || lower.contains("password:")
     {
@@ -1357,6 +1420,7 @@ fn classify_connection_output(
             message: "Authenticating with SSH server...",
         })
     } else if lower.contains("connection established")
+        || lower.contains("authenticating to")
         || lower.contains("remote protocol version")
         || lower.contains("local version string")
         || lower.contains("ssh2_msg_kexinit")
@@ -1770,6 +1834,27 @@ mod tests {
     }
 
     #[test]
+    fn connection_tracker_recognizes_openssh_handshake_timeout() {
+        assert!(matches!(
+            classify_connection_output("debug1: authenticating to gateway:2222", "handshaking"),
+            Some(ConnectionOutputUpdate::Advance {
+                stage: "handshaking",
+                ..
+            })
+        ));
+        assert_eq!(
+            classify_connection_output(
+                "connection to 192.0.2.1 port 2222 timed out\r\n",
+                "handshaking"
+            ),
+            Some(ConnectionOutputUpdate::Fail {
+                stage: "handshaking",
+                message: "SSH handshake timed out before authentication.",
+            })
+        );
+    }
+
+    #[test]
     fn connection_tracker_ignores_retryable_permission_denied_but_fails_final_auth_error() {
         assert_eq!(
             classify_connection_output(
@@ -1940,6 +2025,9 @@ mod tests {
                 initial_directory: None,
                 action_display: Default::default(),
                 snippet_display: Default::default(),
+                terminal_buffer: Arc::new(Mutex::new(
+                    termifai_core::homai_terminal_buffer::TerminalBuffer::new(24, 80),
+                )),
                 master: pair.master,
                 writer,
                 host_id: None,
@@ -2223,6 +2311,9 @@ mod tests {
                 initial_directory: None,
                 action_display: display,
                 snippet_display: Default::default(),
+                terminal_buffer: Arc::new(Mutex::new(
+                    termifai_core::homai_terminal_buffer::TerminalBuffer::new(24, 160),
+                )),
                 master: pair.master,
                 writer,
                 host_id: None,
@@ -2411,6 +2502,9 @@ mod tests {
                 initial_directory: None,
                 action_display: display,
                 snippet_display: Default::default(),
+                terminal_buffer: Arc::new(Mutex::new(
+                    termifai_core::homai_terminal_buffer::TerminalBuffer::new(24, 80),
+                )),
                 master: pair.master,
                 writer,
                 host_id: Some("fixture-server".into()),
@@ -2581,6 +2675,9 @@ mod tests {
                 initial_directory: None,
                 action_display: Default::default(),
                 snippet_display: Default::default(),
+                terminal_buffer: Arc::new(Mutex::new(
+                    termifai_core::homai_terminal_buffer::TerminalBuffer::new(24, 80),
+                )),
                 master: pair.master,
                 writer,
                 host_id: None,
@@ -2807,6 +2904,9 @@ mod tests {
                 initial_directory: None,
                 action_display: Default::default(),
                 snippet_display: Default::default(),
+                terminal_buffer: Arc::new(Mutex::new(
+                    termifai_core::homai_terminal_buffer::TerminalBuffer::new(24, 80),
+                )),
                 master: pair.master,
                 writer,
                 host_id: None,

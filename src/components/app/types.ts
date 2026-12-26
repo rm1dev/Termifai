@@ -36,6 +36,7 @@ export interface HostBastionMeta {
   externalAssetId: string;
   remoteTargetHint?: string;
   accountName?: string;
+  accountAlias?: string | null;
   orgId?: string;
   orgName?: string;
   protocols?: string[];

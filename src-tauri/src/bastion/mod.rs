@@ -2,9 +2,10 @@ pub mod otp;
 
 use crate::AppState;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use termifai_core::bastion::jumpserver::koko::validate_koko_segment;
 use termifai_core::bastion::sync::{reconcile_synced_hosts, SyncDiffSummary, SyncReconcileOptions};
@@ -18,6 +19,92 @@ use termifai_core::model::bastion::{
     ProviderSpecificConfig, DEFAULT_JUMPSYNC_SSH_PORT,
 };
 use termifai_core::model::hosts::{migrate_hosts_vault, Host};
+use zeroize::Zeroize;
+
+const PENDING_LAUNCH_SECRET_TTL: Duration = Duration::from_secs(120);
+
+struct PendingSecret {
+    value: String,
+    expires_at: Instant,
+}
+
+impl Drop for PendingSecret {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
+}
+
+impl fmt::Debug for PendingSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingSecret")
+            .field("value", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Default)]
+pub struct PendingLaunchSecrets {
+    entries: Mutex<HashMap<String, PendingSecret>>,
+}
+
+impl fmt::Debug for PendingLaunchSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = self.entries.lock().map(|m| m.len()).unwrap_or(0);
+        f.debug_struct("PendingLaunchSecrets")
+            .field("count", &len)
+            .finish()
+    }
+}
+
+impl PendingLaunchSecrets {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn store(&self, marker: &str, secret: String) {
+        if marker.trim().is_empty() || secret.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| entry.expires_at > now);
+        guard.insert(
+            marker.to_string(),
+            PendingSecret {
+                value: secret,
+                expires_at: now + PENDING_LAUNCH_SECRET_TTL,
+            },
+        );
+    }
+
+    pub fn get(&self, marker: &str) -> Option<String> {
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| entry.expires_at > now);
+        guard.get(marker).map(|entry| entry.value.clone())
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ResolveOptions {
+    pub allow_interactive_otp: bool,
+    pub allow_direct_fallback: bool,
+}
+
+impl Default for ResolveOptions {
+    fn default() -> Self {
+        Self {
+            allow_interactive_otp: true,
+            allow_direct_fallback: true,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -613,6 +700,8 @@ pub fn save_provider(
         })
         .map_err(|e| e.to_string())?;
 
+    state.bastion_session_cache.invalidate_provider(&record.id);
+
     Ok(view)
 }
 
@@ -635,6 +724,8 @@ pub fn remove_provider(
     if !found {
         return Err(format!("Bastion provider '{}' not found", id));
     }
+
+    state.bastion_session_cache.invalidate_provider(&id);
 
     if remove_synced_hosts {
         let mut removed_host_ids = Vec::new();
@@ -693,6 +784,7 @@ pub fn test_provider_connection(
     app: &AppHandle,
     request: TestBastionProviderRequest,
 ) -> Result<TestConnectionOutput, String> {
+    let is_draft = request.draft.is_some();
     let record = if let Some(draft) = request.draft {
         let existing = draft
             .id
@@ -716,6 +808,12 @@ pub fn test_provider_connection(
         record: &record,
         secrets: &secrets,
         challenge_handler: Some(&handler),
+        session_cache: if is_draft {
+            None
+        } else {
+            Some(&state.bastion_session_cache)
+        },
+        allow_direct_fallback: true,
     };
 
     let registry = BastionProviderRegistry::with_builtin_providers();
@@ -740,6 +838,8 @@ pub fn sync_provider(app: &AppHandle, provider_id: String) -> Result<BastionSync
         record: &record,
         secrets: &secrets,
         challenge_handler: Some(&handler),
+        session_cache: Some(&state.bastion_session_cache),
+        allow_direct_fallback: true,
     };
 
     let registry = BastionProviderRegistry::with_builtin_providers();
@@ -826,10 +926,56 @@ pub fn sync_provider(app: &AppHandle, provider_id: String) -> Result<BastionSync
     })
 }
 
+pub fn ensure_provider_session(
+    app: &AppHandle,
+    host: &Host,
+    allow_interactive_otp: bool,
+) -> Result<(), String> {
+    let Some(ref meta) = host.bastion else {
+        return Ok(());
+    };
+    let record = load_provider_record(app, &meta.provider_id)?;
+    if !record.enabled {
+        return Err(format!(
+            "Bastion provider '{}' is disabled — enable it in Providers settings to connect",
+            record.name
+        ));
+    }
+    let secrets = build_decrypted_secrets(app, &record)?;
+    let state = app.state::<AppState>();
+    let handler = otp::TauriChallengeHandler {
+        app: app.clone(),
+        broker: Arc::clone(&state.otp_broker),
+    };
+    let ctx = ProviderContext {
+        record: &record,
+        secrets: &secrets,
+        challenge_handler: if allow_interactive_otp {
+            Some(&handler)
+        } else {
+            None
+        },
+        session_cache: Some(&state.bastion_session_cache),
+        allow_direct_fallback: false,
+    };
+
+    let registry = BastionProviderRegistry::with_builtin_providers();
+    registry.ensure_session(&ctx).map_err(String::from)
+}
+
 pub fn resolve_host_connection(
     app: &AppHandle,
     host: &Host,
     protocol: ConnectionProtocol,
+) -> Result<Option<(ResolvedConnection, String)>, String> {
+    resolve_host_connection_with_options(app, host, protocol, ResolveOptions::default())
+}
+
+pub fn resolve_host_connection_with_options(
+    app: &AppHandle,
+    host: &Host,
+    protocol: ConnectionProtocol,
+    opts: ResolveOptions,
 ) -> Result<Option<(ResolvedConnection, String)>, String> {
     let Some(ref meta) = host.bastion else {
         return Ok(None);
@@ -850,7 +996,13 @@ pub fn resolve_host_connection(
     let ctx = ProviderContext {
         record: &record,
         secrets: &secrets,
-        challenge_handler: Some(&handler),
+        challenge_handler: if opts.allow_interactive_otp {
+            Some(&handler)
+        } else {
+            None
+        },
+        session_cache: Some(&state.bastion_session_cache),
+        allow_direct_fallback: opts.allow_direct_fallback,
     };
 
     let registry = BastionProviderRegistry::with_builtin_providers();
@@ -881,7 +1033,7 @@ fn posix_shell_quote(value: &str) -> String {
 pub fn prepare_ssh_launch(
     app: &AppHandle,
     host_id: &str,
-    _ready_marker: &str,
+    ready_marker: &str,
 ) -> Result<PreparedSshLaunch, String> {
     let vault = crate::hosts::list_hosts(app)?;
     let host = vault
@@ -894,6 +1046,14 @@ pub fn prepare_ssh_launch(
         .ok_or_else(|| format!("Host '{}' is not managed by a bastion provider", host.name))?;
 
     crate::hosts::validate_bastion_ssh_identity(&resolved.username, &resolved.hostname)?;
+
+    if let Some(secret) = resolved.password.filter(|s| !s.is_empty()) {
+        if !ready_marker.trim().is_empty() {
+            app.state::<AppState>()
+                .bastion_launch_secrets
+                .store(ready_marker, secret);
+        }
+    }
 
     let mut parts: Vec<String> = vec![
         "ssh".into(),
@@ -1032,5 +1192,35 @@ mod tests {
         .unwrap();
         assert_eq!(rec.name, "Lab JumpServer");
         assert_eq!(rec.kind(), BastionProviderKind::Jumpserver);
+    }
+
+    #[test]
+    fn pending_launch_secrets_store_get_clear_ttl_and_redact() {
+        let store = PendingLaunchSecrets::new();
+        store.store("marker-1", "super-secret-token".into());
+
+        let dbg = format!("{store:?}");
+        assert!(!dbg.contains("super-secret-token"));
+        assert!(dbg.contains("count: 1"));
+
+        // Non-destructive read so StrictMode double-mounts still retrieve the secret
+        assert_eq!(store.get("marker-1").as_deref(), Some("super-secret-token"));
+        assert_eq!(store.get("marker-1").as_deref(), Some("super-secret-token"));
+
+        // Expired entry is dropped on read
+        {
+            let mut guard = store.entries.lock().unwrap();
+            guard.insert(
+                "marker-expired".into(),
+                PendingSecret {
+                    value: "old-secret".into(),
+                    expires_at: Instant::now() - Duration::from_secs(1),
+                },
+            );
+        }
+        assert_eq!(store.get("marker-expired"), None);
+
+        store.clear();
+        assert_eq!(store.get("marker-1"), None);
     }
 }

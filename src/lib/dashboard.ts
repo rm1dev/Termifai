@@ -54,6 +54,7 @@ export function fmtUptime(secs: number): string {
 export function useDashboard(hostIds: string[] | null): {
   stats: Record<string, HostPollResult>;
   status: Record<string, HostStatusEntry>;
+  reconnect: (ids: string[]) => void;
 } {
   const hostIdsKey = hostIds ? hostIds.join(",") : null;
 
@@ -71,7 +72,7 @@ export function useDashboard(hostIds: string[] | null): {
   const stats = useSyncExternalStore(dashboardStore.subscribe, dashboardStore.getStats);
   const status = useSyncExternalStore(dashboardStore.subscribe, dashboardStore.getStatus);
 
-  return { stats, status };
+  return { stats, status, reconnect: dashboardStore.reconnect };
 }
 
 /** For detail view of a specific host */
@@ -79,6 +80,7 @@ export function useHostDetail(hostId: string | null): {
   detail: HostPollResult | null;
   status: HostStatusEntry | undefined;
   refresh: () => void;
+  reconnect: () => void;
 } {
   const detail = useSyncExternalStore(dashboardStore.subscribe, () =>
     hostId ? dashboardStore.getDetailCache(hostId) : null,
@@ -94,10 +96,15 @@ export function useHostDetail(hostId: string | null): {
     dashboardStore.pollHostDetail(hostIdRef.current);
   };
 
+  const reconnectHost = () => {
+    if (!hostIdRef.current) return;
+    dashboardStore.reconnect([hostIdRef.current]);
+  };
+
   useEffect(() => {
     if (!hostId) return;
     return dashboardStore.acquireDetail(hostId);
   }, [hostId]);
 
-  return { detail, status, refresh: refreshDetail };
+  return { detail, status, refresh: refreshDetail, reconnect: reconnectHost };
 }

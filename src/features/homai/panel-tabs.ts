@@ -2,6 +2,11 @@ export type HomaiPanelState = "open" | "closed";
 
 export type HomaiTabPanels = Record<string, HomaiPanelState>;
 
+/** Returns whether a tab supports opening and displaying the Homai assistant. */
+export function canTabUseHomai(tab: { kind: string } | undefined): boolean {
+  return Boolean(tab && tab.kind !== "vaults");
+}
+
 /** Returns whether Homai has ever been opened (and remains mounted) for `tabId`. */
 export function isHomaiTabMounted(panels: HomaiTabPanels, tabId: string): boolean {
   return Object.prototype.hasOwnProperty.call(panels, tabId);

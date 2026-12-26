@@ -53,14 +53,9 @@ impl ApprovalQueue {
         if self.issued.contains(&proposal.id) {
             return Err("Action ID already used".into());
         }
-        let ask = mode.requires_approval()
-            || crate::homai_execution_policy::access_risk(&proposal.action).is_some();
-        if !ask {
-            self.approved.insert(proposal.id.clone());
-        }
         self.issued.insert(proposal.id.clone());
         self.pending.insert(proposal.id.clone(), proposal);
-        Ok(ask)
+        Ok(true)
     }
 
     /// Called only after an explicit approval from the owning conversation.
@@ -151,8 +146,9 @@ mod tests {
     fn disconnect_and_cancellation_invalidate_proposals() {
         let mut queue = ApprovalQueue::default();
         queue
-            .propose(proposal(), PermissionMode::FullAccess)
+            .propose(proposal(), PermissionMode::Supervised)
             .unwrap();
+        queue.approve("a", "chat", "ssh-1").unwrap();
         queue.invalidate_session("ssh-1");
         assert!(queue.take("a", "chat", "ssh-1").is_err());
         let mut queue = ApprovalQueue::default();
@@ -189,16 +185,11 @@ mod tests {
             assert!(supervised.take("a", "chat", "ssh-1").is_err());
             supervised.approve("a", "chat", "ssh-1").unwrap();
             assert_eq!(supervised.take("a", "chat", "ssh-1").unwrap(), pending);
-            let mut full = ApprovalQueue::default();
-            assert!(!full
-                .propose(pending.clone(), PermissionMode::FullAccess)
-                .unwrap());
-            assert_eq!(full.take("a", "chat", "ssh-1").unwrap(), pending);
         }
     }
 
     #[test]
-    fn full_access_still_requires_confirmation_for_access_changes() {
+    fn access_changes_require_explicit_approval() {
         for action in [
             ProposedAction::FileEdit {
                 path: "/etc/ssh/sshd_config.d/00-local.conf".into(),
@@ -213,10 +204,11 @@ mod tests {
                 command: Some("ssh-copy-id user@host".into()),
             },
         ] {
+            assert!(crate::homai_execution_policy::access_risk(&action).is_some());
             let mut item = proposal();
             item.action = action;
             let mut queue = ApprovalQueue::default();
-            assert!(queue.propose(item, PermissionMode::FullAccess).unwrap());
+            assert!(queue.propose(item, PermissionMode::Supervised).unwrap());
             assert!(queue.take("a", "chat", "ssh-1").is_err());
             queue.approve("a", "chat", "ssh-1").unwrap();
             assert!(queue.take("a", "chat", "ssh-1").is_ok());
@@ -233,7 +225,7 @@ mod tests {
         changed.action = ProposedAction::Command {
             command: "rm important-file".into(),
         };
-        assert!(queue.propose(changed, PermissionMode::FullAccess).is_err());
+        assert!(queue.propose(changed, PermissionMode::Supervised).is_err());
         assert!(queue.take("a", "chat", "ssh-1").is_err());
         queue.approve("a", "chat", "ssh-1").unwrap();
         assert_eq!(queue.take("a", "chat", "ssh-1").unwrap(), proposal());

@@ -220,11 +220,17 @@ pub async fn start_tunnel(
         .find(|h| h.id == rule.host_id)
         .ok_or_else(|| "Host not found for this rule".to_string())?;
 
-    let bastion_resolved = crate::bastion::resolve_host_connection(
-        app,
-        host,
-        termifai_core::bastion::ConnectionProtocol::PortForward,
-    )?;
+    let app_for_resolve = app.clone();
+    let host_for_resolve = host.clone();
+    let bastion_resolved = tokio::task::spawn_blocking(move || {
+        crate::bastion::resolve_host_connection(
+            &app_for_resolve,
+            &host_for_resolve,
+            termifai_core::bastion::ConnectionProtocol::PortForward,
+        )
+    })
+    .await
+    .map_err(|e| format!("Bastion resolve task failed: {e}"))??;
 
     // Build the SSH tunnel command
     let mut command = portable_pty::CommandBuilder::new("ssh");
@@ -241,34 +247,49 @@ pub async fn start_tunnel(
     command.arg("-o");
     command.arg("ConnectTimeout=10");
 
-    let (target_user, target_host, target_port, host_password, key_path, use_login_flag, allow_kbd) =
-        if let Some((resolved, _)) = bastion_resolved {
-            crate::hosts::validate_bastion_ssh_identity(&resolved.username, &resolved.hostname)?;
-            (
-                resolved.username,
-                resolved.hostname,
-                resolved.port,
-                resolved.password,
-                resolved.private_key_path,
-                resolved.use_login_flag,
-                resolved.allow_keyboard_interactive,
-            )
-        } else {
-            let key_path = host
-                .ssh_key_id
-                .as_deref()
-                .filter(|k| !k.trim().is_empty())
-                .and_then(|key_id| crate::ssh_keys::private_key_path(app, key_id).ok());
-            (
-                host.user.clone(),
-                host.hostname.clone(),
-                host.port,
-                crate::hosts::decrypt_host_password(host),
-                key_path,
-                false,
-                false,
-            )
-        };
+    let (
+        target_user,
+        target_host,
+        target_port,
+        host_password,
+        key_path,
+        use_login_flag,
+        allow_kbd,
+        extra_ssh_options,
+    ) = if let Some((resolved, _)) = bastion_resolved {
+        crate::hosts::validate_bastion_ssh_identity(&resolved.username, &resolved.hostname)?;
+        (
+            resolved.username,
+            resolved.hostname,
+            resolved.port,
+            resolved.password,
+            resolved.private_key_path,
+            resolved.use_login_flag,
+            resolved.allow_keyboard_interactive,
+            resolved.extra_ssh_options,
+        )
+    } else {
+        let key_path = host
+            .ssh_key_id
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .and_then(|key_id| crate::ssh_keys::private_key_path(app, key_id).ok());
+        (
+            host.user.clone(),
+            host.hostname.clone(),
+            host.port,
+            crate::hosts::decrypt_host_password(host),
+            key_path,
+            false,
+            false,
+            Vec::new(),
+        )
+    };
+
+    for (k, v) in &extra_ssh_options {
+        command.arg("-o");
+        command.arg(format!("{k}={v}"));
+    }
 
     // If no password and not keyboard-interactive, use BatchMode to avoid hanging on prompts
     let has_password = host_password

@@ -8,11 +8,10 @@ Backend-enforced contract. Verification scope and unresolved integration checks 
 | --- | --- | --- |
 | Chat only | Deny | Deny |
 | Supervised (default) | Ask | Ask |
-| Full access (red) | Approve | Approve |
 
 Classify actions at the execution boundary. A shell command that writes files remains a command; never classify arbitrary shell text as an edit merely because the model labels it that way. A structured edit must name a path and exact content/diff. Chat only omits terminal tools and the backend approval queue rejects any action in that mode, even if a provider proposes one. Provider-generated text cannot grant permission. A provider without the required native approval protocol must use Homai-mediated tools or expose a clear capability limitation; never silently enable a bypass flag.
 
-The first-use default is Supervised. An explicitly selected mode is saved locally and reused for new chats, including Full access; each request still binds a fresh live terminal input revision. Existing chats keep their own selected mode.
+The first-use default is Supervised. An explicitly selected mode is saved locally and reused for new chats; each request still binds a fresh live terminal input revision, and every permitted terminal action requires explicit user approval. Existing chats keep their own selected mode.
 
 ## Action lifecycle
 

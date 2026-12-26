@@ -118,6 +118,8 @@ struct AppState {
     dashboard_manager: Mutex<DashboardManager>,
     hosts_store: store::JsonStore<hosts::HostsVault>,
     bastion_providers_store: store::JsonStore<termifai_core::model::bastion::BastionProvidersVault>,
+    bastion_session_cache: Arc<termifai_core::bastion::BastionSessionCache>,
+    bastion_launch_secrets: Arc<bastion::PendingLaunchSecrets>,
     otp_broker: Arc<bastion::otp::OtpBroker>,
     port_forward_store: store::JsonStore<port_forwarding::PortForwardVault>,
     snippets_store: store::JsonStore<snippets::SnippetsVault>,
@@ -158,7 +160,10 @@ fn create_session(
             .find(|h| h.id == *h_id)
             .ok_or_else(|| "Host not found".to_string())?;
         if let Some(ref meta) = host.bastion {
-            let pw = bastion::resolve_host_ssh_password(&app, host);
+            let pw = ready_marker
+                .as_deref()
+                .and_then(|marker| state.bastion_launch_secrets.get(marker))
+                .or_else(|| bastion::resolve_host_ssh_password(&app, host));
             let provider_name = bastion::provider_display_name(&app, &meta.provider_id)
                 .unwrap_or_else(|| meta.provider_kind.display_name().to_string());
             let ctx = pty_manager::BastionTerminalContext {
@@ -476,7 +481,10 @@ fn vault_unlock(app: tauri::AppHandle, master_password: String) -> Result<(), St
 
 #[tauri::command]
 fn vault_lock(app: tauri::AppHandle) {
-    app.state::<AppState>().otp_broker.cancel_all();
+    let state = app.state::<AppState>();
+    state.otp_broker.cancel_all();
+    state.bastion_session_cache.clear_all();
+    state.bastion_launch_secrets.clear();
     vault::op_lock();
     let _ = app.emit("vault-locked", ());
 }
@@ -783,6 +791,14 @@ async fn homai_reset_terminal_state(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_terminal_buffer_stats(
+    app: tauri::AppHandle,
+    session_id: String,
+) -> Result<termifai_core::homai_terminal_buffer::TerminalBufferStats, String> {
+    homai::terminal_buffer_stats(app, session_id).await
 }
 
 #[tauri::command]
@@ -1414,9 +1430,6 @@ async fn sftp_connect_from_host(
     host_id: String,
     session_id: String,
 ) -> Result<(), String> {
-    // Resolve credentials synchronously (fast local file reads) before spawning
-    let request = build_sftp_request_from_host(&app, &session_id, &host_id)?;
-
     app.state::<AppState>()
         .otp_broker
         .cancel_for_session(&app, &session_id);
@@ -1440,6 +1453,8 @@ async fn sftp_connect_from_host(
                     },
                 );
             };
+            log("authenticating", "Preparing connection...");
+            let request = build_sftp_request_from_host(&app_inner, &sid, &host_id)?;
             let state = app_inner.state::<AppState>();
             let prompt_cb = make_sftp_otp_prompt(
                 app_inner.clone(),
@@ -2376,6 +2391,7 @@ async fn dashboard_connect(
         let actor = dashboard::spawn_host_actor(
             app.clone(),
             host.id.clone(),
+            host.bastion.is_some(),
             host.hostname.clone(),
             host.port,
             host.user.clone(),
@@ -2444,6 +2460,21 @@ fn dashboard_disconnect(
     let mut dm = state.dashboard_manager.lock().unwrap();
     for id in &host_ids {
         dm.disconnect(id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn dashboard_reconnect(
+    state: tauri::State<'_, AppState>,
+    host_ids: Vec<String>,
+) -> Result<(), String> {
+    let senders: Vec<_> = {
+        let dm = state.dashboard_manager.lock().unwrap();
+        host_ids.iter().filter_map(|id| dm.sender(id)).collect()
+    };
+    for tx in senders {
+        let _ = tx.try_send(dashboard::ActorCmd::Reconnect);
     }
     Ok(())
 }
@@ -3032,6 +3063,9 @@ fn quit_to_background(app: &tauri::AppHandle) {
     if let Ok(mut dash) = state.dashboard_manager.lock() {
         dash.disconnect_all();
     }
+    state.otp_broker.cancel_all();
+    state.bastion_session_cache.clear_all();
+    state.bastion_launch_secrets.clear();
 
     // Vault: exactly what a relaunch does. on_app_exit covers the OnAppClose
     // policy (forget keychain cache + lock). For every other policy a real
@@ -3326,6 +3360,7 @@ pub fn run() {
             homai_cancel_request,
             homai_terminal_input_revision,
             homai_reset_terminal_state,
+            homai_terminal_buffer_stats,
             homai_resolve_approval,
             homai_get_api_config,
             homai_save_api_config,
@@ -3371,6 +3406,7 @@ pub fn run() {
             dashboard_connect,
             dashboard_poll,
             dashboard_disconnect,
+            dashboard_reconnect,
             dashboard_watch_containers,
             quit_app,
             get_general_settings,
@@ -3489,6 +3525,8 @@ pub fn run() {
                 bastion_providers_store: store::JsonStore::new(
                     vault_dir.join("bastion_providers.json"),
                 ),
+                bastion_session_cache: Arc::new(termifai_core::bastion::BastionSessionCache::new()),
+                bastion_launch_secrets: Arc::new(bastion::PendingLaunchSecrets::new()),
                 otp_broker: Arc::new(bastion::otp::OtpBroker::new()),
                 port_forward_store: store::JsonStore::new(vault_dir.join("port_forwards.json")),
                 snippets_store: store::JsonStore::new(vault_dir.join("snippets.json")),

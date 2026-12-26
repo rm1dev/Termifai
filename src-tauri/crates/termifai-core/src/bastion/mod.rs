@@ -1,6 +1,9 @@
 pub mod jumpserver;
+pub mod session_cache;
 pub mod stubs;
 pub mod sync;
+
+pub use session_cache::{BastionSessionCache, CachedJumpServerAuth};
 
 use crate::model::bastion::{BastionProviderKind, BastionProviderRecord, ProviderDescriptor};
 use crate::model::hosts::{Host, OsKind};
@@ -146,6 +149,8 @@ pub struct ProviderContext<'a> {
     pub record: &'a BastionProviderRecord,
     pub secrets: &'a DecryptedSecrets,
     pub challenge_handler: Option<&'a dyn InteractiveChallengeHandler>,
+    pub session_cache: Option<&'a BastionSessionCache>,
+    pub allow_direct_fallback: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +169,7 @@ pub struct SyncedHost {
     pub port: u16,
     pub os: OsKind,
     pub account_name: Option<String>,
+    pub account_alias: Option<String>,
     pub group_external_id: Option<String>,
     pub remote_target_hint: Option<String>,
     pub org_id: Option<String>,
@@ -273,6 +279,9 @@ pub trait BastionProvider: Send + Sync {
         host: &Host,
         protocol: ConnectionProtocol,
     ) -> Result<ResolvedConnection, BastionError>;
+    fn ensure_session(&self, _ctx: &ProviderContext<'_>) -> Result<(), BastionError> {
+        Ok(())
+    }
 }
 
 pub struct BastionProviderRegistry {
@@ -347,6 +356,10 @@ impl BastionProviderRegistry {
     ) -> Result<ResolvedConnection, BastionError> {
         self.get(ctx.record.kind())?
             .resolve_connection(ctx, host, protocol)
+    }
+
+    pub fn ensure_session(&self, ctx: &ProviderContext<'_>) -> Result<(), BastionError> {
+        self.get(ctx.record.kind())?.ensure_session(ctx)
     }
 }
 
@@ -479,6 +492,8 @@ mod tests {
             record: &record,
             secrets: &secrets,
             challenge_handler: None,
+            session_cache: None,
+            allow_direct_fallback: true,
         };
         let err = reg.sync_hosts(&ctx).unwrap_err();
         assert!(matches!(
@@ -500,6 +515,8 @@ mod tests {
             record: &record,
             secrets: &secrets,
             challenge_handler: None,
+            session_cache: None,
+            allow_direct_fallback: true,
         };
         let res = reg.test_connection(&ctx).unwrap();
         assert!(res.ok);

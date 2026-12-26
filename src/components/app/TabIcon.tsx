@@ -17,7 +17,8 @@ export function TabIcon({ tab, homaiOpen = false }: { tab: AppTab; homaiOpen?: b
       <LayoutGrid className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
     );
 
-  if (!homaiOpen) {
+  const showHomai = homaiOpen && tab.kind !== "vaults";
+  if (!showHomai) {
     return baseIcon;
   }
 
@@ -26,10 +27,11 @@ export function TabIcon({ tab, homaiOpen = false }: { tab: AppTab; homaiOpen?: b
       data-homai-open="true"
       title="Homai chat open"
       aria-label="Homai chat open"
-      className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--color-brand-yellow)]/15 px-1.5 py-0.5 ring-1 ring-inset ring-[var(--color-brand-yellow)]/35"
+      role="img"
+      className="relative inline-flex size-3.5 shrink-0"
     >
       {baseIcon}
-      <HomaiIcon className="h-3 w-3 shrink-0 text-[var(--color-brand-yellow)]" />
+      <HomaiIcon className="absolute -right-1.5 -top-1 size-2.5 text-[var(--color-brand-yellow)]" />
     </span>
   );
 }

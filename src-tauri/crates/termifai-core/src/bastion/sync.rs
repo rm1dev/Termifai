@@ -385,6 +385,7 @@ pub fn reconcile_synced_hosts(
                 external_asset_id: item.external_asset_id.clone(),
                 remote_target_hint: item.remote_target_hint.clone(),
                 account_name: item.account_name.clone(),
+                account_alias: item.account_alias.clone(),
                 org_id: item.org_id.clone(),
                 org_name: item.org_name.clone(),
                 protocols: item.protocols.clone(),
@@ -403,6 +404,7 @@ pub fn reconcile_synced_hosts(
                     prev.provider_kind != next_meta.provider_kind
                         || prev.remote_target_hint != next_meta.remote_target_hint
                         || prev.account_name != next_meta.account_name
+                        || prev.account_alias != next_meta.account_alias
                         || prev.org_id != next_meta.org_id
                         || prev.org_name != next_meta.org_name
                         || prev.protocols != next_meta.protocols
@@ -454,6 +456,7 @@ pub fn reconcile_synced_hosts(
                 external_asset_id: item.external_asset_id.clone(),
                 remote_target_hint: item.remote_target_hint.clone(),
                 account_name: item.account_name.clone(),
+                account_alias: item.account_alias.clone(),
                 org_id: item.org_id.clone(),
                 org_name: item.org_name.clone(),
                 protocols: item.protocols.clone(),
@@ -560,6 +563,7 @@ mod tests {
             port: 22,
             os: OsKind::Ubuntu,
             account_name: account.map(str::to_string),
+            account_alias: None,
             group_external_id: group_ext.map(str::to_string),
             remote_target_hint: Some(address.into()),
             org_id: None,
