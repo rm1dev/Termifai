@@ -103,6 +103,8 @@ interface Props {
   connectionTitle?: string;
   isBastion?: boolean;
   isActive?: boolean;
+  /** Whether the terminal pane is currently visible on screen (may be true for multiple split panes). Defaults to `isActive`. */
+  isVisible?: boolean;
   onClose?: () => void;
   onAskHomai?: (text: string) => void;
   focusRequest?: number;
@@ -249,7 +251,8 @@ function EnumDropdown({
   );
 }
 
-export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker, connectionLabel, connectionTitle, isBastion, isActive, onClose, onSessionCreated, onAskHomai, focusRequest, suppressAutoFocus, transparentBackground, owner }: Props) {
+export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker, connectionLabel, connectionTitle, isBastion, isActive, isVisible, onClose, onSessionCreated, onAskHomai, focusRequest, suppressAutoFocus, transparentBackground, owner }: Props) {
+  const effectiveVisible = isVisible ?? isActive;
   const ref = useRef<HTMLDivElement>(null);
   const [isConnecting, setIsConnecting] = useState(Boolean(readyMarker && !sessionId));
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatusPayload>(initialConnectionStatus);
@@ -356,6 +359,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   // every tab's XTerminal (including hidden ones) mounts this listener — so
   // handlers read isActive from a ref to ignore drops over background tabs.
   const isActiveRef = useRef(isActive);
+  const isVisibleRef = useRef(effectiveVisible);
   const suppressAutoFocusRef = useRef(suppressAutoFocus);
   suppressAutoFocusRef.current = suppressAutoFocus;
   const focusTerminalIfAllowed = useCallback(() => {
@@ -364,6 +368,9 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   useEffect(() => {
     isActiveRef.current = isActive;
   }, [isActive]);
+  useEffect(() => {
+    isVisibleRef.current = effectiveVisible;
+  }, [effectiveVisible]);
 
   const clearReconnectTimers = useCallback(() => {
     if (reconnectTimeoutRef.current) {
@@ -1082,10 +1089,24 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
     let cancelled = false;
     getCurrentWebview()
       .onDragDropEvent((event) => {
-        if (!isActiveRef.current || event.payload.type !== "drop") return;
-        const { paths } = event.payload;
+        if (!isVisibleRef.current || event.payload.type !== "drop") return;
+        const { paths, position } = event.payload;
         const sid = sessionRef.current;
         if (!sid || !paths.length) return;
+        // When multiple split terminals are visible simultaneously, route the
+        // drop only to the pane under the cursor. Tauri reports logical pixels
+        // on macOS/Linux and physical pixels on Windows.
+        const el = ref.current;
+        if (el && position) {
+          const isWindows = navigator.userAgent.includes("Windows");
+          const scale = isWindows ? window.devicePixelRatio || 1 : 1;
+          const x = position.x / scale;
+          const y = position.y / scale;
+          const rect = el.getBoundingClientRect();
+          if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return;
+        } else if (!isActiveRef.current) {
+          return;
+        }
         const text = paths.map(quotePathForShell).join(" ");
         noteInjectedInput(text);
         writeToSession(sid, text).catch(() => {});
@@ -1997,7 +2018,15 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
     if (findOpenRef.current) closeFind();
   }, [isActive, closeFind]);
 
-  // Re-fit and focus when this tab becomes active
+  // Re-fit when this terminal becomes visible (including non-focused split panes)
+  useEffect(() => {
+    if (!effectiveVisible || isConnecting) return;
+    fitWhenLaidOut(() => {
+      if (isActiveRef.current) requestAnimationFrame(focusTerminalIfAllowed);
+    });
+  }, [effectiveVisible, isConnecting, fitWhenLaidOut, focusTerminalIfAllowed]);
+
+  // Focus when focus moves to this pane within an already-visible split workspace
   useEffect(() => {
     if (!isActive || isConnecting) return;
     fitWhenLaidOut(() => requestAnimationFrame(focusTerminalIfAllowed));

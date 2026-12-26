@@ -1018,8 +1018,8 @@ export function HostDashboardView({
     // `display:table` div whose width tracks content max-content. Combined with the fixed
     // pixel width recharts leaves on its rendered SVG, that deadlocks window shrinking
     // (everything grows fine, nothing ever shrinks until a remount re-measures).
-    <div className="h-full min-h-0 w-full min-w-0 flex-1 overflow-y-auto">
-      <div className="mx-auto w-full max-w-[1400px] space-y-4 p-4 sm:space-y-5 sm:p-6">
+    <div className="@container h-full min-h-0 w-full min-w-0 flex-1 overflow-y-auto">
+      <div className="mx-auto w-full max-w-[1400px] space-y-4 p-4 @[600px]:space-y-5 @[600px]:p-6">
         {/* ─── HERO IDENTITY BAR ───────────────────────────────────── */}
         <header className="relative overflow-hidden rounded-2xl border border-border bg-[var(--color-surface)] p-4 sm:p-5">
           <div
@@ -1096,8 +1096,8 @@ export function HostDashboardView({
 
             {/* Grows to a full evenly-spread row when it wraps under the title on
                 narrow screens; compact pill on desktop. */}
-            <div className="flex flex-1 items-center gap-3 lg:flex-none">
-              <div className="flex flex-1 items-center justify-around gap-3 rounded-xl border border-border bg-background/60 px-4 py-2.5 sm:gap-5 lg:flex-none lg:justify-start">
+            <div className="flex flex-1 items-center gap-3 @[720px]:flex-none">
+              <div className="flex flex-1 items-center justify-around gap-3 rounded-xl border border-border bg-background/60 px-4 py-2.5 @[500px]:gap-5 @[720px]:flex-none @[720px]:justify-start">
                 <MiniGauge value={sys?.cpuPct ?? 0} label="CPU" color="var(--color-brand-cyan)" />
                 <span className="h-9 w-px bg-border" />
                 <MiniGauge value={memUsedPct} label="RAM" color="oklch(0.7 0.28 320)" />
@@ -1145,10 +1145,9 @@ export function HostDashboardView({
         />
 
         {/* ─── CPU LOAD CHART + PROCESSES ─────────────────────────── */}
-        {/* Window minimum is 900px, so this pair is always side by side */}
-        <div className="grid grid-cols-12 gap-5">
+        <div className="grid grid-cols-1 gap-4 @[760px]:grid-cols-12 @[760px]:gap-5">
           {/* min-w-0: let the grid item shrink below the chart SVG's last rendered width */}
-          <section className="col-span-7 flex min-w-0 flex-col rounded-2xl border border-border bg-[var(--color-surface)] p-5">
+          <section className="flex min-w-0 flex-col rounded-2xl border border-border bg-[var(--color-surface)] p-4 @[600px]:p-5 @[760px]:col-span-7">
             <SectionLabel
               color="var(--color-brand-yellow)"
               icon={Activity}
@@ -1173,8 +1172,8 @@ export function HostDashboardView({
                 </div>
               }
             />
-            {/* Row height is driven by the fixed-height processes table beside it */}
-            <div className="min-h-0 w-full flex-1">
+            {/* Explicit min height when stacked in single column inside narrow split panes */}
+            <div className="min-h-[200px] w-full flex-1">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={loadHistory} margin={{ top: 6, right: 8, left: 0, bottom: 0 }}>
                   <defs>
@@ -1220,7 +1219,7 @@ export function HostDashboardView({
             </div>
           </section>
 
-          <section className="col-span-5 min-w-0 overflow-hidden rounded-2xl border border-border bg-[var(--color-surface)]">
+          <section className="min-w-0 overflow-hidden rounded-2xl border border-border bg-[var(--color-surface)] @[760px]:col-span-5">
             <div className="px-4 pt-4 pb-2">
               <SectionLabel
                 color="var(--color-brand-red)"
@@ -1311,9 +1310,9 @@ export function HostDashboardView({
         </div>
 
         {/* ─── MEMORY · NETWORK · STORAGE BENTO ───────────────────── */}
-        <div className="grid grid-cols-2 gap-5 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 @[560px]:grid-cols-2 @[560px]:gap-5 @[900px]:grid-cols-3">
           {/* Memory */}
-          <section className="rounded-2xl border border-border bg-[var(--color-surface)] p-5">
+          <section className="rounded-2xl border border-border bg-[var(--color-surface)] p-4 @[600px]:p-5">
             <SectionLabel color="oklch(0.7 0.28 320)" icon={Activity} title="Memory" />
             <div className="flex items-center gap-5">
               <div className="relative h-[120px] w-[120px] shrink-0">
@@ -1402,8 +1401,8 @@ export function HostDashboardView({
             </div>
           </section>
 
-          {/* Storage — spans the full second row in the 2-col layout below lg */}
-          <section className="col-span-2 rounded-2xl border border-border bg-[var(--color-surface)] p-4 lg:col-span-1">
+          {/* Storage — spans the full second row in the 2-col layout below 900px */}
+          <section className="rounded-2xl border border-border bg-[var(--color-surface)] p-4 @[560px]:col-span-2 @[900px]:col-span-1">
             <SectionLabel
               color="var(--color-brand-green)"
               icon={HardDrive}
@@ -1501,7 +1500,7 @@ export function HostDashboardView({
             />
             {pollContainers === null ? (
               containerSummary && containerSummary.running + containerSummary.stopped > 0 ? (
-                <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+                <div className="grid grid-cols-1 gap-3 @[500px]:grid-cols-2 @[1060px]:grid-cols-4">
                   {Array.from({ length: containerSummary.running + containerSummary.stopped }).map((_, i) => (
                     <ContainerPlaceholderCard key={i} index={i} idPrefix={svgUid} />
                   ))}
@@ -1512,7 +1511,7 @@ export function HostDashboardView({
             ) : pollContainers.length === 0 ? (
               <div className="py-8 text-center text-sm text-muted-foreground">No containers found.</div>
             ) : (
-              <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+              <div className="grid grid-cols-1 gap-3 @[500px]:grid-cols-2 @[1060px]:grid-cols-4">
                 {pollContainers.map((c) => {
                   const isUp = c.state === "running";
                   const memPct = c.memLimitBytes > 0 ? (c.memUsedBytes / c.memLimitBytes) * 100 : 0;
