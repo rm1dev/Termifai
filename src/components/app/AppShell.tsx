@@ -53,6 +53,7 @@ import {
   Download,
   Loader2,
   CheckCircle2,
+  Folder,
 } from "lucide-react";
 import {
   DropdownMenu,
@@ -65,10 +66,12 @@ import type { AppTab, Host, HostGroup, SidebarKey, TabKind } from "./types";
 import {
   canDuplicateTab,
   canOpenTabDashboard,
+  canOpenTabSftp,
   getTabHostId,
   resolveDuplicateTabAction,
   resolveTabDashboardAction,
   resolveTabSettingsAction,
+  resolveTabSftpAction,
 } from "./tab-actions";
 import {
   SPLIT_DIVIDER_SIZE,
@@ -751,6 +754,26 @@ export function AppShell({
         } catch (err) {
           toast.error("Failed to duplicate tab", { description: String(err) });
         }
+    }
+  };
+
+  const openSftpForTab = async (tabId: string) => {
+    const tab = tabsRef.current.find((t) => t.id === tabId);
+    if (!tab) return;
+
+    const action = resolveTabSftpAction(tab);
+    if (action.kind !== "host-sftp") return;
+
+    try {
+      const { hosts } = await listHosts();
+      const host = hosts.find((h) => h.id === action.hostId);
+      if (!host) {
+        toast.error("Host not found", { description: "This host is no longer in your vault." });
+        return;
+      }
+      openSftpSession(host);
+    } catch (err) {
+      toast.error("Failed to open SFTP", { description: String(err) });
     }
   };
 
@@ -1599,6 +1622,7 @@ export function AppShell({
         onDuplicate={(tabId) => void duplicateTab(tabId)}
         onSplitRight={(tabId) => void splitPane(tabId, "right")}
         onSplitDown={(tabId) => void splitPane(tabId, "bottom")}
+        onOpenSftp={(tabId) => void openSftpForTab(tabId)}
         onOpenDashboard={(tabId) => void openDashboardForTab(tabId)}
         onOpenSettings={(tabId) => void openSettingsForTab(tabId)}
         shortcuts={shortcuts}
@@ -1897,6 +1921,7 @@ function TitleBar({
   onDuplicate,
   onSplitRight,
   onSplitDown,
+  onOpenSftp,
   onOpenDashboard,
   onOpenSettings,
   onRenameWorkspace,
@@ -1932,6 +1957,7 @@ function TitleBar({
   onDuplicate: (tabId: string) => void;
   onSplitRight: (tabId: string) => void;
   onSplitDown: (tabId: string) => void;
+  onOpenSftp: (tabId: string) => void;
   onOpenDashboard: (tabId: string) => void;
   onOpenSettings: (tabId: string) => void;
   onRenameWorkspace: (workspaceId: string, title: string) => void;
@@ -2267,6 +2293,7 @@ function TitleBar({
                   onDuplicate={() => onDuplicate(focusTab.id)}
                   onSplitRight={() => onSplitRight(focusTab.id)}
                   onSplitDown={() => onSplitDown(focusTab.id)}
+                  onOpenSftp={() => onOpenSftp(focusTab.id)}
                   onOpenDashboard={() => onOpenDashboard(focusTab.id)}
                   onOpenSettings={() => onOpenSettings(focusTab.id)}
                   onClose={() => onCloseWorkspace(ws.id)}
@@ -2313,6 +2340,7 @@ function TitleBar({
                         onDuplicate={() => onDuplicate(focusTab.id)}
                         onSplitRight={() => onSplitRight(focusTab.id)}
                         onSplitDown={() => onSplitDown(focusTab.id)}
+                        onOpenSftp={() => onOpenSftp(focusTab.id)}
                         onOpenDashboard={() => onOpenDashboard(focusTab.id)}
                         onOpenSettings={() => onOpenSettings(focusTab.id)}
                         onClose={() => onCloseWorkspace(ws.id)}
@@ -2678,6 +2706,7 @@ interface BaseTabChipProps {
   onDuplicate: () => void;
   onSplitRight: () => void;
   onSplitDown: () => void;
+  onOpenSftp: () => void;
   onOpenDashboard: () => void;
   onOpenSettings: () => void;
   onClose: () => void;
@@ -2704,6 +2733,7 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
     onDuplicate,
     onSplitRight,
     onSplitDown,
+    onOpenSftp,
     onOpenDashboard,
     onOpenSettings,
     onClose,
@@ -2876,6 +2906,15 @@ const BaseTabChip = forwardRef<HTMLDivElement, BaseTabChipProps>(function BaseTa
             )}
           </ContextMenu.Item>
           <ContextMenu.Separator className="my-1 h-px bg-border" />
+          {canOpenTabSftp(tab) && (
+            <ContextMenu.Item
+              className={tabMenuItemCls}
+              onSelect={onOpenSftp}
+            >
+              <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <span className="flex-1">SFTP</span>
+            </ContextMenu.Item>
+          )}
           <ContextMenu.Item
             className={tabMenuItemCls}
             disabled={!canOpenTabDashboard(tab)}
@@ -3066,7 +3105,7 @@ function Sidebar({
           </div>
         )}
       <div className="px-3 pt-3 text-[10px] tracking-wider text-muted-foreground text-center truncate">
-        {isCurrentlyCollapsed ? "v1.2.1" : "v1.2.1 · Termifai"}
+        {isCurrentlyCollapsed ? "v1.3.5" : "v1.3.5 · Termifai"}
       </div>
     </aside>
   );

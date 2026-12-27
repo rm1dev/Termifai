@@ -3,10 +3,12 @@ import type { AppTab } from "../src/components/app/types";
 import {
   canDuplicateTab,
   canOpenTabDashboard,
+  canOpenTabSftp,
   getTabHostId,
   resolveDuplicateTabAction,
   resolveTabDashboardAction,
   resolveTabSettingsAction,
+  resolveTabSftpAction,
 } from "../src/components/app/tab-actions";
 import {
   defaultShortcuts,
@@ -161,6 +163,35 @@ describe("tab context menu action resolvers", () => {
 
     expect(canDuplicateTab(pinnedHostsTab)).toBe(false);
     expect(resolveDuplicateTabAction(pinnedHostsTab)).toEqual({ kind: "none" });
+  });
+
+  test("resolveTabSftpAction opens SFTP for host-associated non-SFTP tabs only", () => {
+    expect(canOpenTabSftp(sshTab)).toBe(true);
+    expect(resolveTabSftpAction(sshTab)).toEqual({ kind: "host-sftp", hostId: "h-prod" });
+
+    expect(canOpenTabSftp(pamSshTab)).toBe(true);
+    expect(resolveTabSftpAction(pamSshTab)).toEqual({ kind: "host-sftp", hostId: "h-pam" });
+
+    expect(canOpenTabSftp(hostDashboardTab)).toBe(true);
+    expect(resolveTabSftpAction(hostDashboardTab)).toEqual({
+      kind: "host-sftp",
+      hostId: "h-prod",
+    });
+
+    expect(canOpenTabSftp(hostSftpTab)).toBe(false);
+    expect(resolveTabSftpAction(hostSftpTab)).toEqual({ kind: "none" });
+
+    expect(canOpenTabSftp(genericSftpTab)).toBe(false);
+    expect(resolveTabSftpAction(genericSftpTab)).toEqual({ kind: "none" });
+
+    expect(canOpenTabSftp(localTab)).toBe(false);
+    expect(resolveTabSftpAction(localTab)).toEqual({ kind: "none" });
+
+    expect(canOpenTabSftp(localFolderTab)).toBe(false);
+    expect(resolveTabSftpAction(localFolderTab)).toEqual({ kind: "none" });
+
+    expect(canOpenTabSftp(pinnedHostsTab)).toBe(false);
+    expect(resolveTabSftpAction(pinnedHostsTab)).toEqual({ kind: "none" });
   });
 
   test("resolveTabDashboardAction opens host dashboard or overview dashboard appropriately", () => {

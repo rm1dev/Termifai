@@ -6,6 +6,10 @@ export type DuplicateTabAction =
   | { kind: "sftp"; hostId?: string }
   | { kind: "none" };
 
+export type TabSftpAction =
+  | { kind: "host-sftp"; hostId: string }
+  | { kind: "none" };
+
 export type TabDashboardAction =
   | { kind: "host-dashboard"; hostId: string }
   | { kind: "overview-dashboard" }
@@ -31,6 +35,13 @@ export function canDuplicateTab(tab: AppTab): boolean {
 }
 
 /**
+ * Returns whether opening an SFTP tab from the given tab is meaningful.
+ */
+export function canOpenTabSftp(tab: AppTab): boolean {
+  return tab.kind !== "sftp" && Boolean(getTabHostId(tab));
+}
+
+/**
  * Returns whether opening a dashboard from the given tab is meaningful.
  */
 export function canOpenTabDashboard(tab: AppTab): boolean {
@@ -48,6 +59,16 @@ export function resolveDuplicateTabAction(tab: AppTab): DuplicateTabAction {
   if (tab.kind === "sftp") {
     return { kind: "sftp", hostId: tab.sftpHostId };
   }
+  return { kind: "none" };
+}
+
+/**
+ * Maps a host-associated non-SFTP tab to an SFTP open action for that host.
+ */
+export function resolveTabSftpAction(tab: AppTab): TabSftpAction {
+  if (tab.kind === "sftp") return { kind: "none" };
+  const hostId = getTabHostId(tab);
+  if (hostId) return { kind: "host-sftp", hostId };
   return { kind: "none" };
 }
 
