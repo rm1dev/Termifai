@@ -55,4 +55,4 @@ export PATH="$SHIM_DIR:$PATH"
 
 bash "$ROOT/scripts/build-termifaid.sh" "$TARGET"
 cd "$ROOT"
-exec tauri build --runner cargo-xwin --target "$TARGET" --bundles nsis
+exec bash "$ROOT/scripts/tauri-build.sh" --runner cargo-xwin --target "$TARGET" --bundles nsis

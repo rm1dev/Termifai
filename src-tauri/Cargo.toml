@@ -33,6 +33,9 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-clipboard-manager = "2"
+tauri-plugin-updater = "2"
+semver = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 auto-launch = "0.5"
 portable-pty = "0.8"
 uuid = { version = "1", features = ["v4"] }

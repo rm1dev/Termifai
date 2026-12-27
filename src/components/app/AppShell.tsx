@@ -50,6 +50,9 @@ import {
   Columns2,
   Rows2,
   LayoutGrid,
+  Download,
+  Loader2,
+  CheckCircle2,
 } from "lucide-react";
 import {
   DropdownMenu,
@@ -133,6 +136,21 @@ import { SshKeysView } from "@/features/ssh-keys/SshKeysView";
 import { HostModal, HostsView } from "@/features/hosts/HostsView";
 import { ProvidersView } from "@/features/providers/ProvidersView";
 import { OtpChallengeModal } from "./OtpChallengeModal";
+import { UpdateDialog } from "./UpdateDialog";
+import {
+  onUpdaterOpenDialog,
+  onUpdaterStatus,
+  updaterCheck,
+  updaterDownload,
+  updaterGetSettings,
+  updaterGetStatus,
+  updaterInstallAndRestart,
+  updaterOpenReleasePage,
+  updaterSkipVersion,
+  type UpdaterSettings,
+  type UpdaterStatusSnapshot,
+} from "@/lib/api/updater";
+import { shouldNotifyUpdate } from "@/lib/updater-utils";
 import { SftpView } from "@/features/sftp/SftpView";
 import { DashboardView, HostDashboardTabView } from "@/features/dashboard/DashboardView";
 import { openOrFocusDashboardTab } from "@/features/dashboard/dashboard-utils";
@@ -282,6 +300,162 @@ export function AppShell({
     groups: HostGroup[];
     existingTags: string[];
   } | null>(null);
+  const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatusSnapshot | null>(null);
+  const [updaterSettings, setUpdaterSettings] = useState<UpdaterSettings>({
+    autoCheck: true,
+    autoDownload: true,
+    skippedVersion: null,
+  });
+  const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+  const updateDialogOpenRef = useRef(false);
+  const updaterSettingsRef = useRef(updaterSettings);
+  const notifiedUpdateKeyRef = useRef<string | null>(null);
+  const upToDateToastShownRef = useRef<string | null>(null);
+  useEffect(() => {
+    updateDialogOpenRef.current = updateDialogOpen;
+    updaterSettingsRef.current = updaterSettings;
+  }, [updateDialogOpen, updaterSettings]);
+
+  const handleOpenUpdateDialog = useCallback(() => {
+    setUpdateDialogOpen(true);
+  }, []);
+
+  const handleCheckForUpdates = useCallback((interactive = true) => {
+    void updaterCheck(interactive)
+      .then((snapshot) => setUpdaterStatus(snapshot))
+      .catch((err) => {
+        console.error("updater_check failed:", err);
+      });
+  }, []);
+
+  const handleDownloadUpdate = useCallback(() => {
+    void updaterDownload().catch((err) => {
+      toast.error("Failed to download update", { description: String(err) });
+    });
+  }, []);
+
+  const handleInstallAndRestart = useCallback(() => {
+    void updaterInstallAndRestart().catch((err) => {
+      toast.error("Failed to install update", { description: String(err) });
+    });
+  }, []);
+
+  const handleSkipVersion = useCallback((version: string) => {
+    void updaterSkipVersion(version)
+      .then((next) => {
+        setUpdaterSettings(next);
+        toast.info(`Skipped Termifai v${next.skippedVersion ?? version}`);
+      })
+      .catch((err) => {
+        toast.error("Failed to skip version", { description: String(err) });
+      });
+  }, []);
+
+  const handleOpenReleasePage = useCallback((url?: string | null) => {
+    void updaterOpenReleasePage(url).catch((err) => {
+      toast.error("Failed to open release page", { description: String(err) });
+    });
+  }, []);
+
+  useEffect(() => {
+    if (variant !== "main") return;
+    const isPrimaryMainWindow = getCurrentWindow().label === "main";
+    let disposed = false;
+    let stopStatus: (() => void) | undefined;
+    let stopOpenDialog: (() => void) | undefined;
+
+    const processStatus = (next: UpdaterStatusSnapshot) => {
+      if (disposed) return;
+      setUpdaterStatus(next);
+
+      if (!isPrimaryMainWindow) return;
+
+      if (next.phase === "upToDate" && next.interactive && !updateDialogOpenRef.current) {
+        const key = `${next.currentVersion}:${next.lastCheckedAt ?? ""}`;
+        if (upToDateToastShownRef.current !== key) {
+          upToDateToastShownRef.current = key;
+          toast.success(`Termifai v${next.currentVersion} is up to date`);
+        }
+        return;
+      }
+
+      const decision = shouldNotifyUpdate(
+        next,
+        updaterSettingsRef.current.autoDownload,
+        notifiedUpdateKeyRef.current,
+      );
+      if (decision.key !== null) {
+        notifiedUpdateKeyRef.current = decision.key;
+      }
+      if (!decision.notify || !next.update || updateDialogOpenRef.current) return;
+
+      if (decision.kind === "ready") {
+        toast.success(`Termifai v${next.update.version} is ready`, {
+          description: "Verified and ready to install.",
+          duration: 12000,
+          action: {
+            label: "Review & Restart",
+            onClick: () => setUpdateDialogOpen(true),
+          },
+        });
+      } else if (decision.kind === "available") {
+        toast.info(`Termifai v${next.update.version} is available`, {
+          description: next.update.canAutoUpdate
+            ? "A new version is ready to download."
+            : "Download the latest release from GitHub.",
+          duration: 12000,
+          action: {
+            label: "View Update",
+            onClick: () => setUpdateDialogOpen(true),
+          },
+        });
+      }
+    };
+
+    void updaterGetSettings()
+      .then((settings) => {
+        if (!disposed) {
+          updaterSettingsRef.current = settings;
+          setUpdaterSettings(settings);
+        }
+      })
+      .catch(() => {});
+
+    void updaterGetStatus()
+      .then((status) => {
+        processStatus(status);
+      })
+      .catch(() => {});
+
+    void onUpdaterStatus(processStatus).then((fn) => {
+      if (disposed) fn();
+      else stopStatus = fn;
+    });
+
+    if (isPrimaryMainWindow) {
+      void onUpdaterOpenDialog(() => {
+        if (!disposed) setUpdateDialogOpen(true);
+      }).then((fn) => {
+        if (disposed) fn();
+        else stopOpenDialog = fn;
+      });
+    }
+
+    return () => {
+      disposed = true;
+      stopStatus?.();
+      stopOpenDialog?.();
+    };
+  }, [variant]);
+
+  const hasVisibleUpdate = Boolean(
+    updaterStatus &&
+      updaterStatus.update &&
+      !updaterStatus.skipped &&
+      (updaterStatus.phase === "available" ||
+        updaterStatus.phase === "downloading" ||
+        updaterStatus.phase === "ready"),
+  );
   const [shortcuts, setShortcuts] = useState<ShortcutMap>(() => loadShortcuts());
   const shortcutsRef = useRef<ShortcutMap>(shortcuts);
   const newTabRef = useRef<(kind: TabKind) => void>(null!);
@@ -1439,6 +1613,11 @@ export function AppShell({
         onRequestClose={onRequestClose}
         quickTerminalEdge={quickTerminalEdge}
         transparentBg={variant === "quick-terminal" || (variant === "main" && mainWindowOpacity < 1.0)}
+        hasVisibleUpdate={hasVisibleUpdate}
+        onCheckUpdates={() => {
+          handleOpenUpdateDialog();
+          handleCheckForUpdates(true);
+        }}
       />
 
 
@@ -1560,6 +1739,8 @@ export function AppShell({
                             active={activeSidebar}
                             onChange={setActiveSidebar}
                             variant={variant}
+                            updaterStatus={updaterStatus}
+                            onOpenUpdateDialog={handleOpenUpdateDialog}
                           />
                           <main className="flex min-w-0 flex-1 flex-col">
                             {activeSidebar === "dashboard" && (
@@ -1678,6 +1859,18 @@ export function AppShell({
       )}
 
       <OtpChallengeModal />
+      {variant === "main" && (
+        <UpdateDialog
+          open={updateDialogOpen}
+          status={updaterStatus}
+          onClose={() => setUpdateDialogOpen(false)}
+          onCheckAgain={() => handleCheckForUpdates(true)}
+          onInstallAndRestart={handleInstallAndRestart}
+          onDownload={handleDownloadUpdate}
+          onSkipVersion={handleSkipVersion}
+          onOpenReleasePage={handleOpenReleasePage}
+        />
+      )}
     </div>
   );
 }
@@ -1717,6 +1910,8 @@ function TitleBar({
   onRequestClose,
   quickTerminalEdge,
   transparentBg,
+  hasVisibleUpdate,
+  onCheckUpdates,
 }: {
   barRef: React.RefObject<HTMLDivElement | null>;
   onToggleAi: () => void;
@@ -1764,6 +1959,8 @@ function TitleBar({
   onRequestClose?: () => void;
   quickTerminalEdge?: QuickTerminalEdge;
   transparentBg?: boolean;
+  hasVisibleUpdate?: boolean;
+  onCheckUpdates?: () => void;
 }) {
   const isQuickTerminal = variant === "quick-terminal";
   const win = getCurrentWindow();
@@ -2186,7 +2383,11 @@ function TitleBar({
       ) : (
         platform !== "macos" && (
           <>
-            <AppHamburgerMenu onNew={onNew} />
+            <AppHamburgerMenu
+              onNew={onNew}
+              hasVisibleUpdate={hasVisibleUpdate}
+              onCheckUpdates={onCheckUpdates}
+            />
             <WindowControls />
           </>
         )
@@ -2330,7 +2531,15 @@ function TabListMenu({
   );
 }
 
-function AppHamburgerMenu({ onNew }: { onNew: (kind: TabKind) => void }) {
+function AppHamburgerMenu({
+  onNew,
+  hasVisibleUpdate,
+  onCheckUpdates,
+}: {
+  onNew: (kind: TabKind) => void;
+  hasVisibleUpdate?: boolean;
+  onCheckUpdates?: () => void;
+}) {
   const win = getCurrentWindow();
   const [isFullscreen, setIsFullscreen] = useState(false);
 
@@ -2370,6 +2579,17 @@ function AppHamburgerMenu({ onNew }: { onNew: (kind: TabKind) => void }) {
           Settings
           <span className="ml-auto text-xs text-muted-foreground">Ctrl+,</span>
         </DropdownMenuItem>
+        {onCheckUpdates && (
+          <DropdownMenuItem onSelect={() => onCheckUpdates()}>
+            Check for Updates
+            {hasVisibleUpdate && (
+              <span
+                className="ml-auto h-2 w-2 rounded-full bg-[var(--color-brand-green)]"
+                aria-label="Update available"
+              />
+            )}
+          </DropdownMenuItem>
+        )}
         <DropdownMenuSeparator />
         <DropdownMenuItem onSelect={() => void vaultLock()}>
           Lock Vault
@@ -2745,10 +2965,14 @@ function Sidebar({
   active,
   onChange,
   variant,
+  updaterStatus,
+  onOpenUpdateDialog,
 }: {
   active: SidebarKey;
   onChange: (k: SidebarKey) => void;
   variant?: "main" | "quick-terminal";
+  updaterStatus?: UpdaterStatusSnapshot | null;
+  onOpenUpdateDialog?: () => void;
 }) {
   const isQuickTerminal = variant === "quick-terminal";
   const [collapsed, setCollapsed] = useState(() => {
@@ -2800,6 +3024,47 @@ function Sidebar({
           );
         })}
       </nav>
+      {!isQuickTerminal &&
+        updaterStatus?.update &&
+        !updaterStatus.skipped &&
+        (updaterStatus.phase === "ready" ||
+          updaterStatus.phase === "downloading" ||
+          updaterStatus.phase === "available") && (
+          <div className="px-2 pb-1">
+            <button
+              type="button"
+              onClick={onOpenUpdateDialog}
+              title={
+                updaterStatus.phase === "ready"
+                  ? `Update ready: v${updaterStatus.update.version}`
+                  : updaterStatus.phase === "downloading"
+                    ? `Downloading v${updaterStatus.update.version}`
+                    : `Update available: v${updaterStatus.update.version}`
+              }
+              className={[
+                "flex w-full items-center justify-center rounded-md border border-[var(--color-brand-green)]/35 bg-[var(--color-brand-green)]/10 text-[11px] font-medium text-[var(--color-brand-green)] transition-colors hover:bg-[var(--color-brand-green)]/20",
+                isCurrentlyCollapsed ? "mx-auto h-8 w-8 px-0" : "gap-1.5 px-2 py-1.5",
+              ].join(" ")}
+            >
+              {updaterStatus.phase === "downloading" ? (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+              ) : updaterStatus.phase === "ready" ? (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <Download className="h-3.5 w-3.5 shrink-0" />
+              )}
+              {!isCurrentlyCollapsed && (
+                <span className="truncate">
+                  {updaterStatus.phase === "ready"
+                    ? `Restart · v${updaterStatus.update.version}`
+                    : updaterStatus.phase === "downloading"
+                      ? `Downloading v${updaterStatus.update.version}`
+                      : `Update v${updaterStatus.update.version}`}
+                </span>
+              )}
+            </button>
+          </div>
+        )}
       <div className="px-3 pt-3 text-[10px] tracking-wider text-muted-foreground text-center truncate">
         {isCurrentlyCollapsed ? "v1.2.1" : "v1.2.1 · Termifai"}
       </div>

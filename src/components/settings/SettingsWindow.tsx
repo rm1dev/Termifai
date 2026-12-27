@@ -1,5 +1,21 @@
 import { HomaiHistorySettings } from "@/features/homai/HomaiHistorySettings";
-import { Sparkles, Palette, Keyboard, Minus, Plus, Check, Shield, RefreshCw, PanelTop, Settings } from "lucide-react";
+import {
+  Sparkles,
+  Palette,
+  Keyboard,
+  Minus,
+  Plus,
+  Check,
+  Shield,
+  RefreshCw,
+  PanelTop,
+  Settings,
+  Download,
+  Loader2,
+  CheckCircle2,
+  AlertCircle,
+  ExternalLink,
+} from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask as askDialog, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState } from "react";
@@ -109,12 +125,26 @@ import {
   type QuickTerminalEdge,
 } from "@/lib/api/quick-terminal";
 import { Slider } from "@/components/ui/slider";
+import { Progress } from "@/components/ui/progress";
 import {
   getGeneralSettings,
   setGeneralSettings,
   isAutostartEnabled,
   setAutostartEnabled as setAutostartEnabledApi,
 } from "@/lib/api/terminal";
+import {
+  onUpdaterStatus,
+  updaterCheck,
+  updaterGetSettings,
+  updaterGetStatus,
+  updaterInstallAndRestart,
+  updaterOpenReleasePage,
+  updaterSetSettings,
+  updaterSkipVersion,
+  type UpdaterSettings,
+  type UpdaterStatusSnapshot,
+} from "@/lib/api/updater";
+import { computeDownloadPercent, formatBytes } from "@/lib/updater-utils";
 
 export function SettingsWindow() {
   const [settingsTab, setSettingsTab] = useState(() => localStorage.getItem("termifai:settings-target-tab") === "ai" ? "ai" : "general");
@@ -176,6 +206,17 @@ export function SettingsWindow() {
   const [runInBackground, setRunInBackground] = useState(true);
   const [autostartEnabled, setAutostartEnabled] = useState(true);
   const [openInContextMenu, setOpenInContextMenu] = useState(false);
+  const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatusSnapshot | null>(null);
+  const [updaterSettings, setUpdaterSettings] = useState<UpdaterSettings>({
+    autoCheck: true,
+    autoDownload: true,
+    skippedVersion: null,
+  });
+
+  const refreshUpdater = () => {
+    void updaterGetStatus().then(setUpdaterStatus).catch(() => {});
+    void updaterGetSettings().then(setUpdaterSettings).catch(() => {});
+  };
 
   useEffect(() => {
     void getGeneralSettings().then((s) => {
@@ -183,7 +224,47 @@ export function SettingsWindow() {
       setOpenInContextMenu(!!s.openInContextMenu);
     });
     void isAutostartEnabled().then((enabled) => setAutostartEnabled(enabled));
+    refreshUpdater();
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    void onUpdaterStatus((status) => {
+      if (!disposed) setUpdaterStatus(status);
+    }).then((fn) => {
+      if (disposed) fn();
+      else stop = fn;
+    });
+    return () => {
+      disposed = true;
+      stop?.();
+    };
   }, []);
+
+  const handleUpdaterSettingsChange = (patch: Partial<UpdaterSettings>) => {
+    const next = { ...updaterSettings, ...patch };
+    setUpdaterSettings(next);
+    void updaterSetSettings(next)
+      .then((saved) => setUpdaterSettings(saved))
+      .catch((err) => toast.error(String(err)));
+  };
+
+  const handleCheckUpdates = () => {
+    void updaterCheck(true)
+      .then((status) => setUpdaterStatus(status))
+      .catch((err) => toast.error(String(err)));
+  };
+
+  const handleInstallUpdate = () => {
+    void updaterInstallAndRestart().catch((err) => toast.error(String(err)));
+  };
+
+  const handleClearSkippedVersion = () => {
+    void updaterSkipVersion(null)
+      .then((saved) => {
+        setUpdaterSettings(saved);
+        toast.success("Skipped version cleared");
+      })
+      .catch((err) => toast.error(String(err)));
+  };
 
   const handleRunInBackgroundChange = (checked: boolean) => {
     setRunInBackground(checked);
@@ -246,6 +327,7 @@ export function SettingsWindow() {
       if (focused) {
         refreshSyncStatus();
         refreshSyncableHosts();
+        refreshUpdater();
       }
     });
     return () => {
@@ -845,7 +927,7 @@ export function SettingsWindow() {
           </TabsList>
 
           <TabsContent value="ai" className="mt-4 space-y-6 pb-10"><HomaiProviderSettings /><HomaiPrivacySettings /><HomaiHistorySettings /><HomaiSkillsSettings /><HomaiMemorySettings /></TabsContent>
-          <TabsContent value="general" className="mt-4 space-y-4">
+          <TabsContent value="general" className="mt-4 space-y-4 pb-10">
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-base">
@@ -906,6 +988,200 @@ export function SettingsWindow() {
                     />
                   </div>
                 )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <Download className="h-4 w-4 text-[var(--color-brand-cyan)]" />
+                  Software Updates
+                </CardTitle>
+                <CardDescription>
+                  Manage automatic update checks and signed downloads from GitHub Releases.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border px-4 py-3">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-medium text-foreground">
+                        Version {updaterStatus ? `v${updaterStatus.currentVersion}` : "…"}
+                      </span>
+                      {updaterStatus?.phase === "checking" && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--color-surface-2)] px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          Checking…
+                        </span>
+                      )}
+                      {updaterStatus?.phase === "upToDate" && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--color-brand-green)]/15 px-2 py-0.5 text-[11px] font-medium text-[var(--color-brand-green)]">
+                          <CheckCircle2 className="h-3 w-3" />
+                          Up to date
+                        </span>
+                      )}
+                      {updaterStatus?.phase === "available" && updaterStatus.update && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--color-brand-cyan)]/15 px-2 py-0.5 text-[11px] font-medium text-[var(--color-brand-cyan)]">
+                          v{updaterStatus.update.version} available
+                        </span>
+                      )}
+                      {updaterStatus?.phase === "downloading" && updaterStatus.update && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--color-brand-cyan)]/15 px-2 py-0.5 text-[11px] font-medium text-[var(--color-brand-cyan)]">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          Downloading v{updaterStatus.update.version}…
+                        </span>
+                      )}
+                      {updaterStatus?.phase === "ready" && updaterStatus.update && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--color-brand-green)]/15 px-2 py-0.5 text-[11px] font-medium text-[var(--color-brand-green)]">
+                          <CheckCircle2 className="h-3 w-3" />
+                          Ready to restart (v{updaterStatus.update.version})
+                        </span>
+                      )}
+                      {updaterStatus?.phase === "installing" && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--color-brand-cyan)]/15 px-2 py-0.5 text-[11px] font-medium text-[var(--color-brand-cyan)]">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          Installing…
+                        </span>
+                      )}
+                      {updaterStatus?.phase === "error" && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-destructive/15 px-2 py-0.5 text-[11px] font-medium text-destructive">
+                          <AlertCircle className="h-3 w-3" />
+                          Error
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      {updaterStatus?.lastCheckedAt
+                        ? `Last checked: ${new Date(updaterStatus.lastCheckedAt).toLocaleString()}`
+                        : "Not checked yet this session."}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={
+                        updaterStatus?.phase === "checking" ||
+                        updaterStatus?.phase === "downloading" ||
+                        updaterStatus?.phase === "installing"
+                      }
+                      onClick={handleCheckUpdates}
+                      className="gap-1.5"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${updaterStatus?.phase === "checking" ? "animate-spin" : ""}`}
+                      />
+                      Check for Updates
+                    </Button>
+
+                    {updaterStatus?.phase === "ready" && (
+                      <Button size="sm" onClick={handleInstallUpdate} className="gap-1.5">
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        Restart to Update
+                      </Button>
+                    )}
+
+                    {updaterStatus?.phase === "available" &&
+                      updaterStatus.update?.canAutoUpdate && (
+                        <Button size="sm" onClick={handleInstallUpdate} className="gap-1.5">
+                          <Download className="h-3.5 w-3.5" />
+                          Update &amp; Restart
+                        </Button>
+                      )}
+
+                    {updaterStatus?.phase === "available" &&
+                      updaterStatus.update &&
+                      !updaterStatus.update.canAutoUpdate && (
+                        <Button
+                          size="sm"
+                          onClick={() =>
+                            void updaterOpenReleasePage(updaterStatus.update?.releaseUrl)
+                          }
+                          className="gap-1.5"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          Download from GitHub
+                        </Button>
+                      )}
+                  </div>
+                </div>
+
+                {updaterStatus?.phase === "downloading" && (() => {
+                  const percent = computeDownloadPercent(
+                    updaterStatus.downloadedBytes,
+                    updaterStatus.totalBytes,
+                  );
+                  return (
+                    <div className="space-y-1.5 px-1">
+                      <div className="flex items-center justify-between text-xs text-muted-foreground">
+                        <span>Downloading update package…</span>
+                        <span className="font-mono">
+                          {updaterStatus.totalBytes
+                            ? `${formatBytes(updaterStatus.downloadedBytes)} / ${formatBytes(updaterStatus.totalBytes)}${percent !== null ? ` (${percent}%)` : ""}`
+                            : formatBytes(updaterStatus.downloadedBytes)}
+                        </span>
+                      </div>
+                      <Progress
+                        value={percent ?? undefined}
+                        className={percent === null ? "animate-pulse" : undefined}
+                      />
+                    </div>
+                  );
+                })()}
+
+                {updaterStatus?.phase === "error" && updaterStatus.error && (
+                  <p className="text-xs text-destructive">{updaterStatus.error}</p>
+                )}
+
+                {updaterSettings.skippedVersion && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/30 px-3.5 py-2 text-xs text-muted-foreground">
+                    <span>
+                      Version <span className="font-mono text-foreground">v{updaterSettings.skippedVersion}</span> is currently skipped.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleClearSkippedVersion}
+                      className="font-medium text-foreground underline-offset-2 hover:underline"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex items-start justify-between gap-4 rounded-lg border border-border px-4 py-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-medium text-foreground">
+                      Check for updates automatically
+                    </div>
+                    <div className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                      Periodically check GitHub Releases for new versions in the background while Termifai is running.
+                    </div>
+                  </div>
+                  <Switch
+                    checked={updaterSettings.autoCheck}
+                    onCheckedChange={(checked) =>
+                      handleUpdaterSettingsChange({ autoCheck: checked })
+                    }
+                  />
+                </div>
+
+                <div className="flex items-start justify-between gap-4 rounded-lg border border-border px-4 py-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-medium text-foreground">
+                      Download updates automatically
+                    </div>
+                    <div className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                      Download and cryptographically verify new signed releases in the background so they are ready when you choose to restart.
+                    </div>
+                  </div>
+                  <Switch
+                    checked={updaterSettings.autoDownload}
+                    onCheckedChange={(checked) =>
+                      handleUpdaterSettingsChange({ autoDownload: checked })
+                    }
+                  />
+                </div>
               </CardContent>
             </Card>
           </TabsContent>

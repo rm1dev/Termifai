@@ -32,5 +32,16 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk2QzZBNTgyODdBMTEwMEEKUldRS0VLR0hncVhHbGhja21ZNXFyVW9NaWV1c09CN25peGF6SElnaGdYcW9aQ1Buc0lxZ054SCsK",
+      "endpoints": [
+        "https://github.com/rm1dev/termifai/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

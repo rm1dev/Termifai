@@ -31,6 +31,7 @@ mod ssh_keys;
 mod sync;
 mod sync_auto;
 mod tombstones;
+mod updater;
 mod vault;
 use dashboard::DashboardManager;
 use termifai_core::store;
@@ -105,6 +106,8 @@ use tauri_plugin_window_state::StateFlags;
 
 static WINDOW_COUNTER: AtomicU64 = AtomicU64::new(0);
 static SHOULD_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PREPARING_UPDATE_EXIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 struct AppState {
     pty_manager: Mutex<PtyManager>,
@@ -139,6 +142,8 @@ struct AppState {
     vault_crypto_store: store::JsonStore<vault::CryptoVault>,
     tombstones_store: store::JsonStore<tombstones::TombstonesVault>,
     sync_state_store: store::JsonStore<termifai_core::model::sync_state::SyncState>,
+    updater_settings_store: store::JsonStore<updater::UpdaterSettings>,
+    updater: Arc<updater::UpdaterManager>,
 }
 
 #[tauri::command]
@@ -2275,6 +2280,10 @@ fn windows_quote_param(s: &str) -> String {
     format!("\"{}\"", s.replace('"', ""))
 }
 
+pub(crate) fn open_external_url(url: &str) -> Result<(), String> {
+    sftp_open_local(url.to_string())
+}
+
 #[tauri::command]
 fn sftp_open_local(path: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
@@ -3125,6 +3134,24 @@ fn set_autostart_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), Str
     }
 }
 
+pub(crate) fn prepare_for_update_exit(app: &tauri::AppHandle) {
+    if PREPARING_UPDATE_EXIT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    SHOULD_EXIT.store(true, Ordering::SeqCst);
+    global_hotkey::clean_quit(app);
+    global_hotkey::kill_daemon();
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(pty) = state.pty_manager.lock() {
+            pty.kill_all();
+        }
+        if let Ok(mut tunnels) = state.tunnel_manager.lock() {
+            tunnels.stop_all();
+        }
+    }
+    vault::on_app_exit(app);
+}
+
 #[tauri::command]
 fn force_quit_app(app: tauri::AppHandle) {
     // Without this flag the ExitRequested handler treats the exit as a
@@ -3419,6 +3446,7 @@ pub fn run() {
         // Clipboard reads must go through the native pasteboard API: WebKit's
         // navigator.clipboard.readText() pops macOS's per-read "Paste" balloon.
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             take_pending_open_folders,
             create_session,
@@ -3554,6 +3582,14 @@ pub fn run() {
             set_quick_terminal_enabled,
             set_quick_terminal_opacity,
             quick_terminal_frontend_ready,
+            updater::updater_get_status,
+            updater::updater_get_settings,
+            updater::updater_set_settings,
+            updater::updater_check,
+            updater::updater_download,
+            updater::updater_install_and_restart,
+            updater::updater_skip_version,
+            updater::updater_open_release_page,
         ])
         .on_window_event(|window, event| {
             // Closing the main/extra windows hides them rather than exiting the
@@ -3610,10 +3646,17 @@ pub fn run() {
             // leaves the app registered as a regular (Dock-visible) app.
             let launch_args: Vec<String> = std::env::args().collect();
             log::info!("setup: begin, args={launch_args:?}");
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("Failed to resolve app data dir: {}", e))?;
+            let force_show_after_update = updater::consume_relaunch_show_marker(&app_data_dir);
+
             let is_background_flag = launch_args.iter().any(|arg| arg == "--background");
             let hotkey_action = global_hotkey::hotkey_arg(&launch_args);
             let is_hotkey_launch = hotkey_action.is_some();
-            let background_launch = is_background_flag || is_hotkey_launch;
+            let background_launch =
+                !force_show_after_update && (is_background_flag || is_hotkey_launch);
 
             #[cfg(target_os = "macos")]
             if background_launch {
@@ -3625,11 +3668,6 @@ pub fn run() {
                 // on_page_load sees every startup webview finish.
                 launch_activity::begin();
             }
-
-            let app_data_dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|e| format!("Failed to resolve app data dir: {}", e))?;
 
             // One-time, idempotent move of pre-multi-vault top-level files into
             // vaults/default/. Every store below reads from vault_dir, never
@@ -3670,6 +3708,10 @@ pub fn run() {
                 vault_crypto_store: store::JsonStore::new(vault_dir.join("vault.json")),
                 tombstones_store: store::JsonStore::new(vault_dir.join("tombstones.json")),
                 sync_state_store: store::JsonStore::new(vault_dir.join("sync_state.json")),
+                updater_settings_store: store::JsonStore::new(
+                    app_data_dir.join("updater_settings.json"),
+                ),
+                updater: Arc::new(updater::UpdaterManager::new()),
             });
             // One-time move of legacy inline snippet scripts into .sh files.
             // Non-fatal: a failure keeps scripts inline (still readable).
@@ -3881,6 +3923,9 @@ pub fn run() {
                 let settings = MenuItemBuilder::with_id("open-settings", "Settings...")
                     .accelerator("CmdOrCtrl+,")
                     .build(app)?;
+                let check_updates =
+                    MenuItemBuilder::with_id("check-for-updates", "Check for Updates...")
+                        .build(app)?;
                 let lock_vault = MenuItemBuilder::with_id("lock-vault", "Lock Vault")
                     .accelerator("CmdOrCtrl+Shift+L")
                     .build(app)?;
@@ -3894,6 +3939,7 @@ pub fn run() {
                 let file_menu = SubmenuBuilder::new(app, "File")
                     .item(&new_terminal)
                     .item(&settings)
+                    .item(&check_updates)
                     .separator()
                     .item(&lock_vault)
                     .separator()
@@ -3935,6 +3981,9 @@ pub fn run() {
                     }
                     "open-settings" => {
                         let _ = open_settings_window_inner(&handle);
+                    }
+                    "check-for-updates" => {
+                        trigger_check_for_updates(&handle);
                     }
                     "lock-vault" => {
                         vault::op_lock();
@@ -3979,6 +4028,9 @@ pub fn run() {
             // Background sync: debounce after dirty + periodic pull.
             sync_auto::start(app.handle().clone());
 
+            // Background update checks (respects updater_settings.json).
+            updater::start(app.handle().clone());
+
             // Start background screen-lock monitor (macOS only).
             #[cfg(target_os = "macos")]
             start_screen_lock_monitor(app.handle().clone());
@@ -3988,10 +4040,20 @@ pub fn run() {
             // way to show the window or quit.
             let show_item =
                 MenuItem::with_id(app, "tray-show", "Show Termifai", true, None::<&str>)?;
+            let check_updates_item = MenuItem::with_id(
+                app,
+                "tray-check-updates",
+                "Check for Updates...",
+                true,
+                None::<&str>,
+            )?;
             let quit_item = MenuItem::with_id(app, "tray-quit", "Quit", true, None::<&str>)?;
             let force_quit_item =
                 MenuItem::with_id(app, "tray-force-quit", "Force Quit", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item, &force_quit_item])?;
+            let tray_menu = Menu::with_items(
+                app,
+                &[&show_item, &check_updates_item, &quit_item, &force_quit_item],
+            )?;
             TrayIconBuilder::new()
                 .icon(
                     app.default_window_icon()
@@ -4008,6 +4070,9 @@ pub fn run() {
                             let _ = window.show();
                             let _ = window.set_focus();
                         }
+                    }
+                    "tray-check-updates" => {
+                        trigger_check_for_updates(app);
                     }
                     "tray-quit" => {
                         if load_general_settings(app).run_in_background {
@@ -4065,10 +4130,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| match event {
-            tauri::RunEvent::ExitRequested { api, .. } => {
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
                 let run_in_background = load_general_settings(app_handle).run_in_background;
+                let is_restart = code == Some(tauri::RESTART_EXIT_CODE);
                 log::info!(
-                    "exit requested (run_in_background={run_in_background}, should_exit={})",
+                    "exit requested (run_in_background={run_in_background}, is_restart={is_restart}, should_exit={})",
                     SHOULD_EXIT.load(std::sync::atomic::Ordering::SeqCst)
                 );
                 if !run_in_background {
@@ -4076,7 +4142,7 @@ pub fn run() {
                     // daemon from resurrecting the app — see force_quit_app.
                     global_hotkey::clean_quit(app_handle);
                     global_hotkey::kill_daemon();
-                } else if !SHOULD_EXIT.load(std::sync::atomic::Ordering::SeqCst) {
+                } else if !is_restart && !SHOULD_EXIT.load(std::sync::atomic::Ordering::SeqCst) {
                     api.prevent_exit();
                     for window in app_handle.webview_windows().values() {
                         let _ = window.hide();
@@ -4117,6 +4183,30 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+/// Shows the main window, opens the update dialog, and kicks off an interactive update check.
+fn trigger_check_for_updates(app: &tauri::AppHandle) {
+    match app.get_webview_window("main") {
+        Some(window) => {
+            revive_webview_if_stuck(&window);
+            global_hotkey::set_dock_visible(app, true);
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        None => {
+            if let Err(e) = build_main_window(app, true) {
+                log::error!("failed to rebuild main window for update check: {e}");
+            } else {
+                global_hotkey::set_dock_visible(app, true);
+            }
+        }
+    }
+    let _ = app.emit_to("main", "updater:open-dialog", ());
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = updater::check_for_updates(handle, true).await;
+    });
 }
 
 /// Shared logic for opening the settings window (used by both command and menu event).

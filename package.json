@@ -8,11 +8,12 @@
     "build": "vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "build:tauri": "bash scripts/build-termifaid.sh && tauri build",
+    "build:tauri": "bash scripts/build-termifaid.sh && bash scripts/tauri-build.sh",
     "build:linux:docker": "bash scripts/build-linux.sh",
-    "build:windows": "bash scripts/build-termifaid.sh x86_64-pc-windows-gnu && tauri build --target x86_64-pc-windows-gnu --bundles nsis",
+    "build:windows": "bash scripts/build-termifaid.sh x86_64-pc-windows-gnu && bash scripts/tauri-build.sh --target x86_64-pc-windows-gnu --bundles nsis",
     "build:windows:arm": "bash scripts/build-windows-arm.sh",
-    "build:mac:x64": "bash scripts/build-termifaid.sh x86_64-apple-darwin && tauri build --target x86_64-apple-darwin"
+    "build:mac:x64": "bash scripts/build-termifaid.sh x86_64-apple-darwin && bash scripts/tauri-build.sh --target x86_64-apple-darwin",
+    "release:manifest": "node scripts/generate-latest-json.mjs"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",
