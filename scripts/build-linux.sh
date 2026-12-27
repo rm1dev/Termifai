@@ -22,10 +22,8 @@ if [ "${TERMIFAI_UNSIGNED:-0}" != "1" ]; then
     if [ -n "$HOST_KEY" ]; then
         echo "Signing Linux updater artifacts with configured Tauri signing key..."
         export TAURI_SIGNING_PRIVATE_KEY="$HOST_KEY"
-        SIGNING_ENV_ARGS+=(-e TAURI_SIGNING_PRIVATE_KEY)
-        if [ -n "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]; then
-            SIGNING_ENV_ARGS+=(-e TAURI_SIGNING_PRIVATE_KEY_PASSWORD)
-        fi
+        export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}"
+        SIGNING_ENV_ARGS+=(-e TAURI_SIGNING_PRIVATE_KEY -e TAURI_SIGNING_PRIVATE_KEY_PASSWORD)
     else
         echo "No Tauri signing key found; building Linux packages without updater artifacts."
     fi
@@ -39,12 +37,16 @@ build_for_arch() {
     local out="${ROOT}/releases/linux/${arch}"
 
     echo ""
-    echo "==> Ensuring builder image is up to date (${arch})..."
-    docker build \
-        --platform "$platform" \
-        -f "${ROOT}/Dockerfile.linux" \
-        -t "$img_tag" \
-        "$ROOT"
+    if [ "${TERMIFAI_REBUILD_DOCKER:-0}" = "1" ] || ! docker image inspect "$img_tag" >/dev/null 2>&1; then
+        echo "==> Building builder image (${arch})..."
+        docker build \
+            --platform "$platform" \
+            -f "${ROOT}/Dockerfile.linux" \
+            -t "$img_tag" \
+            "$ROOT"
+    else
+        echo "==> Reusing existing builder image (${img_tag}); set TERMIFAI_REBUILD_DOCKER=1 to rebuild."
+    fi
 
     mkdir -p "$target_dir"
 
