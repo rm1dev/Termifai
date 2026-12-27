@@ -1,4 +1,6 @@
 import * as ContextMenu from "@radix-ui/react-context-menu";
+import { TerminalSquare } from "lucide-react";
+import { formatShortcutLabel, type ShortcutBinding } from "@/lib/shortcuts";
 import type { LocalFileEntry, RemoteFileEntry } from "./types";
 
 interface SftpContextMenuProps {
@@ -9,6 +11,8 @@ interface SftpContextMenuProps {
   children: React.ReactNode;
   onOpen: () => void;
   onOpenWith: () => void;
+  onOpenTerminal?: () => void;
+  openTerminalShortcut?: ShortcutBinding;
   onDownload: () => void;
   onUpload: () => void;
   onCopy: () => void;
@@ -24,7 +28,7 @@ const sepCls = "my-1 h-px bg-border";
 
 export function SftpContextMenu({
   isLocal, isConnected, file, hasClipboard, children,
-  onOpen, onOpenWith, onDownload, onUpload, onCopy, onPaste,
+  onOpen, onOpenWith, onOpenTerminal, openTerminalShortcut, onDownload, onUpload, onCopy, onPaste,
   onRename, onDelete, onRefresh, onEditPermissions,
 }: SftpContextMenuProps) {
   const isDir = file.is_dir;
@@ -33,7 +37,22 @@ export function SftpContextMenu({
     <ContextMenu.Root>
       <ContextMenu.Trigger asChild>{children}</ContextMenu.Trigger>
       <ContextMenu.Portal>
-        <ContextMenu.Content className="z-50 min-w-[160px] overflow-hidden rounded-lg border border-border bg-popover p-1 shadow-xl">
+        <ContextMenu.Content className="z-50 min-w-[190px] overflow-hidden rounded-lg border border-border bg-popover p-1 shadow-xl">
+
+          {isDir && onOpenTerminal && (
+            <>
+              <ContextMenu.Item className={itemCls} onSelect={onOpenTerminal}>
+                <TerminalSquare className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                <span className="flex-1">Open Terminal Here</span>
+                {openTerminalShortcut && (
+                  <span className="text-[10px] text-muted-foreground">
+                    {formatShortcutLabel(openTerminalShortcut)}
+                  </span>
+                )}
+              </ContextMenu.Item>
+              <ContextMenu.Separator className={sepCls} />
+            </>
+          )}
 
           {!isDir && (
             <>

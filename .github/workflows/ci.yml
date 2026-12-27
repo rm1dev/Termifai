@@ -46,6 +46,9 @@ jobs:
       - name: Frontend Typecheck
         run: bunx tsc --noEmit
 
+      - name: Homai Frontend Tests
+        run: bun test tests/homai-*.test.ts
+
       - name: Frontend Lint & Build Check
         run: bun run build
 
@@ -61,7 +64,7 @@ jobs:
       - name: Install system dependencies (Linux)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev fish
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -72,3 +75,11 @@ jobs:
 
       - name: Run Cargo Tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+
+      - name: Run Core Tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p termifai-core --all-targets
+
+      - name: Homai Fish Transport
+        env:
+          HOMAI_TEST_FISH: /usr/bin/fish
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p termifai-core homai_shell::fish_tests::real_fish_preserves_child_status_parent_and_exact_file_bytes -- --ignored --exact

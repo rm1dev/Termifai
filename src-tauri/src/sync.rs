@@ -617,6 +617,15 @@ fn sync_now_inner(app: &AppHandle, request: SyncNowRequest) -> Result<SyncNowRes
     )
     .map_err(|e| e.to_string())?;
 
+    // A Homai edit must not land between the generation check/rebase and apply,
+    // or between the final generation check and clearing the dirty flag. Memory
+    // and chat CRUD hold the same gate through mark_dirty. No network I/O occurs
+    // while this guard is held; this entire function runs on a blocking worker.
+    let homai_state = app.state::<AppState>();
+    let _homai_commit = homai_state
+        .homai_mutations
+        .lock()
+        .map_err(|e| e.to_string())?;
     let dirty_during_sync = crate::sync_auto::dirty_generation() != dirty_gen_at_gather;
 
     let applied = if outcome.local_changed {
@@ -637,6 +646,10 @@ fn sync_now_inner(app: &AppHandle, request: SyncNowRequest) -> Result<SyncNowRes
     } else {
         false
     };
+    drop(_homai_commit);
+    if applied {
+        crate::homai_chats::emit_changed(app, "sync", None);
+    }
 
     let blob_version = outcome.blob_version;
     let result = SyncNowResult {
@@ -705,6 +718,7 @@ pub fn vault_init_from_sync(
     crate::vault::op_init(app, &request.master_password)?;
 
     write_payload_to_local_stores(app, &payload)?;
+    crate::homai_chats::emit_changed(app, "sync", None);
 
     let device_id = ensure_device_id(app)?;
     let state = app.state::<AppState>();
@@ -753,6 +767,8 @@ pub fn sync_import_foreign(
     // مثل sync_now از کش واقعی استفاده کن — default خالی تم/شورتکات بقیه دستگاه‌ها رو پاک می‌کنه
     let settings = crate::sync_auto::cache_to_settings(&sync_state.settings_cache);
 
+    let dirty_gen_at_gather = crate::sync_auto::dirty_generation();
+    let settings_for_rebase = settings.clone();
     let outcome = if request.replace_remote {
         // Overwrite remote with this device's own state — no merge.
         let local = gather_local_snapshot(
@@ -785,6 +801,8 @@ pub fn sync_import_foreign(
         hosts: outcome.hosts.clone(),
         groups: outcome.groups.clone(),
         snippets: outcome.snippets.clone(),
+        homai_memories: outcome.homai_memories.clone(),
+        homai_chats: outcome.homai_chats.clone(),
         snippet_groups: outcome.snippet_groups.clone(),
         port_forwards: outcome.port_forwards.clone(),
         ssh_keys: outcome.ssh_keys.clone(),
@@ -800,7 +818,7 @@ pub fn sync_import_foreign(
         blob_version: manifest.blob_version + 1,
         updated_at: now_iso(),
         device_id: device_id.clone(),
-        device_name,
+        device_name: device_name.clone(),
         kdf: sync::default_kdf_params(),
         sync_salt: sync::b64_encode(&new_salt),
         blob_sha256: sync::sha256_hex(&blob_bytes),
@@ -811,8 +829,29 @@ pub fn sync_import_foreign(
         .store(&new_manifest, &blob_bytes, Some(manifest.blob_version))
         .map_err(|e| e.to_string())?;
 
+    let homai_state = app.state::<AppState>();
+    let _homai_commit = homai_state
+        .homai_mutations
+        .lock()
+        .map_err(|e| e.to_string())?;
+    let dirty_during_import = crate::sync_auto::dirty_generation() != dirty_gen_at_gather;
+    let outcome = if dirty_during_import {
+        rebase_outcome_on_current_local(
+            app,
+            &outcome,
+            sync_state.sync_ssh_keys,
+            settings_for_rebase,
+            device_id,
+            device_name,
+        )?
+    } else {
+        outcome
+    };
     apply_outcome(app, &outcome, sync_state.sync_ssh_keys)?;
+    drop(_homai_commit);
+    crate::homai_chats::emit_changed(app, "sync", None);
 
+    let still_dirty = crate::sync_auto::dirty_generation() != dirty_gen_at_gather;
     let state = app.state::<AppState>();
     state
         .sync_state_store
@@ -820,7 +859,7 @@ pub fn sync_import_foreign(
             s.backend = Some(request.backend.clone());
             s.last_synced_blob_version = new_manifest.blob_version;
             s.last_sync_at = Some(now_iso());
-            s.dirty = false;
+            s.dirty = still_dirty;
             s.settings_cache = SettingsCache {
                 app_theme: to_cached_blob(outcome.settings.app_theme.clone()),
                 terminal_appearance: to_cached_blob(outcome.settings.terminal_appearance.clone()),
@@ -828,6 +867,9 @@ pub fn sync_import_foreign(
             };
         })
         .map_err(|e| e.to_string())?;
+    if still_dirty {
+        crate::sync_auto::note_dirty();
+    }
 
     Ok(())
 }
@@ -998,6 +1040,8 @@ fn rebase_outcome_on_current_local(
         hosts: outcome.hosts.clone(),
         groups: outcome.groups.clone(),
         snippets: outcome.snippets.clone(),
+        homai_memories: outcome.homai_memories.clone(),
+        homai_chats: outcome.homai_chats.clone(),
         snippet_groups: outcome.snippet_groups.clone(),
         port_forwards: outcome.port_forwards.clone(),
         ssh_keys: outcome.ssh_keys.clone(),
@@ -1051,6 +1095,12 @@ fn gather_local_snapshot(
         hosts,
         groups: hosts_vault.groups,
         snippets: snippets_result.snippets,
+        homai_memories: app
+            .state::<crate::AppState>()
+            .homai_memory_store
+            .load()
+            .map_err(|e| e.to_string())?,
+        homai_chats: crate::homai_chats::load_decrypted_chats_for_sync(app)?,
         snippet_groups: snippets_result.groups,
         port_forwards: crate::port_forwarding::list_port_forwards(app)?,
         ssh_keys,
@@ -1153,6 +1203,16 @@ fn apply_outcome(
     }
 
     crate::tombstones::replace_and_prune(app, outcome.tombstones.clone())?;
+    // A failed host validation or another collection apply must not overwrite
+    // Homai notes first. Each store remains atomic; this is not a multi-store
+    // transaction or rollback guarantee.
+    state
+        .homai_memory_store
+        .update(|memories| {
+            *memories = outcome.homai_memories.clone();
+        })
+        .map_err(|e| e.to_string())?;
+    crate::homai_chats::apply_synced_chats(app, &outcome.homai_chats)?;
     Ok(())
 }
 
@@ -1180,6 +1240,8 @@ fn write_payload_to_local_stores(
         hosts: payload.hosts.clone(),
         groups: payload.groups.clone(),
         snippets: payload.snippets.clone(),
+        homai_memories: payload.homai_memories.clone(),
+        homai_chats: payload.homai_chats.clone(),
         snippet_groups: payload.snippet_groups.clone(),
         port_forwards: payload.port_forwards.clone(),
         ssh_keys: payload.ssh_keys.clone(),
@@ -1242,6 +1304,7 @@ impl SftpSyncBackend {
             username: &self.username,
             password: self.password.as_deref(),
             key_path: self.key_path.as_deref(),
+            interactive_prompt: None,
         };
         crate::ssh::connect(&ssh_cfg, |_, _| {})
             .map_err(|e| format!("Failed to connect to sync server: {}", e))

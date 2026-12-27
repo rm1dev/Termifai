@@ -33,14 +33,15 @@ cargo_build() {
   fi
 }
 
+TARGET_ROOT="${CARGO_TARGET_DIR:-target}"
 if [ -n "$TARGET" ]; then
   cargo_build "$TARGET"
   TRIPLE="$TARGET"
-  BUILT="target/$TARGET/release/Termifaid"
+  BUILT="$TARGET_ROOT/$TARGET/release/Termifaid"
 else
   cargo_build
   TRIPLE="$(rustc -vV | sed -n 's/host: //p')"
-  BUILT="target/release/Termifaid"
+  BUILT="$TARGET_ROOT/release/Termifaid"
 fi
 
 EXT=""

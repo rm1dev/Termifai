@@ -14,6 +14,11 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant, UNIX_EPOCH};
+use termifai_core::bastion::jumpserver::koko::{
+    classify_jumpserver_acl_error, classify_jumpserver_sftp_connect_error,
+};
+use termifai_core::bastion::ConnectionProtocol;
+use termifai_core::model::bastion::BastionProviderKind;
 
 /// Buffer size for SFTP read/write loops (Phase 2a).
 const TRANSFER_BUF_SIZE: usize = 256 * 1024;
@@ -23,6 +28,7 @@ const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
 /// Credentials needed to rebuild an SFTP session after a network drop.
 #[derive(Debug, Clone)]
 pub struct SftpReconnectCreds {
+    pub host_id: Option<String>,
     pub hostname: String,
     pub port: u16,
     pub username: String,
@@ -30,23 +36,117 @@ pub struct SftpReconnectCreds {
     pub private_key_path: Option<String>,
     #[allow(dead_code)] // برای reconnect آینده به default path نگه داشته می‌شه
     pub default_remote_path: Option<String>,
+    pub provider_kind: Option<BastionProviderKind>,
+    #[allow(dead_code)]
+    pub provider_name: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SftpConnectRequest {
     pub session_id: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
     pub hostname: String,
     pub port: u16,
     pub username: String,
     pub password: Option<String>,
     pub private_key_path: Option<String>,
     pub default_remote_path: Option<String>,
+    #[serde(default)]
+    pub provider_kind: Option<BastionProviderKind>,
+    #[serde(default)]
+    pub provider_name: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SftpSessionInfo {
     pub session_id: String,
     pub remote_path: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalCwdRequest {
+    pub initial_path: Option<String>,
+    pub client_hint_path: Option<String>,
+    #[serde(default)]
+    pub client_hint_authoritative: bool,
+    pub remote_shell_sid: Option<String>,
+    pub tmux_session: Option<String>,
+}
+
+/// Restricts shell identifiers embedded into remote probe commands to safe ASCII tokens.
+pub fn is_safe_shell_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn normalize_remote_slashes(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Normalizes a candidate remote directory path, expanding `~` / `~/...` and relative paths
+/// against `home_dir` when available.
+pub fn normalize_remote_candidate_path(raw: &str, home_dir: Option<&str>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\0', '\n', '\r']) {
+        return None;
+    }
+    let resolved = if trimmed == "~" {
+        normalize_remote_slashes(home_dir?)
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        let base = normalize_remote_slashes(home_dir?);
+        let child = rest.trim_start_matches('/');
+        if child.is_empty() {
+            base
+        } else if base == "/" {
+            format!("/{child}")
+        } else {
+            format!("{base}/{child}")
+        }
+    } else if !trimmed.starts_with('/') {
+        let base = normalize_remote_slashes(home_dir?);
+        if base == "/" {
+            format!("/{trimmed}")
+        } else {
+            format!("{base}/{trimmed}")
+        }
+    } else {
+        trimmed.to_string()
+    };
+    Some(normalize_remote_slashes(&resolved))
+}
+
+/// Builds a POSIX `/bin/sh` script that discovers the active working directory of a remote
+/// shell via its tmux session or `/proc/*/environ` entry matching `TERMIFAI_SID`.
+pub fn build_remote_cwd_probe_script(
+    remote_shell_sid: Option<&str>,
+    tmux_session: Option<&str>,
+) -> Option<String> {
+    let tmux = tmux_session.filter(|s| is_safe_shell_identifier(s));
+    let sid = remote_shell_sid.filter(|s| is_safe_shell_identifier(s));
+    if tmux.is_none() && sid.is_none() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if let Some(tmux_name) = tmux {
+        parts.push(format!(
+            "if command -v tmux >/dev/null 2>&1; then p=$(tmux -L termifai display-message -p -t '{tmux_name}' '#{{pane_current_path}}' 2>/dev/null); if [ -n \"$p\" ]; then printf '%s\\n' \"$p\"; exit 0; fi; fi"
+        ));
+    }
+    if let Some(shell_sid) = sid {
+        parts.push(format!(
+            "if [ -d /proc ]; then best=\"\"; fg=\"\"; for e in /proc/[0-9]*/environ; do [ -r \"$e\" ] || continue; if tr '\\0' '\\n' < \"$e\" 2>/dev/null | grep -qxF 'TERMIFAI_SID={shell_sid}'; then pid=${{e#/proc/}}; pid=${{pid%/environ}}; d=$(readlink \"/proc/$pid/cwd\" 2>/dev/null); [ -n \"$d\" ] && best=\"$d\"; st=$(cat \"/proc/$pid/stat\" 2>/dev/null); rest=${{st##*) }}; set -- $rest; if [ -n \"$3\" ] && [ -n \"$6\" ] && [ \"$3\" = \"$6\" ] && [ -n \"$d\" ]; then fg=\"$d\"; fi; fi; done; if [ -n \"$fg\" ]; then printf '%s\\n' \"$fg\"; exit 0; fi; if [ -n \"$best\" ]; then printf '%s\\n' \"$best\"; exit 0; fi; fi"
+        ));
+    }
+    Some(parts.join("; "))
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -368,11 +468,96 @@ fn spawn_sftp_keepalive(entry: Arc<Mutex<SftpEntry>>, stop: Arc<AtomicBool>, ses
 }
 
 impl SftpEntry {
+    pub fn open_sftp(&self) -> Result<ssh2::Sftp, String> {
+        self.session.sftp().map_err(|e| {
+            let raw = format!("SFTP subsystem: {e}");
+            if self.reconnect.provider_kind == Some(BastionProviderKind::Jumpserver) {
+                if let Some(acl) = classify_jumpserver_acl_error(ConnectionProtocol::Sftp, &raw) {
+                    return acl;
+                }
+            }
+            raw
+        })
+    }
+
+    pub fn probe_sftp_on_connect(&self) -> Result<ssh2::Sftp, String> {
+        self.session.sftp().map_err(|e| {
+            let raw = format!("SFTP subsystem: {e}");
+            if self.reconnect.provider_kind == Some(BastionProviderKind::Jumpserver) {
+                if let Some(acl) = classify_jumpserver_sftp_connect_error(&raw) {
+                    return acl;
+                }
+            }
+            raw
+        })
+    }
+
+    pub fn probe_remote_shell_cwd(
+        &self,
+        remote_shell_sid: Option<&str>,
+        tmux_session: Option<&str>,
+    ) -> Option<String> {
+        if self.reconnect.provider_kind == Some(BastionProviderKind::Jumpserver) {
+            return None;
+        }
+        let script = build_remote_cwd_probe_script(remote_shell_sid, tmux_session)?;
+        let out = self.exec_command(&script).ok()?;
+        out.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && line.starts_with('/'))
+            .map(|line| line.to_string())
+    }
+
+    pub fn resolve_target_dir(
+        &self,
+        req: &TerminalCwdRequest,
+        fallback_default_path: Option<&str>,
+    ) -> Result<String, String> {
+        // Always probe over SSH exec before opening an SFTP channel handle (libssh2 channel-open -7).
+        let probed = if req.initial_path.is_none() {
+            self.probe_remote_shell_cwd(
+                req.remote_shell_sid.as_deref(),
+                req.tmux_session.as_deref(),
+            )
+        } else {
+            None
+        };
+        let sftp = self.open_sftp()?;
+        let home_dir = sftp
+            .realpath(std::path::Path::new("."))
+            .ok()
+            .map(|p| p.to_string_lossy().to_string());
+        let candidates = [
+            req.initial_path.as_deref(),
+            probed.as_deref(),
+            req.client_hint_path.as_deref(),
+            fallback_default_path,
+            home_dir.as_deref(),
+            Some("/"),
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            let Some(path) = normalize_remote_candidate_path(candidate, home_dir.as_deref()) else {
+                continue;
+            };
+            if let Ok(stat) = sftp.stat(std::path::Path::new(&path)) {
+                if stat.file_type().is_dir() {
+                    return Ok(path);
+                }
+                if let Some(parent) = std::path::Path::new(&path).parent() {
+                    let parent_str = normalize_remote_slashes(&parent.to_string_lossy());
+                    if let Ok(parent_stat) = sftp.stat(std::path::Path::new(&parent_str)) {
+                        if parent_stat.file_type().is_dir() {
+                            return Ok(parent_str);
+                        }
+                    }
+                }
+            }
+        }
+        Ok("/".to_string())
+    }
+
     pub fn list_remote(&self, path: &str) -> Result<Vec<RemoteFileEntry>, String> {
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
         let dir_entries = sftp
             .readdir(std::path::Path::new(path))
             .map_err(|e| format!("readdir '{}': {}", path, e))?;
@@ -421,10 +606,7 @@ impl SftpEntry {
     {
         use std::io::{Read, Write};
 
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
 
         let remote_p = std::path::Path::new(remote_path);
         let stat = sftp
@@ -576,10 +758,7 @@ impl SftpEntry {
     {
         use std::io::{Read, Write};
 
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
 
         let local_meta = std::fs::metadata(local_path)
             .map_err(|e| format!("stat local '{}': {}", local_path, e))?;
@@ -736,10 +915,7 @@ impl SftpEntry {
     }
 
     pub fn delete_remote(&self, paths: &[String]) -> Result<(), String> {
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
 
         for path in paths {
             let p = std::path::Path::new(path);
@@ -759,10 +935,7 @@ impl SftpEntry {
 
     pub fn rename_remote(&self, from_path: &str, to_path: &str) -> Result<(), String> {
         validate_same_dir_rename(from_path, to_path)?;
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
         sftp.rename(
             std::path::Path::new(from_path),
             std::path::Path::new(to_path),
@@ -778,10 +951,7 @@ impl SftpEntry {
             .ok_or_else(|| "mkdir path has no file name".to_string())?
             .to_string_lossy();
         validate_path_segment(&name)?;
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
         sftp.mkdir(std::path::Path::new(path), 0o755)
             .map_err(|e| format!("mkdir '{}': {}", path, e))
     }
@@ -829,10 +999,7 @@ impl SftpEntry {
         // اگه کانال SFTP هنوز باز باشه و همزمان channel_session باز کنیم،
         // libssh2 گاهی SOCKET_SEND (-7) می‌ده → «Unable to send channel-open request»
         let permissions = {
-            let sftp = self
-                .session
-                .sftp()
-                .map_err(|e| format!("SFTP subsystem: {}", e))?;
+            let sftp = self.open_sftp()?;
             let stat = sftp
                 .stat(std::path::Path::new(path))
                 .map_err(|e| format!("stat '{}': {}", path, e))?;
@@ -953,10 +1120,7 @@ impl SftpEntry {
             .map_err(|e| format!("Create temp dir failed: {}", e))?;
         let tmp_path = app_temp_dir.join(&file_name);
 
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
         let mut remote_file = sftp
             .open(std::path::Path::new(remote_path))
             .map_err(|e| format!("Open remote '{}': {}", remote_path, e))?;
@@ -994,10 +1158,7 @@ impl SftpEntry {
             Some(format_unix_timestamp(local_mtime)),
         );
         {
-            let sftp = self
-                .session
-                .sftp()
-                .map_err(|e| format!("SFTP subsystem: {}", e))?;
+            let sftp = self.open_sftp()?;
             if let Some((dest_is_dir, dest_size, dest_mtime)) =
                 stat_remote_brief(&sftp, remote_path)
             {
@@ -1063,10 +1224,7 @@ impl SftpEntry {
         )?;
 
         {
-            let sftp = self
-                .session
-                .sftp()
-                .map_err(|e| format!("SFTP subsystem: {}", e))?;
+            let sftp = self.open_sftp()?;
             for dir in &remote_dirs {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Cancelled".to_string());
@@ -1075,10 +1233,7 @@ impl SftpEntry {
             }
         }
 
-        let sftp = self
-            .session
-            .sftp()
-            .map_err(|e| format!("SFTP subsystem: {}", e))?;
+        let sftp = self.open_sftp()?;
 
         let grand_total: u64 = files.iter().map(|(_, _, size)| size).sum();
         let mut offset = 0u64;
@@ -1171,10 +1326,7 @@ impl SftpEntry {
         F: Fn(TransferProgress),
     {
         let (is_dir, remote_size, remote_mtime_secs) = {
-            let sftp = self
-                .session
-                .sftp()
-                .map_err(|e| format!("SFTP subsystem: {}", e))?;
+            let sftp = self.open_sftp()?;
             let stat = sftp
                 .stat(std::path::Path::new(remote_path))
                 .map_err(|e| format!("stat '{}': {}", remote_path, e))?;
@@ -1229,10 +1381,7 @@ impl SftpEntry {
         let mut local_dirs: Vec<std::path::PathBuf> = Vec::new();
         let mut files: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
         {
-            let sftp = self
-                .session
-                .sftp()
-                .map_err(|e| format!("SFTP subsystem: {}", e))?;
+            let sftp = self.open_sftp()?;
             collect_remote_tree(
                 &sftp,
                 remote_path,
@@ -1260,10 +1409,7 @@ impl SftpEntry {
             // کامل+mtime → skip؛ tmp ناقص با marker رو download_file خودش resume می‌کنه
             let lp_str = lp.to_string_lossy().to_string();
             let remote_mtime = {
-                let sftp = self
-                    .session
-                    .sftp()
-                    .map_err(|e| format!("SFTP subsystem: {}", e))?;
+                let sftp = self.open_sftp()?;
                 sftp.stat(std::path::Path::new(rp))
                     .ok()
                     .and_then(|s| s.mtime)
@@ -1518,57 +1664,18 @@ impl SftpManager {
             .ok_or_else(|| format!("SFTP session '{}' not found", session_id))
     }
 
-    /// `log(stage, message)` — stage is one of "connecting", "handshaking", "authenticating", "ready"
-    pub fn connect<F>(&mut self, req: SftpConnectRequest, log: F) -> Result<SftpSessionInfo, String>
-    where
-        F: Fn(&str, &str),
-    {
-        let key_path = req.private_key_path.as_deref().map(std::path::Path::new);
-        let cfg = ssh::SshConfig {
-            hostname: &req.hostname,
-            port: req.port,
-            username: &req.username,
-            password: req.password.as_deref(),
-            key_path,
-        };
-        let session = ssh::connect(&cfg, &log)?;
-
-        let remote_path = req
-            .default_remote_path
-            .clone()
-            .unwrap_or_else(|| "/".to_string());
-
+    pub fn insert_entry(&mut self, session_id: String, entry: SftpEntry) {
         // اگه سشن قبلی با همین id هست، keepaliveش رو قطع کن
-        if let Some(old) = self.sessions.remove(&req.session_id) {
+        if let Some(old) = self.sessions.remove(&session_id) {
             if let Ok(guard) = old.lock() {
                 guard.stop_keepalive();
             }
         }
 
-        let keepalive_stop = Arc::new(AtomicBool::new(false));
-        let entry = Arc::new(Mutex::new(SftpEntry {
-            session,
-            reconnect: SftpReconnectCreds {
-                hostname: req.hostname.clone(),
-                port: req.port,
-                username: req.username.clone(),
-                password: req.password.clone(),
-                private_key_path: req.private_key_path.clone(),
-                default_remote_path: req.default_remote_path.clone(),
-            },
-            keepalive_stop: Arc::clone(&keepalive_stop),
-        }));
-        spawn_sftp_keepalive(Arc::clone(&entry), keepalive_stop, &req.session_id);
-        self.sessions.insert(req.session_id.clone(), entry);
-
-        log(
-            "ready",
-            &format!("Authenticated. Opening {}...", remote_path),
-        );
-        Ok(SftpSessionInfo {
-            session_id: req.session_id,
-            remote_path,
-        })
+        let keepalive_stop = entry.keepalive_stop.clone();
+        let entry = Arc::new(Mutex::new(entry));
+        spawn_sftp_keepalive(Arc::clone(&entry), keepalive_stop, &session_id);
+        self.sessions.insert(session_id, entry);
     }
 
     pub fn disconnect(&mut self, session_id: &str) -> Result<(), String> {
@@ -1589,12 +1696,74 @@ impl SftpManager {
     }
 }
 
+/// Connects and verifies the SFTP subsystem OUTSIDE `SftpManager`'s mutex so
+/// interactive OTP/MFA prompts or slow handshakes never block other SFTP sessions.
+pub fn open_sftp_entry<F>(
+    req: SftpConnectRequest,
+    log: F,
+    interactive_prompt: Option<ssh::InteractivePromptFn<'_>>,
+) -> Result<(SftpEntry, SftpSessionInfo), String>
+where
+    F: Fn(&str, &str),
+{
+    let key_path = req.private_key_path.as_deref().map(std::path::Path::new);
+    let cfg = ssh::SshConfig {
+        hostname: &req.hostname,
+        port: req.port,
+        username: &req.username,
+        password: req.password.as_deref(),
+        key_path,
+        interactive_prompt,
+    };
+    let session = ssh::connect(&cfg, &log)?;
+
+    let remote_path = req
+        .default_remote_path
+        .clone()
+        .unwrap_or_else(|| "/".to_string());
+
+    let keepalive_stop = Arc::new(AtomicBool::new(false));
+    let entry = SftpEntry {
+        session,
+        reconnect: SftpReconnectCreds {
+            host_id: req.host_id,
+            hostname: req.hostname,
+            port: req.port,
+            username: req.username,
+            password: req.password,
+            private_key_path: req.private_key_path,
+            default_remote_path: req.default_remote_path,
+            provider_kind: req.provider_kind,
+            provider_name: req.provider_name,
+        },
+        keepalive_stop,
+    };
+
+    // Probe SFTP subsystem right away so JumpServer ACL denials surface on connect.
+    let _sftp = entry.probe_sftp_on_connect()?;
+
+    log(
+        "ready",
+        &format!("Authenticated. Opening {}...", remote_path),
+    );
+    let info = SftpSessionInfo {
+        session_id: req.session_id,
+        remote_path,
+    };
+    Ok((entry, info))
+}
+
 /// Handshake مجدد بیرون از قفل `SftpManager` — فقط قفل خود سشن موقع replace گرفته می‌شه.
-pub fn reconnect_entry(entry: &Arc<Mutex<SftpEntry>>, _session_id: &str) -> Result<(), String> {
+pub fn reconnect_entry_with_prompt(
+    entry: &Arc<Mutex<SftpEntry>>,
+    _session_id: &str,
+    refreshed: Option<SftpReconnectCreds>,
+    interactive_prompt: Option<ssh::InteractivePromptFn<'_>>,
+) -> Result<(), String> {
     let creds = {
         let guard = entry.lock().unwrap();
         guard.keepalive_stop.store(true, Ordering::Relaxed);
-        guard.reconnect.clone()
+        refreshed.clone().unwrap_or_else(|| guard.reconnect.clone())
     };
 
     let key_path = creds.private_key_path.as_deref().map(std::path::Path::new);
@@ -1604,17 +1773,26 @@ pub fn reconnect_entry(entry: &Arc<Mutex<SftpEntry>>, _session_id: &str) -> Resu
         username: &creds.username,
         password: creds.password.as_deref(),
         key_path,
+        interactive_prompt,
     };
     fn silent_log(_stage: &str, _msg: &str) {}
     let session = ssh::connect(&cfg, silent_log)?;
     // بعد از reconnect باید keepalive دوباره بالا بیاد؛ وگرنه سشن idle دوباره می‌میره
     let keepalive_stop = {
         let mut guard = entry.lock().unwrap();
+        if let Some(next_creds) = refreshed {
+            guard.reconnect = next_creds;
+        }
         guard.replace_session(session);
         guard.reset_keepalive_stop()
     };
     spawn_sftp_keepalive(Arc::clone(entry), keepalive_stop, &creds.hostname);
     Ok(())
+}
+
+#[allow(dead_code)]
+pub fn reconnect_entry(entry: &Arc<Mutex<SftpEntry>>, session_id: &str) -> Result<(), String> {
+    reconnect_entry_with_prompt(entry, session_id, None, None)
 }
 
 #[cfg(test)]
@@ -1828,5 +2006,60 @@ mod quit_reset_tests {
         let mut mgr = SftpManager::new();
         mgr.clear_all();
         assert!(mgr.sessions.is_empty());
+    }
+
+    #[test]
+    fn shell_identifier_validation_rejects_unsafe_tokens() {
+        assert!(is_safe_shell_identifier("tf_abc123-XYZ_9"));
+        assert!(!is_safe_shell_identifier(""));
+        assert!(!is_safe_shell_identifier("bad;rm"));
+        assert!(!is_safe_shell_identifier("has space"));
+        assert!(!is_safe_shell_identifier("a'b"));
+        assert!(!is_safe_shell_identifier(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn normalize_remote_candidate_path_handles_tilde_relative_and_trailing_slashes() {
+        assert_eq!(
+            normalize_remote_candidate_path("/opt/test///", None),
+            Some("/opt/test".to_string())
+        );
+        assert_eq!(
+            normalize_remote_candidate_path("/", None),
+            Some("/".to_string())
+        );
+        assert_eq!(
+            normalize_remote_candidate_path("~", Some("/home/alice/")),
+            Some("/home/alice".to_string())
+        );
+        assert_eq!(
+            normalize_remote_candidate_path("~/app/logs/", Some("/home/alice")),
+            Some("/home/alice/app/logs".to_string())
+        );
+        assert_eq!(
+            normalize_remote_candidate_path("projects/demo", Some("/home/alice")),
+            Some("/home/alice/projects/demo".to_string())
+        );
+        assert_eq!(normalize_remote_candidate_path("~", None), None);
+        assert_eq!(normalize_remote_candidate_path("/bad\npath", None), None);
+        assert_eq!(
+            normalize_remote_candidate_path("   ", Some("/home/alice")),
+            None
+        );
+    }
+
+    #[test]
+    fn build_remote_cwd_probe_script_uses_safe_identifiers_only() {
+        assert!(build_remote_cwd_probe_script(None, None).is_none());
+        assert!(build_remote_cwd_probe_script(Some("bad;id"), Some("also bad")).is_none());
+
+        let both = build_remote_cwd_probe_script(Some("tf_sid_1"), Some("t_ssh_1")).unwrap();
+        assert!(both.contains("tmux -L termifai display-message -p -t 't_ssh_1'"));
+        assert!(both.contains("TERMIFAI_SID=tf_sid_1"));
+        assert!(both.contains("/proc/[0-9]*/environ"));
+
+        let sid_only = build_remote_cwd_probe_script(Some("tf_sid_2"), Some("bad'tmux")).unwrap();
+        assert!(!sid_only.contains("tmux -L termifai"));
+        assert!(sid_only.contains("TERMIFAI_SID=tf_sid_2"));
     }
 }

@@ -6,6 +6,7 @@ export interface CreateSessionRequest {
   initialCommand: string | null;
   hostId: string | null;
   readyMarker: string | null;
+  owner: "main" | "quick-terminal";
   cols?: number;
   rows?: number;
 }
@@ -29,6 +30,14 @@ export function takePendingOpenFolders(): Promise<string[]> {
 
 export function writeToSession(sessionId: string, data: string): Promise<void> {
   return call<void>("write_to_session", { sessionId, data });
+}
+
+export function silentCdSession(
+  sessionId: string,
+  path: string,
+  clearScreen = false,
+): Promise<void> {
+  return call<void>("silent_cd_session", { sessionId, path, clearScreen });
 }
 
 export function resizeSession(sessionId: string, cols: number, rows: number): Promise<void> {
@@ -71,8 +80,9 @@ export function onSessionExited(sessionId: string, handler: () => void): Promise
   return subscribe<boolean>(`term:${sessionId}:exited`, () => handler());
 }
 
-export function openSettingsWindow(): Promise<void> {
-  return call<void>("open_settings_window");
+export function openSettingsWindow(tab?: "ai"): Promise<void> {
+  if (tab) localStorage.setItem("termifai:settings-target-tab", tab);
+  return call<void>("open_settings_window", { tab: tab ?? null });
 }
 
 export function quitApp(): Promise<void> {

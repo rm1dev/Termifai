@@ -39,9 +39,11 @@ pub struct Host {
     // اسکرول‌بک لوکال ناقص می‌شه — برای همین پیش‌فرض خاموشه.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resilient_session: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bastion: Option<super::bastion::HostBastionMeta>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OsKind {
     Ubuntu,
@@ -68,6 +70,8 @@ pub struct HostGroup {
     pub parent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bastion: Option<super::bastion::GroupBastionMeta>,
 }
 
 fn default_version() -> u32 {
@@ -158,6 +162,7 @@ mod tests {
             updated_at: None,
             sync_server: None,
             resilient_session: None,
+            bastion: None,
         }
     }
 
@@ -175,12 +180,14 @@ mod tests {
                     name: "root".into(),
                     parent_id: None,
                     updated_at: None,
+                    bastion: None,
                 },
                 HostGroup {
                     id: "g-child".into(),
                     name: "child".into(),
                     parent_id: Some("g-root".into()),
                     updated_at: None,
+                    bastion: None,
                 },
             ],
             crypto: None,

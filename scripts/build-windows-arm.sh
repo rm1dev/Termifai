@@ -5,6 +5,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET="aarch64-pc-windows-msvc"
+# cargo-xwin 0.23 fails to parse Win11SDK_10.0.26100 (.msi layout); pin 10.0.22621 by default.
+export XWIN_SDK_VERSION="${XWIN_SDK_VERSION:-10.0.22621}"
 
 if ! command -v cargo-xwin >/dev/null 2>&1; then
   echo "error: cargo-xwin is required (install: cargo install --locked cargo-xwin)" >&2
@@ -55,4 +57,4 @@ export PATH="$SHIM_DIR:$PATH"
 
 bash "$ROOT/scripts/build-termifaid.sh" "$TARGET"
 cd "$ROOT"
-exec tauri build --runner cargo-xwin --target "$TARGET" --bundles nsis
+exec bash "$ROOT/scripts/tauri-build.sh" --runner cargo-xwin --target "$TARGET" --bundles nsis

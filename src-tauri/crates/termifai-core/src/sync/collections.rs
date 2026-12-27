@@ -8,14 +8,14 @@
 
 use crate::crypto::VaultKey;
 use crate::model::forwards::PortForwardRule;
+use crate::model::homai::HomaiChat;
 use crate::model::hosts::{Host, HostGroup};
 use crate::model::snippets::{Snippet, SnippetGroup};
 use crate::model::ssh_keys::SshKey;
 use crate::model::tombstones::Tombstone;
 use crate::sync::backend::SyncError;
 use crate::sync::payload::{
-    decrypt_payload, encrypt_payload, sha256_hex, SyncPayload,
-    PAYLOAD_FORMAT_VERSION,
+    decrypt_payload, encrypt_payload, sha256_hex, SyncPayload, PAYLOAD_FORMAT_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -26,6 +26,8 @@ pub const MANIFEST_FORMAT_V2: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CollectionKind {
+    HomaiMemories,
+    HomaiChats,
     Hosts,
     Groups,
     Snippets,
@@ -37,7 +39,9 @@ pub enum CollectionKind {
 }
 
 impl CollectionKind {
-    pub const ALL: [CollectionKind; 8] = [
+    pub const ALL: [CollectionKind; 10] = [
+        CollectionKind::HomaiMemories,
+        CollectionKind::HomaiChats,
         CollectionKind::Hosts,
         CollectionKind::Groups,
         CollectionKind::Snippets,
@@ -50,6 +54,8 @@ impl CollectionKind {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            CollectionKind::HomaiMemories => "homaiMemories",
+            CollectionKind::HomaiChats => "homaiChats",
             CollectionKind::Hosts => "hosts",
             CollectionKind::Groups => "groups",
             CollectionKind::Snippets => "snippets",
@@ -65,6 +71,8 @@ impl CollectionKind {
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
+            "homaiMemories" => Some(Self::HomaiMemories),
+            "homaiChats" => Some(Self::HomaiChats),
             "hosts" => Some(Self::Hosts),
             "groups" => Some(Self::Groups),
             "snippets" => Some(Self::Snippets),
@@ -110,6 +118,11 @@ pub type CollectionIndex = BTreeMap<String, CollectionMeta>;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct CanonicalHomaiChats<'a> {
+    homai_chats: &'a [HomaiChat],
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CanonicalHosts<'a> {
     hosts: &'a [Host],
 }
@@ -145,8 +158,17 @@ struct CanonicalTombstones<'a> {
 }
 
 /// Plaintext JSON for one collection (before AEAD).
-pub fn collection_plaintext(kind: CollectionKind, payload: &SyncPayload) -> Result<Vec<u8>, SyncError> {
+pub fn collection_plaintext(
+    kind: CollectionKind,
+    payload: &SyncPayload,
+) -> Result<Vec<u8>, SyncError> {
     let value = match kind {
+        CollectionKind::HomaiMemories => {
+            serde_json::to_vec(&serde_json::json!({"homaiMemories": payload.homai_memories}))
+        }
+        CollectionKind::HomaiChats => serde_json::to_vec(&CanonicalHomaiChats {
+            homai_chats: &payload.homai_chats,
+        }),
         CollectionKind::Hosts => serde_json::to_vec(&CanonicalHosts {
             hosts: &payload.hosts,
         }),
@@ -174,11 +196,16 @@ pub fn collection_plaintext(kind: CollectionKind, payload: &SyncPayload) -> Resu
     Ok(value)
 }
 
-pub fn collection_content_hash(kind: CollectionKind, payload: &SyncPayload) -> Result<String, SyncError> {
+pub fn collection_content_hash(
+    kind: CollectionKind,
+    payload: &SyncPayload,
+) -> Result<String, SyncError> {
     Ok(sha256_hex(&collection_plaintext(kind, payload)?))
 }
 
-pub fn build_collection_hashes(payload: &SyncPayload) -> Result<BTreeMap<CollectionKind, String>, SyncError> {
+pub fn build_collection_hashes(
+    payload: &SyncPayload,
+) -> Result<BTreeMap<CollectionKind, String>, SyncError> {
     let mut map = BTreeMap::new();
     for kind in CollectionKind::ALL {
         if kind == CollectionKind::SshKeys && payload.ssh_keys.is_none() {
@@ -218,6 +245,8 @@ pub fn decrypt_collection(
 
 fn apply_collection_to_payload(kind: CollectionKind, from: &SyncPayload, to: &mut SyncPayload) {
     match kind {
+        CollectionKind::HomaiMemories => to.homai_memories = from.homai_memories.clone(),
+        CollectionKind::HomaiChats => to.homai_chats = from.homai_chats.clone(),
         CollectionKind::Hosts => to.hosts = from.hosts.clone(),
         CollectionKind::Groups => to.groups = from.groups.clone(),
         CollectionKind::Snippets => to.snippets = from.snippets.clone(),
@@ -284,5 +313,81 @@ mod tests {
         let bytes = encrypt_collection(&key, CollectionKind::Hosts, &payload).unwrap();
         let back = decrypt_collection(&key, CollectionKind::Hosts, &bytes).unwrap();
         assert!(back.hosts.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod homai_tests {
+    use super::*;
+    use crate::model::homai::HomaiMemory;
+    use crate::sync::payload::{derive_sync_key, random_sync_salt};
+
+    #[test]
+    fn encrypted_memory_collection_roundtrips_without_other_collections() {
+        let key = derive_sync_key("test-password", &random_sync_salt()).unwrap();
+        let mut payload = SyncPayload::default();
+        payload.homai_memories.push(HomaiMemory {
+            id: "memory-1".into(),
+            content: "Prefer concise responses".into(),
+            host_id: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        });
+        let kind = CollectionKind::HomaiMemories;
+        let blob = encrypt_collection(&key, kind, &payload).unwrap();
+        assert!(!String::from_utf8_lossy(&blob).contains("Prefer concise"));
+        let back = decrypt_collection(&key, kind, &blob).unwrap();
+        assert_eq!(back.homai_memories, payload.homai_memories);
+        assert!(back.hosts.is_empty());
+        assert_ne!(
+            collection_content_hash(kind, &payload).unwrap(),
+            collection_content_hash(kind, &SyncPayload::default()).unwrap()
+        );
+    }
+
+    #[test]
+    fn legacy_payload_defaults_to_empty_memory() {
+        let payload: SyncPayload = serde_json::from_str("{}").unwrap();
+        assert!(payload.homai_memories.is_empty());
+        assert!(payload.homai_chats.is_empty());
+        assert_eq!(
+            CollectionKind::from_str("homaiMemories"),
+            Some(CollectionKind::HomaiMemories)
+        );
+        assert_eq!(
+            CollectionKind::from_str("homaiChats"),
+            Some(CollectionKind::HomaiChats)
+        );
+    }
+
+    #[test]
+    fn encrypted_chats_collection_roundtrips_without_other_collections() {
+        use crate::model::homai::{HomaiChatRole, HomaiSavedMessage};
+        let key = derive_sync_key("test-password", &random_sync_salt()).unwrap();
+        let mut payload = SyncPayload::default();
+        payload.homai_chats.push(HomaiChat {
+            id: "chat-1".into(),
+            title: "Nginx debugging".into(),
+            host_id: Some("host-1".into()),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:01:00Z".into(),
+            messages: vec![HomaiSavedMessage {
+                role: HomaiChatRole::User,
+                content: "Check nginx status".into(),
+                interrupted: false,
+                provider: None,
+                model: None,
+            }],
+        });
+        let kind = CollectionKind::HomaiChats;
+        let blob = encrypt_collection(&key, kind, &payload).unwrap();
+        assert!(!String::from_utf8_lossy(&blob).contains("Nginx debugging"));
+        let back = decrypt_collection(&key, kind, &blob).unwrap();
+        assert_eq!(back.homai_chats, payload.homai_chats);
+        assert!(back.hosts.is_empty());
+        assert_ne!(
+            collection_content_hash(kind, &payload).unwrap(),
+            collection_content_hash(kind, &SyncPayload::default()).unwrap()
+        );
     }
 }

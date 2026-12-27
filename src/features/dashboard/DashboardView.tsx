@@ -1,5 +1,6 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { call } from "@/lib/api/transport";
+import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import { listHosts } from "@/lib/api/hosts";
+import { HOSTS_CHANGED_EVENT } from "@/lib/api/bastion";
 import {
   Activity,
   ArrowDownToLine,
@@ -10,6 +11,7 @@ import {
   Container,
   Cpu,
   Download,
+  ExternalLink,
   Folder,
   HardDrive,
   List,
@@ -17,6 +19,7 @@ import {
   Search,
   Server,
   Upload,
+  X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -41,6 +44,7 @@ import {
 } from "recharts";
 import type { Host, HostGroup } from "@/components/app/types";
 import { useDashboard, useHostDetail, fmtBytes, fmtUptime, type HostStatusEntry, type HostPhase, type ContainerSummary, type CoreMetrics } from "@/lib/dashboard";
+import { filterDashboardHosts } from "./dashboard-utils";
 
 function CircularGauge({ value, label }: { value: number; label: string }) {
   const r = 24;
@@ -249,36 +253,66 @@ function ContainerSummaryBadge({ summary }: { summary: ContainerSummary }) {
   );
 }
 
-export function DashboardView() {
+export function DashboardView({
+  onOpenHostTab,
+}: {
+  onOpenHostTab?: (host: Host) => void;
+} = {}) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
   const [hosts, setHosts] = useState<Host[]>([]);
   const [groups, setGroups] = useState<HostGroup[]>([]);
   const [hostsLoaded, setHostsLoaded] = useState(false);
 
   // Load hosts that have showStatusInDashboard enabled
   useEffect(() => {
-    call<{ hosts: Host[]; groups: HostGroup[] }>("list_hosts")
-      .then((v) => {
-        setHosts(v.hosts.filter((h) => h.showStatusInDashboard !== false));
-        setGroups(v.groups || []);
-        setHostsLoaded(true);
-      })
-      .catch(console.error);
+    let cancelled = false;
+    const loadHosts = () => {
+      listHosts()
+        .then((v) => {
+          if (cancelled) return;
+          setHosts(v.hosts.filter((h) => h.showStatusInDashboard !== false));
+          setGroups(v.groups || []);
+          setHostsLoaded(true);
+        })
+        .catch(console.error);
+    };
+    loadHosts();
+    window.addEventListener(HOSTS_CHANGED_EVENT, loadHosts);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(HOSTS_CHANGED_EVENT, loadHosts);
+    };
   }, []);
 
   const hostIds = hosts.map((h) => h.id);
   // Pass null until the host list has actually loaded — an empty array during that
   // window would otherwise look like "all hosts were removed" to the store.
-  const { stats, status } = useDashboard(hostsLoaded ? hostIds : null);
+  const { stats, status, reconnect } = useDashboard(hostsLoaded ? hostIds : null);
+
+  const filteredHosts = useMemo(
+    () => filterDashboardHosts(hosts, groups, stats, searchQuery),
+    [hosts, groups, stats, searchQuery],
+  );
+  const normalizedQuery = searchQuery.trim();
 
   if (selectedId) {
     const selectedHost = hosts.find((h) => h.id === selectedId);
     if (selectedHost) {
       return (
         <HostDashboardView
+          key={selectedHost.id}
           host={selectedHost}
           hostStatus={status[selectedId]}
           onBack={() => setSelectedId(null)}
+          onOpenInNewTab={
+            onOpenHostTab
+              ? () => {
+                  onOpenHostTab(selectedHost);
+                  setSelectedId(null);
+                }
+              : undefined
+          }
         />
       );
     }
@@ -292,20 +326,50 @@ export function DashboardView() {
     const containerSummary = poll?.containerSummary ?? null;
 
     return (
-      <button
+      <div
         key={host.id}
-        type="button"
-        onClick={() => setSelectedId(host.id)}
+        role="button"
+        tabIndex={0}
+        onClick={(e) => {
+          if ((e.metaKey || e.ctrlKey) && onOpenHostTab) {
+            e.preventDefault();
+            onOpenHostTab(host);
+            return;
+          }
+          setSelectedId(host.id);
+        }}
+        onMouseDown={(e) => {
+          if (e.button === 1 && onOpenHostTab) {
+            e.preventDefault();
+          }
+        }}
+        onAuxClick={(e) => {
+          if (e.button === 1 && onOpenHostTab) {
+            e.preventDefault();
+            onOpenHostTab(host);
+          }
+        }}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            if ((e.metaKey || e.ctrlKey) && onOpenHostTab) {
+              onOpenHostTab(host);
+            } else {
+              setSelectedId(host.id);
+            }
+          }
+        }}
         title={phase === "offline" ? (hostStatus?.error ?? undefined) : undefined}
-        className="rounded-xl border border-border bg-[var(--color-surface)] p-4 text-left transition hover:border-primary/60 hover:bg-[var(--color-surface)]/80 focus:outline-none focus:ring-2 focus:ring-primary/40"
+        className="cursor-pointer rounded-xl border border-border bg-[var(--color-surface)] p-4 text-left transition hover:border-primary/60 hover:bg-[var(--color-surface)]/80 focus:outline-none focus:ring-2 focus:ring-primary/40"
       >
         {/* Header */}
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <span className="text-sm font-semibold text-foreground">{host.name}</span>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="truncate text-sm font-semibold text-foreground">{host.name}</span>
             {containerSummary && <ContainerSummaryBadge summary={containerSummary} />}
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             <span className={`h-2 w-2 rounded-full ${statusDotClass(phase)}`} />
             <span
               className={`text-xs font-mono tabular-nums ${
@@ -316,6 +380,20 @@ export function DashboardView() {
             >
               {statusLabel(phase, hostStatus)}
             </span>
+            {onOpenHostTab && (
+              <button
+                type="button"
+                title="Open dashboard in new tab"
+                aria-label={`Open ${host.name} dashboard in new tab`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenHostTab(host);
+                }}
+                className="ml-0.5 flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground/70 transition-colors hover:bg-[var(--color-surface-2)] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
 
@@ -357,19 +435,19 @@ export function DashboardView() {
             ]}
           />
         </div>
-      </button>
+      </div>
     );
   };
 
   const hasHostsInGroup = (gId: string): boolean => {
-    if (hosts.some(h => h.groupId === gId)) return true;
+    if (filteredHosts.some(h => h.groupId === gId)) return true;
     const subs = groups.filter(g => g.parentId === gId);
     return subs.some(sub => hasHostsInGroup(sub.id));
   };
 
   const renderGroupDashboard = (groupId: string | null, depth: number): React.ReactNode => {
     const subGroups = groups.filter(g => g.parentId === groupId);
-    const groupHosts = hosts.filter(h => groupId ? h.groupId === groupId : !h.groupId);
+    const groupHosts = filteredHosts.filter(h => groupId ? h.groupId === groupId : !h.groupId);
 
     const hasSubgroupContent = subGroups.some(sg => hasHostsInGroup(sg.id));
     const hasDirectHosts = groupHosts.length > 0;
@@ -404,45 +482,103 @@ export function DashboardView() {
 
   const total = hosts.length;
   const online = hosts.filter((h) => status[h.id]?.phase === "online").length;
-  const offline = hosts.filter((h) => status[h.id]?.phase === "offline").length;
+  const offlineHosts = hosts.filter((h) => status[h.id]?.phase === "offline");
+  const offline = offlineHosts.length;
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-y-auto p-5">
-      {/* Summary stats */}
-      <div className="mb-5 grid grid-cols-3 gap-2 sm:gap-4">
-        <div className="rounded-xl border border-border bg-[var(--color-surface)] p-4">
-          <div className="text-xs text-muted-foreground">Total Servers</div>
-          <div className="mt-1 flex items-center gap-2">
-            <span className="h-2.5 w-2.5 rounded-full bg-[oklch(0.65_0.15_230)]" />
-            <span className="text-xl font-bold text-foreground">{total}</span>
-          </div>
-        </div>
-        <div className="rounded-xl border border-border bg-[var(--color-surface)] p-4">
-          <div className="text-xs text-muted-foreground">Online Servers</div>
-          <div className="mt-1 flex items-center gap-2">
-            <span className="h-2.5 w-2.5 rounded-full bg-[oklch(0.65_0.18_145)]" />
-            <span className="text-xl font-bold text-foreground">{online}</span>
-          </div>
-        </div>
-        <div className="rounded-xl border border-border bg-[var(--color-surface)] p-4">
-          <div className="text-xs text-muted-foreground">Offline Servers</div>
-          <div className="mt-1 flex items-center gap-2">
-            <span className="h-2.5 w-2.5 rounded-full bg-[oklch(0.65_0.2_25)]" />
-            <span className="text-xl font-bold text-foreground">{offline}</span>
-          </div>
+    <div className="flex h-full min-h-0 flex-1 flex-col">
+      {/* Search bar */}
+      <div className="flex items-center gap-2 border-b border-border px-4 py-3">
+        <div className="flex h-9 flex-1 items-center gap-2 rounded-md border border-border bg-[var(--color-surface)] px-3 focus-within:ring-2 focus-within:ring-ring/40">
+          <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && searchQuery) {
+                e.stopPropagation();
+                setSearchQuery("");
+              }
+            }}
+            placeholder="Search hosts by name, hostname, user, IP, tag, or group…"
+            aria-label="Search dashboard hosts"
+            className="h-full min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
+          />
+          {normalizedQuery && (
+            <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
+              {filteredHosts.length}/{hosts.length}
+            </span>
+          )}
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery("")}
+              aria-label="Clear search"
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-[var(--color-surface-2)] hover:text-foreground"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
-      {hosts.length === 0 && (
-        <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
-          No hosts configured for dashboard display.
-          <br />
-          Enable "Show in Dashboard" in host settings.
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-5">
+        {/* Summary stats */}
+        <div className="mb-5 grid grid-cols-3 gap-2 sm:gap-4">
+          <div className="rounded-xl border border-border bg-[var(--color-surface)] p-4">
+            <div className="text-xs text-muted-foreground">Total Servers</div>
+            <div className="mt-1 flex items-center gap-2">
+              <span className="h-2.5 w-2.5 rounded-full bg-[oklch(0.65_0.15_230)]" />
+              <span className="text-xl font-bold text-foreground">{total}</span>
+            </div>
+          </div>
+          <div className="rounded-xl border border-border bg-[var(--color-surface)] p-4">
+            <div className="text-xs text-muted-foreground">Online Servers</div>
+            <div className="mt-1 flex items-center gap-2">
+              <span className="h-2.5 w-2.5 rounded-full bg-[oklch(0.65_0.18_145)]" />
+              <span className="text-xl font-bold text-foreground">{online}</span>
+            </div>
+          </div>
+          <div className="rounded-xl border border-border bg-[var(--color-surface)] p-4">
+            <div className="text-xs text-muted-foreground">Offline Servers</div>
+            <div className="mt-1 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="h-2.5 w-2.5 rounded-full bg-[oklch(0.65_0.2_25)]" />
+                <span className="text-xl font-bold text-foreground">{offline}</span>
+              </div>
+              {offline > 0 && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2.5 text-xs"
+                  onClick={() => reconnect(offlineHosts.map((h) => h.id))}
+                >
+                  Reconnect
+                </Button>
+              )}
+            </div>
+          </div>
         </div>
-      )}
 
-      {/* Server cards */}
-      {renderGroupDashboard(null, 0)}
+        {hostsLoaded && hosts.length === 0 ? (
+          <div className="flex flex-1 items-center justify-center text-center text-sm text-muted-foreground">
+            No hosts configured for dashboard display.
+            <br />
+            Enable "Show in Dashboard" in host settings.
+          </div>
+        ) : hostsLoaded && filteredHosts.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border p-10 text-center text-sm text-muted-foreground">
+            <span>No hosts match "{normalizedQuery}"</span>
+            <Button variant="outline" size="sm" onClick={() => setSearchQuery("")}>
+              Clear search
+            </Button>
+          </div>
+        ) : (
+          /* Server cards */
+          renderGroupDashboard(null, 0)
+        )}
+      </div>
     </div>
   );
 }
@@ -760,7 +896,7 @@ function SectionLabel({
 /** Zero-value container card shown while the per-container list is still loading but we
  *  already know (from containerSummary) how many containers to expect — same "structure
  *  exists, data is zero" pattern as the overview cards, no shimmer. */
-function ContainerPlaceholderCard({ index }: { index: number }) {
+function ContainerPlaceholderCard({ index, idPrefix }: { index: number; idPrefix: string }) {
   return (
     <div className="relative overflow-hidden rounded-xl border border-border bg-background/40 p-3">
       <div aria-hidden className="absolute inset-y-0 left-0 w-[3px]" style={{ background: "var(--color-border)" }} />
@@ -772,8 +908,8 @@ function ContainerPlaceholderCard({ index }: { index: number }) {
         </div>
       </div>
       <div className="mt-2.5 flex items-start gap-2.5">
-        <RingGauge value={0} label="CPU" gradientId={`g-cpu-ph-${index}`} size={40} stroke={5} />
-        <RingGauge value={0} label="RAM" gradientId={`g-ram-ph-${index}`} size={40} stroke={5} />
+        <RingGauge value={0} label="CPU" gradientId={`${idPrefix}-g-cpu-ph-${index}`} size={40} stroke={5} />
+        <RingGauge value={0} label="RAM" gradientId={`${idPrefix}-g-ram-ph-${index}`} size={40} stroke={5} />
         <IoStat
           label="Network"
           rows={[
@@ -793,19 +929,32 @@ function ContainerPlaceholderCard({ index }: { index: number }) {
   );
 }
 
-function HostDashboardView({
+const LOAD_CHART_MARGIN = { top: 6, right: 8, left: 0, bottom: 0 };
+const AXIS_TICK_STYLE = { fontSize: 9, fill: "var(--color-muted-foreground)" };
+const LOAD_TOOLTIP_CONTENT_STYLE = {
+  background: "var(--color-surface)",
+  border: "1px solid var(--color-border)",
+  borderRadius: 8,
+  fontSize: 11,
+};
+
+export function HostDashboardView({
   host,
-  hostStatus,
+  hostStatus: hostStatusProp,
   onBack,
+  onOpenInNewTab,
 }: {
   host: Host;
   hostStatus?: HostStatusEntry;
-  onBack: () => void;
+  onBack?: () => void;
+  onOpenInNewTab?: () => void;
 }) {
+  const svgUid = useId().replace(/:/g, "");
   // detail comes straight from the shared dashboardStore — already seeded from the
   // overview poll, so it's non-null the moment any poll for this host has landed,
   // even before this view mounts.
-  const { detail: poll } = useHostDetail(host.id);
+  const { detail: poll, status: storeStatus, reconnect } = useHostDetail(host.id);
+  const hostStatus = storeStatus ?? hostStatusProp;
   const sys = poll?.system ?? null;
   const pollProcesses = poll?.processes ?? null;
   const pollContainers = poll?.containers ?? null; // null until the per-container list has loaded
@@ -867,19 +1016,22 @@ function HostDashboardView({
   const diskTotalGb = sys ? sys.diskTotalKb / 1_048_576 : 0;
   const diskUsedGb = sys ? sys.diskUsedKb / 1_048_576 : 0;
 
-  const memData = [
-    { name: "Used", value: memUsedGb || 0.001, fill: "oklch(0.7 0.28 320)" },
-    { name: "Cached", value: memCachedGb || 0.001, fill: "oklch(0.55 0.18 320)" },
-    { name: "Free", value: memFree || 0.001, fill: "var(--color-border)" },
-  ];
+  const memData = useMemo(
+    () => [
+      { name: "Used", value: memUsedGb || 0.001, fill: "oklch(0.7 0.28 320)" },
+      { name: "Cached", value: memCachedGb || 0.001, fill: "oklch(0.55 0.18 320)" },
+      { name: "Free", value: memFree || 0.001, fill: "var(--color-border)" },
+    ],
+    [memUsedGb, memCachedGb, memFree],
+  );
 
   return (
     // Native overflow scroll, NOT Radix ScrollArea: its viewport wraps content in a
     // `display:table` div whose width tracks content max-content. Combined with the fixed
     // pixel width recharts leaves on its rendered SVG, that deadlocks window shrinking
     // (everything grows fine, nothing ever shrinks until a remount re-measures).
-    <div className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-[1400px] space-y-4 p-4 sm:space-y-5 sm:p-6">
+    <div className="@container h-full min-h-0 w-full min-w-0 flex-1 overflow-y-auto">
+      <div className="mx-auto w-full max-w-[1400px] space-y-4 p-4 @[600px]:space-y-5 @[600px]:p-6">
         {/* ─── HERO IDENTITY BAR ───────────────────────────────────── */}
         <header className="relative overflow-hidden rounded-2xl border border-border bg-[var(--color-surface)] p-4 sm:p-5">
           <div
@@ -892,15 +1044,17 @@ function HostDashboardView({
           />
           <div className="flex flex-wrap items-center justify-between gap-4 sm:gap-6">
             <div className="flex min-w-0 items-center gap-3 sm:gap-4">
-              <Button
-                variant="outline"
-                size="icon"
-                className="h-9 w-9 shrink-0 border-border bg-background"
-                onClick={onBack}
-                aria-label="Back"
-              >
-                <ArrowLeft className="h-4 w-4" />
-              </Button>
+              {onBack && (
+                <Button
+                  variant="outline"
+                  size="icon"
+                  className="h-9 w-9 shrink-0 border-border bg-background"
+                  onClick={onBack}
+                  aria-label="Back"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                </Button>
+              )}
 
               <div
                 className="hidden h-14 w-14 shrink-0 items-center justify-center rounded-xl border border-border bg-background shadow-inner sm:flex"
@@ -954,15 +1108,45 @@ function HostDashboardView({
 
             {/* Grows to a full evenly-spread row when it wraps under the title on
                 narrow screens; compact pill on desktop. */}
-            <div className="flex flex-1 items-center justify-around gap-3 rounded-xl border border-border bg-background/60 px-4 py-2.5 sm:gap-5 lg:flex-none lg:justify-start">
-              <MiniGauge value={sys?.cpuPct ?? 0} label="CPU" color="var(--color-brand-cyan)" />
-              <span className="h-9 w-px bg-border" />
-              <MiniGauge value={memUsedPct} label="RAM" color="oklch(0.7 0.28 320)" />
-              <span className="h-9 w-px bg-border" />
-              <MiniGauge value={diskPct} label="Disk" color="var(--color-brand-yellow)" />
+            <div className="flex flex-1 items-center gap-3 @[720px]:flex-none">
+              <div className="flex flex-1 items-center justify-around gap-3 rounded-xl border border-border bg-background/60 px-4 py-2.5 @[500px]:gap-5 @[720px]:flex-none @[720px]:justify-start">
+                <MiniGauge value={sys?.cpuPct ?? 0} label="CPU" color="var(--color-brand-cyan)" />
+                <span className="h-9 w-px bg-border" />
+                <MiniGauge value={memUsedPct} label="RAM" color="oklch(0.7 0.28 320)" />
+                <span className="h-9 w-px bg-border" />
+                <MiniGauge value={diskPct} label="Disk" color="var(--color-brand-yellow)" />
+              </div>
+              {onOpenInNewTab && (
+                <Button
+                  variant="outline"
+                  size="icon"
+                  className="h-9 w-9 shrink-0 border-border bg-background"
+                  onClick={onOpenInNewTab}
+                  title="Open in new tab"
+                  aria-label="Open in new tab"
+                >
+                  <ExternalLink className="h-4 w-4" />
+                </Button>
+              )}
             </div>
           </div>
         </header>
+
+        {phase === "offline" && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[oklch(0.55_0.2_25)]/40 bg-[oklch(0.55_0.2_25)]/10 px-4 py-2.5 text-xs text-[oklch(0.75_0.16_25)]">
+            <span className="min-w-0 break-words">
+              {hostStatus?.error || "Unable to connect to host."}
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 shrink-0 border-[oklch(0.55_0.2_25)]/40 bg-transparent text-xs hover:bg-[oklch(0.55_0.2_25)]/20"
+              onClick={reconnect}
+            >
+              Reconnect
+            </Button>
+          </div>
+        )}
 
         {/* ─── CPU USAGE ──────────────────────────────────────────── */}
         <CpuUsageChart
@@ -973,10 +1157,9 @@ function HostDashboardView({
         />
 
         {/* ─── CPU LOAD CHART + PROCESSES ─────────────────────────── */}
-        {/* Window minimum is 900px, so this pair is always side by side */}
-        <div className="grid grid-cols-12 gap-5">
+        <div className="grid grid-cols-1 gap-4 @[760px]:grid-cols-12 @[760px]:gap-5">
           {/* min-w-0: let the grid item shrink below the chart SVG's last rendered width */}
-          <section className="col-span-7 flex min-w-0 flex-col rounded-2xl border border-border bg-[var(--color-surface)] p-5">
+          <section className="flex min-w-0 flex-col rounded-2xl border border-border bg-[var(--color-surface)] p-4 @[600px]:p-5 @[760px]:col-span-7">
             <SectionLabel
               color="var(--color-brand-yellow)"
               icon={Activity}
@@ -1001,20 +1184,20 @@ function HostDashboardView({
                 </div>
               }
             />
-            {/* Row height is driven by the fixed-height processes table beside it */}
-            <div className="min-h-0 w-full flex-1">
+            {/* Explicit height when stacked in single column inside narrow split panes */}
+            <div className="h-[220px] w-full @[760px]:h-auto @[760px]:min-h-[200px] @[760px]:flex-1">
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={loadHistory} margin={{ top: 6, right: 8, left: 0, bottom: 0 }}>
+                <AreaChart data={loadHistory} margin={LOAD_CHART_MARGIN}>
                   <defs>
-                    <linearGradient id="g1m" x1="0" y1="0" x2="0" y2="1">
+                    <linearGradient id={`${svgUid}-g1m`} x1="0" y1="0" x2="0" y2="1">
                       <stop offset="0%" stopColor="var(--color-brand-red)" stopOpacity={0.45} />
                       <stop offset="100%" stopColor="var(--color-brand-red)" stopOpacity={0} />
                     </linearGradient>
-                    <linearGradient id="g5m" x1="0" y1="0" x2="0" y2="1">
+                    <linearGradient id={`${svgUid}-g5m`} x1="0" y1="0" x2="0" y2="1">
                       <stop offset="0%" stopColor="var(--color-brand-cyan)" stopOpacity={0.35} />
                       <stop offset="100%" stopColor="var(--color-brand-cyan)" stopOpacity={0} />
                     </linearGradient>
-                    <linearGradient id="g15m" x1="0" y1="0" x2="0" y2="1">
+                    <linearGradient id={`${svgUid}-g15m`} x1="0" y1="0" x2="0" y2="1">
                       <stop offset="0%" stopColor="oklch(0.85 0.17 95)" stopOpacity={0.18} />
                       <stop offset="100%" stopColor="oklch(0.85 0.17 95)" stopOpacity={0} />
                     </linearGradient>
@@ -1022,33 +1205,26 @@ function HostDashboardView({
                   <CartesianGrid strokeDasharray="2 4" stroke="var(--color-border)" vertical={false} />
                   <XAxis
                     dataKey="t"
-                    tick={{ fontSize: 9, fill: "var(--color-muted-foreground)" }}
+                    tick={AXIS_TICK_STYLE}
                     tickLine={false}
                     axisLine={false}
                   />
                   <YAxis
-                    tick={{ fontSize: 9, fill: "var(--color-muted-foreground)" }}
+                    tick={AXIS_TICK_STYLE}
                     tickLine={false}
                     axisLine={false}
                     width={28}
                   />
-                  <RTooltip
-                    contentStyle={{
-                      background: "var(--color-surface)",
-                      border: "1px solid var(--color-border)",
-                      borderRadius: 8,
-                      fontSize: 11,
-                    }}
-                  />
-                  <Area type="monotone" dataKey="m1" stroke="var(--color-brand-red)" fill="url(#g1m)" strokeWidth={2} />
-                  <Area type="monotone" dataKey="m5" stroke="var(--color-brand-cyan)" fill="url(#g5m)" strokeWidth={2} />
-                  <Area type="monotone" dataKey="m15" stroke="var(--color-brand-yellow)" fill="url(#g15m)" strokeWidth={1.5} strokeDasharray="3 3" />
+                  <RTooltip contentStyle={LOAD_TOOLTIP_CONTENT_STYLE} />
+                  <Area type="monotone" dataKey="m1" stroke="var(--color-brand-red)" fill={`url(#${svgUid}-g1m)`} strokeWidth={2} />
+                  <Area type="monotone" dataKey="m5" stroke="var(--color-brand-cyan)" fill={`url(#${svgUid}-g5m)`} strokeWidth={2} />
+                  <Area type="monotone" dataKey="m15" stroke="var(--color-brand-yellow)" fill={`url(#${svgUid}-g15m)`} strokeWidth={1.5} strokeDasharray="3 3" />
                 </AreaChart>
               </ResponsiveContainer>
             </div>
           </section>
 
-          <section className="col-span-5 min-w-0 overflow-hidden rounded-2xl border border-border bg-[var(--color-surface)]">
+          <section className="min-w-0 overflow-hidden rounded-2xl border border-border bg-[var(--color-surface)] @[760px]:col-span-5">
             <div className="px-4 pt-4 pb-2">
               <SectionLabel
                 color="var(--color-brand-red)"
@@ -1139,9 +1315,9 @@ function HostDashboardView({
         </div>
 
         {/* ─── MEMORY · NETWORK · STORAGE BENTO ───────────────────── */}
-        <div className="grid grid-cols-2 gap-5 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 @[560px]:grid-cols-2 @[560px]:gap-5 @[900px]:grid-cols-3">
           {/* Memory */}
-          <section className="rounded-2xl border border-border bg-[var(--color-surface)] p-5">
+          <section className="rounded-2xl border border-border bg-[var(--color-surface)] p-4 @[600px]:p-5">
             <SectionLabel color="oklch(0.7 0.28 320)" icon={Activity} title="Memory" />
             <div className="flex items-center gap-5">
               <div className="relative h-[120px] w-[120px] shrink-0">
@@ -1230,8 +1406,8 @@ function HostDashboardView({
             </div>
           </section>
 
-          {/* Storage — spans the full second row in the 2-col layout below lg */}
-          <section className="col-span-2 rounded-2xl border border-border bg-[var(--color-surface)] p-4 lg:col-span-1">
+          {/* Storage — spans the full second row in the 2-col layout below 900px */}
+          <section className="rounded-2xl border border-border bg-[var(--color-surface)] p-4 @[560px]:col-span-2 @[900px]:col-span-1">
             <SectionLabel
               color="var(--color-brand-green)"
               icon={HardDrive}
@@ -1241,7 +1417,7 @@ function HostDashboardView({
               <RingGauge
                 value={diskPct}
                 label="DISK"
-                gradientId="g-disk"
+                gradientId={`${svgUid}-g-disk`}
                 size={52}
                 stroke={5}
               />
@@ -1329,9 +1505,9 @@ function HostDashboardView({
             />
             {pollContainers === null ? (
               containerSummary && containerSummary.running + containerSummary.stopped > 0 ? (
-                <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+                <div className="grid grid-cols-1 gap-3 @[500px]:grid-cols-2 @[1060px]:grid-cols-4">
                   {Array.from({ length: containerSummary.running + containerSummary.stopped }).map((_, i) => (
-                    <ContainerPlaceholderCard key={i} index={i} />
+                    <ContainerPlaceholderCard key={i} index={i} idPrefix={svgUid} />
                   ))}
                 </div>
               ) : (
@@ -1340,7 +1516,7 @@ function HostDashboardView({
             ) : pollContainers.length === 0 ? (
               <div className="py-8 text-center text-sm text-muted-foreground">No containers found.</div>
             ) : (
-              <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+              <div className="grid grid-cols-1 gap-3 @[500px]:grid-cols-2 @[1060px]:grid-cols-4">
                 {pollContainers.map((c) => {
                   const isUp = c.state === "running";
                   const memPct = c.memLimitBytes > 0 ? (c.memUsedBytes / c.memLimitBytes) * 100 : 0;
@@ -1389,8 +1565,8 @@ function HostDashboardView({
                       </div>
                       {/* Row 2 — all four stats on a single compact line */}
                       <div className="mt-2.5 flex items-start gap-2.5">
-                        <RingGauge value={c.cpuPct} label="CPU" gradientId={`g-cpu-${c.id}`} size={40} stroke={5} />
-                        <RingGauge value={memPct} label="RAM" gradientId={`g-ram-${c.id}`} size={40} stroke={5} />
+                        <RingGauge value={c.cpuPct} label="CPU" gradientId={`${svgUid}-g-cpu-${c.id}`} size={40} stroke={5} />
+                        <RingGauge value={memPct} label="RAM" gradientId={`${svgUid}-g-ram-${c.id}`} size={40} stroke={5} />
                         <IoStat
                           label="Network"
                           rows={[
@@ -1419,6 +1595,65 @@ function HostDashboardView({
 }
 
 
+
+export function HostDashboardTabView({
+  hostId,
+  initialHost,
+  onClose,
+}: {
+  hostId: string;
+  initialHost?: Host;
+  onClose?: () => void;
+}) {
+  const [host, setHost] = useState<Host | null>(initialHost ?? null);
+  const [loaded, setLoaded] = useState(Boolean(initialHost));
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadHost = () => {
+      listHosts()
+        .then((v) => {
+          if (cancelled) return;
+          const found = v.hosts.find((h) => h.id === hostId) ?? null;
+          setHost(found);
+          setLoaded(true);
+        })
+        .catch((err) => {
+          console.error(err);
+          if (!cancelled) setLoaded(true);
+        });
+    };
+    loadHost();
+    window.addEventListener(HOSTS_CHANGED_EVENT, loadHost);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(HOSTS_CHANGED_EVENT, loadHost);
+    };
+  }, [hostId]);
+
+  if (!loaded && !host) {
+    return (
+      <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
+        Loading host…
+      </div>
+    );
+  }
+
+  if (!host) {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
+        <span>Host not found</span>
+        {onClose && (
+          <Button variant="outline" size="sm" onClick={onClose}>
+            Close tab
+          </Button>
+        )}
+      </div>
+    );
+  }
+
+  return <HostDashboardView key={host.id} host={host} />;
+}
 
 /* ---------------- Snippets view ---------------- */
 

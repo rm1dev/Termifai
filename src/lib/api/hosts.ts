@@ -9,6 +9,10 @@ export function saveHost(data: Omit<Host, "id">, id?: string): Promise<Host> {
   return call<Host>("save_host", { request: { ...data, id: id ?? null } });
 }
 
+export function duplicateHost(id: string): Promise<Host> {
+  return call<Host>("duplicate_host", { id });
+}
+
 export function removeHosts(ids: string[]): Promise<void> {
   return call<void>("remove_hosts", { ids });
 }

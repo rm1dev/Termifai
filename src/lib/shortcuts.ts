@@ -4,6 +4,9 @@ const isMac = typeof navigator !== "undefined" && navigator.platform.toLowerCase
 
 export type ShortcutActionId =
   | "new-terminal"
+  | "duplicate-tab"
+  | "split-horizontal"
+  | "split-vertical"
   | "close-tab"
   | "next-tab"
   | "previous-tab"
@@ -15,7 +18,8 @@ export type ShortcutActionId =
   | "clear-terminal"
   | "find-in-terminal"
   | "find-next"
-  | "find-previous";
+  | "find-previous"
+  | "toggle-floating-panel";
 
 export interface ShortcutBinding {
   key: string;
@@ -44,6 +48,24 @@ export const shortcutDefinitions: ShortcutDefinition[] = [
     label: "New terminal",
     description: "Open a new local terminal tab",
     defaultBinding: cmdOrCtrl("t", { code: "KeyT" }),
+  },
+  {
+    id: "duplicate-tab",
+    label: "Duplicate tab",
+    description: "Open a duplicate of the current tab",
+    defaultBinding: cmdOrCtrl("d", { shiftKey: true, code: "KeyD" }),
+  },
+  {
+    id: "split-horizontal",
+    label: "Split right",
+    description: "Split the active pane horizontally (side by side)",
+    defaultBinding: cmdOrCtrl("\\", { shiftKey: true, code: "Backslash" }),
+  },
+  {
+    id: "split-vertical",
+    label: "Split down",
+    description: "Split the active pane vertically (stacked)",
+    defaultBinding: cmdOrCtrl("-", { shiftKey: true, code: "Minus" }),
   },
   {
     id: "close-tab",
@@ -117,6 +139,12 @@ export const shortcutDefinitions: ShortcutDefinition[] = [
     description: "Jump to the previous find match in the terminal",
     defaultBinding: cmdOrCtrl("g", { shiftKey: true, code: "KeyG" }),
   },
+  {
+    id: "toggle-floating-panel",
+    label: "Toggle floating panel",
+    description: "Toggle the floating Terminal in SFTP or floating SFTP in a host terminal",
+    defaultBinding: binding("`", { ctrlKey: true, code: "Backquote" }),
+  },
 ];
 
 export const defaultShortcuts = shortcutDefinitions.reduce((acc, definition) => {
@@ -176,13 +204,31 @@ export function formatShortcut(binding: ShortcutBinding) {
   return keys;
 }
 
+const MAC_SYMBOL_KEYS = new Set(["⌘", "⌥", "⇧", "⌃"]);
+
+export function formatShortcutLabel(binding: ShortcutBinding): string {
+  const parts = formatShortcut(binding);
+  if (!isMac) return parts.join("+");
+  const compactMac =
+    parts.length > 0 &&
+    parts.slice(0, -1).every((part) => MAC_SYMBOL_KEYS.has(part)) &&
+    (parts[parts.length - 1].length === 1 || MAC_SYMBOL_KEYS.has(parts[parts.length - 1]));
+  return parts.join(compactMac ? "" : "+");
+}
+
 export function isShortcutMatch(event: KeyboardEvent, binding: ShortcutBinding) {
   const eventKey = keyFromEvent(event);
   const bindingKey = normalizeKey(binding.key);
+  const codeMatches =
+    !binding.code ||
+    event.code === binding.code ||
+    (binding.code === "Backquote" &&
+      event.code === "IntlBackslash" &&
+      normalizeKey(event.key) === "`");
 
   return (
     eventKey === bindingKey &&
-    (!binding.code || event.code === binding.code) &&
+    codeMatches &&
     event.metaKey === binding.metaKey &&
     event.ctrlKey === binding.ctrlKey &&
     event.altKey === binding.altKey &&
@@ -265,6 +311,20 @@ function normalizeKey(key: string) {
   return key.length === 1 ? key.toLowerCase() : key;
 }
 
+const CODE_TO_KEY: Record<string, string> = {
+  Backquote: "`",
+  Minus: "-",
+  Equal: "=",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Backslash: "\\",
+  Semicolon: ";",
+  Quote: "'",
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+};
+
 function keyFromEvent(event: KeyboardEvent) {
   if (event.code.startsWith("Key") && event.code.length === 4) {
     return event.code.slice(3).toLowerCase();
@@ -272,6 +332,10 @@ function keyFromEvent(event: KeyboardEvent) {
 
   if (event.code.startsWith("Digit") && event.code.length === 6) {
     return event.code.slice(5);
+  }
+
+  if (event.code in CODE_TO_KEY) {
+    return CODE_TO_KEY[event.code];
   }
 
   return normalizeKey(event.key);

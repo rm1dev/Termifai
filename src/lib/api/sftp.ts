@@ -1,5 +1,13 @@
 import { call, subscribe } from "./transport";
 
+export interface TerminalCwdRequestPayload {
+  initialPath?: string | null;
+  clientHintPath?: string | null;
+  clientHintAuthoritative?: boolean;
+  remoteShellSid?: string | null;
+  tmuxSession?: string | null;
+}
+
 /** Generic typed call into any `sftp_*` (or related) Tauri command. */
 export function sftpCall<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   return call<T>(cmd, args);

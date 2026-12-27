@@ -280,7 +280,7 @@ pub fn save_snippet(app: &AppHandle, request: SaveSnippetRequest) -> Result<Snip
                 body: request.body.filter(|v| !v.trim().is_empty()),
                 command: request.command.filter(|v| !v.trim().is_empty()),
                 script: None, // Do not store script content inline in DB
-                variables: request.variables.clone(),
+                variables: normalize_snippet_variables(&request.variables),
                 group_id: request.group_id.clone().filter(|v| !v.trim().is_empty()),
                 keyword,
                 os_targets: request.os_targets.clone(),
@@ -672,6 +672,38 @@ fn validate_snippet(request: &SaveSnippetRequest) -> Result<(), String> {
     Ok(())
 }
 
+fn normalize_snippet_variables(variables: &[SnippetVariable]) -> Vec<SnippetVariable> {
+    variables
+        .iter()
+        .map(|var| {
+            let options = match var.var_type {
+                SnippetVariableType::Enum => var.options.clone(),
+                SnippetVariableType::Text | SnippetVariableType::Host => Vec::new(),
+            };
+            let host_field = match var.var_type {
+                SnippetVariableType::Host => var.host_field.clone(),
+                SnippetVariableType::Text | SnippetVariableType::Enum => None,
+            };
+            SnippetVariable {
+                name: var.name.trim().to_string(),
+                label: var
+                    .label
+                    .as_ref()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty()),
+                var_type: var.var_type.clone(),
+                default_value: var
+                    .default_value
+                    .as_ref()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty()),
+                options,
+                host_field,
+            }
+        })
+        .collect()
+}
+
 fn upsert_by_id(items: &mut Vec<Snippet>, item: Snippet) {
     if let Some(index) = items.iter().position(|existing| existing.id == item.id) {
         items[index] = item;
@@ -689,6 +721,7 @@ fn now_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use termifai_core::model::snippets::SnippetHostField;
 
     fn temp_dir() -> std::path::PathBuf {
         let dir =
@@ -913,5 +946,72 @@ mod tests {
         clear_orphan_group_ids(&mut snippets, &groups);
         assert!(snippets[0].group_id.is_none());
         assert_eq!(snippets[1].group_id.as_deref(), Some("alive"));
+    }
+
+    #[test]
+    fn validate_and_normalize_accepts_host_variables_without_options() {
+        let req_with_field = SaveSnippetRequest {
+            id: None,
+            kind: SnippetKind::Command,
+            name: "Rsync Push".to_string(),
+            body: None,
+            command: Some("rsync -az {{localpath}} {{dstserver}}:{{dstpath}}".to_string()),
+            script: None,
+            variables: vec![
+                SnippetVariable {
+                    name: " dstserver ".to_string(),
+                    label: Some("  Destination Server ".to_string()),
+                    var_type: SnippetVariableType::Host,
+                    default_value: Some(" h-1 ".to_string()),
+                    options: vec!["stale".to_string()],
+                    host_field: Some(SnippetHostField::UserAtHost),
+                },
+                SnippetVariable {
+                    name: "localpath".to_string(),
+                    label: Some(" ".to_string()),
+                    var_type: SnippetVariableType::Text,
+                    default_value: Some(" ".to_string()),
+                    options: vec!["stale".to_string()],
+                    host_field: Some(SnippetHostField::Hostname),
+                },
+            ],
+            group_id: None,
+            keyword: None,
+            os_targets: vec![],
+            run_as_sudo: None,
+        };
+        assert!(validate_snippet(&req_with_field).is_ok());
+        let normalized = normalize_snippet_variables(&req_with_field.variables);
+        assert_eq!(normalized[0].name, "dstserver");
+        assert_eq!(normalized[0].label.as_deref(), Some("Destination Server"));
+        assert_eq!(normalized[0].default_value.as_deref(), Some("h-1"));
+        assert!(normalized[0].options.is_empty());
+        assert_eq!(normalized[0].host_field, Some(SnippetHostField::UserAtHost));
+        assert!(normalized[1].label.is_none());
+        assert!(normalized[1].default_value.is_none());
+        assert!(normalized[1].options.is_empty());
+        assert!(normalized[1].host_field.is_none());
+
+        let req_without_field = SaveSnippetRequest {
+            id: None,
+            kind: SnippetKind::Command,
+            name: "Ping Host".to_string(),
+            body: None,
+            command: Some("ping -c 4 {{server}}".to_string()),
+            script: None,
+            variables: vec![SnippetVariable {
+                name: "server".to_string(),
+                label: None,
+                var_type: SnippetVariableType::Host,
+                default_value: None,
+                options: vec![],
+                host_field: None,
+            }],
+            group_id: None,
+            keyword: None,
+            os_targets: vec![],
+            run_as_sudo: None,
+        };
+        assert!(validate_snippet(&req_without_field).is_ok());
     }
 }

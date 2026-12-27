@@ -1,5 +1,23 @@
+mod bastion;
 pub mod dashboard;
 mod global_hotkey;
+mod homai;
+mod homai_antigravity;
+mod homai_approval;
+mod homai_chats;
+mod homai_claude;
+mod homai_cli;
+mod homai_codex;
+mod homai_dispatch;
+mod homai_environment;
+mod homai_kiro;
+mod homai_models;
+mod homai_opencode;
+mod homai_process;
+mod homai_requests;
+mod homai_rpc;
+mod homai_stream;
+mod homai_transfer;
 mod hosts;
 mod port_forwarding;
 mod pty_manager;
@@ -13,6 +31,7 @@ mod ssh_keys;
 mod sync;
 mod sync_auto;
 mod tombstones;
+mod updater;
 mod vault;
 use dashboard::DashboardManager;
 use termifai_core::store;
@@ -87,6 +106,8 @@ use tauri_plugin_window_state::StateFlags;
 
 static WINDOW_COUNTER: AtomicU64 = AtomicU64::new(0);
 static SHOULD_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PREPARING_UPDATE_EXIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 struct AppState {
     pty_manager: Mutex<PtyManager>,
@@ -101,12 +122,28 @@ struct AppState {
         Mutex<std::collections::HashMap<String, std::sync::mpsc::Sender<TransferResumeSignal>>>,
     dashboard_manager: Mutex<DashboardManager>,
     hosts_store: store::JsonStore<hosts::HostsVault>,
+    bastion_providers_store: store::JsonStore<termifai_core::model::bastion::BastionProvidersVault>,
+    bastion_session_cache: Arc<termifai_core::bastion::BastionSessionCache>,
+    bastion_launch_secrets: Arc<bastion::PendingLaunchSecrets>,
+    otp_broker: Arc<bastion::otp::OtpBroker>,
     port_forward_store: store::JsonStore<port_forwarding::PortForwardVault>,
     snippets_store: store::JsonStore<snippets::SnippetsVault>,
+    homai_approvals: std::sync::Mutex<
+        std::collections::HashMap<(String, String), tokio::sync::oneshot::Sender<bool>>,
+    >,
+    homai_requests: std::sync::Mutex<homai_requests::Requests>,
+    homai_cache: homai::HomaiRuntimeCache,
+    homai_api_store: store::JsonStore<termifai_core::model::homai::CompatibleApiConfig>,
+    homai_memory_store: store::JsonStore<Vec<termifai_core::model::homai::HomaiMemory>>,
+    homai_chats_store: store::JsonStore<termifai_core::model::homai::EncryptedHomaiChatsStore>,
+    /// Local memory/chat mutations and sync finalization share this gate.
+    homai_mutations: std::sync::Mutex<()>,
     vault_settings_store: store::JsonStore<vault::VaultSettings>,
     vault_crypto_store: store::JsonStore<vault::CryptoVault>,
     tombstones_store: store::JsonStore<tombstones::TombstonesVault>,
     sync_state_store: store::JsonStore<termifai_core::model::sync_state::SyncState>,
+    updater_settings_store: store::JsonStore<updater::UpdaterSettings>,
+    updater: Arc<updater::UpdaterManager>,
 }
 
 #[tauri::command]
@@ -119,19 +156,38 @@ fn create_session(
     initial_command: Option<String>,
     host_id: Option<String>,
     ready_marker: Option<String>,
+    owner: pty_manager::SessionOwner,
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<TabInfo, String> {
-    let password = if let Some(ref h_id) = host_id {
+    let (password, bastion_ctx) = if let Some(ref h_id) = host_id {
         let vault = hosts::list_hosts(&app)?;
         let host = vault
             .hosts
             .iter()
             .find(|h| h.id == *h_id)
             .ok_or_else(|| "Host not found".to_string())?;
-        hosts::decrypt_host_password(host)
+        if let Some(ref meta) = host.bastion {
+            let pw = ready_marker
+                .as_deref()
+                .and_then(|marker| state.bastion_launch_secrets.get(marker))
+                .or_else(|| bastion::resolve_host_ssh_password(&app, host));
+            let provider_name = bastion::provider_display_name(&app, &meta.provider_id)
+                .unwrap_or_else(|| meta.provider_kind.display_name().to_string());
+            let ctx = pty_manager::BastionTerminalContext {
+                provider_kind: meta.provider_kind,
+                provider_name,
+                skip_remote_bootstrap: meta.provider_kind
+                    == termifai_core::model::bastion::BastionProviderKind::Jumpserver,
+                app: app.clone(),
+                otp_broker: Arc::clone(&state.otp_broker),
+            };
+            (pw, Some(ctx))
+        } else {
+            (hosts::decrypt_host_password(host), None)
+        }
     } else {
-        None
+        (None, None)
     };
 
     let manager = state.pty_manager.lock().unwrap();
@@ -143,8 +199,10 @@ fn create_session(
         password.as_deref(),
         ready_marker.as_deref(),
         host_id.as_deref(),
+        owner,
         cols.unwrap_or(80),
         rows.unwrap_or(24),
+        bastion_ctx,
     )
 }
 
@@ -159,6 +217,17 @@ fn write_to_session(
 }
 
 #[tauri::command]
+fn silent_cd_session(
+    state: State<AppState>,
+    session_id: String,
+    path: String,
+    clear_screen: Option<bool>,
+) -> Result<(), String> {
+    let manager = state.pty_manager.lock().unwrap();
+    manager.silent_cd(&session_id, &path, clear_screen.unwrap_or(false))
+}
+
+#[tauri::command]
 fn resize_session(
     state: State<AppState>,
     session_id: String,
@@ -170,7 +239,12 @@ fn resize_session(
 }
 
 #[tauri::command]
-fn close_session(state: State<AppState>, session_id: String) -> Result<(), String> {
+fn close_session(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    state.otp_broker.cancel_for_session(&app, &session_id);
     // اگه snippet-run یه SFTP کمکی با همین session_id باز کرده، با بستن تب باید بره
     if let Some(flag) = state.transfer_cancel_flags.lock().unwrap().get(&session_id) {
         flag.store(true, Ordering::Relaxed);
@@ -329,8 +403,13 @@ fn get_platform() -> &'static str {
 }
 
 #[tauri::command]
-fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
-    open_settings_window_inner(&app)
+fn open_settings_window(app: tauri::AppHandle, tab: Option<String>) -> Result<(), String> {
+    open_settings_window_inner(&app)?;
+    if let Some(tab) = tab.filter(|tab| tab == "ai") {
+        app.emit_to("settings", "settings:tab", tab)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -372,6 +451,11 @@ fn save_host(app: tauri::AppHandle, request: SaveHostRequest) -> Result<Host, St
 }
 
 #[tauri::command]
+fn duplicate_host(app: tauri::AppHandle, id: String) -> Result<Host, String> {
+    hosts::duplicate_host(&app, id)
+}
+
+#[tauri::command]
 fn remove_hosts(app: tauri::AppHandle, ids: Vec<String>) -> Result<(), String> {
     hosts::remove_hosts(&app, ids)
 }
@@ -403,6 +487,7 @@ fn vault_status(app: tauri::AppHandle) -> Result<vault::VaultStatus, String> {
 fn vault_init(app: tauri::AppHandle, master_password: String) -> Result<(), String> {
     vault::op_init(&app, &master_password)?;
     hosts::migrate_plaintext_passwords(&app)?;
+    homai_chats::emit_changed(&app, "vault", None);
     Ok(())
 }
 
@@ -410,14 +495,20 @@ fn vault_init(app: tauri::AppHandle, master_password: String) -> Result<(), Stri
 fn vault_unlock(app: tauri::AppHandle, master_password: String) -> Result<(), String> {
     vault::op_unlock(&app, &master_password)?;
     hosts::migrate_plaintext_passwords(&app)?;
+    homai_chats::emit_changed(&app, "vault", None);
     sync_auto::request_sync_after_unlock();
     Ok(())
 }
 
 #[tauri::command]
 fn vault_lock(app: tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    state.otp_broker.cancel_all();
+    state.bastion_session_cache.clear_all();
+    state.bastion_launch_secrets.clear();
     vault::op_lock();
     let _ = app.emit("vault-locked", ());
+    homai_chats::emit_changed(&app, "vault", None);
 }
 
 #[tauri::command]
@@ -528,6 +619,81 @@ async fn test_host_connection(
 }
 
 #[tauri::command]
+fn bastion_list_provider_descriptors() -> Vec<termifai_core::model::bastion::ProviderDescriptor> {
+    bastion::list_provider_descriptors()
+}
+
+#[tauri::command]
+fn bastion_list_providers(
+    app: tauri::AppHandle,
+) -> Result<Vec<bastion::BastionProviderView>, String> {
+    bastion::list_providers(&app)
+}
+
+#[tauri::command]
+fn bastion_save_provider(
+    app: tauri::AppHandle,
+    request: bastion::SaveBastionProviderRequest,
+) -> Result<bastion::BastionProviderView, String> {
+    bastion::save_provider(&app, request)
+}
+
+#[tauri::command]
+fn bastion_remove_provider(
+    app: tauri::AppHandle,
+    id: String,
+    remove_synced_hosts: bool,
+) -> Result<(), String> {
+    bastion::remove_provider(&app, id, remove_synced_hosts)
+}
+
+#[tauri::command]
+async fn bastion_test_provider_connection(
+    app: tauri::AppHandle,
+    request: bastion::TestBastionProviderRequest,
+) -> Result<termifai_core::bastion::TestConnectionOutput, String> {
+    tokio::task::spawn_blocking(move || bastion::test_provider_connection(&app, request))
+        .await
+        .map_err(|e| format!("Task error: {}", e))?
+}
+
+#[tauri::command]
+async fn bastion_sync_provider(
+    app: tauri::AppHandle,
+    provider_id: String,
+) -> Result<bastion::BastionSyncResult, String> {
+    tokio::task::spawn_blocking(move || bastion::sync_provider(&app, provider_id))
+        .await
+        .map_err(|e| format!("Task error: {}", e))?
+}
+
+#[tauri::command]
+async fn bastion_prepare_ssh_launch(
+    app: tauri::AppHandle,
+    host_id: String,
+    ready_marker: String,
+) -> Result<bastion::PreparedSshLaunch, String> {
+    tokio::task::spawn_blocking(move || bastion::prepare_ssh_launch(&app, &host_id, &ready_marker))
+        .await
+        .map_err(|e| format!("Task error: {}", e))?
+}
+
+#[tauri::command]
+fn bastion_submit_otp(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    challenge_id: String,
+    code: Option<String>,
+    cancelled: bool,
+) -> Result<(), String> {
+    state
+        .otp_broker
+        .submit_response(&challenge_id, code, cancelled)?;
+    let _ = app.emit("bastion:otp-resolved", &challenge_id);
+    Ok(())
+}
+
+#[tauri::command]
 fn list_port_forwards(app: tauri::AppHandle) -> Result<Vec<PortForwardRule>, String> {
     port_forwarding::list_port_forwards(&app)
 }
@@ -571,6 +737,241 @@ fn get_tunnel_statuses(state: State<AppState>, rule_ids: Vec<String>) -> Vec<Tun
 #[tauri::command]
 fn list_snippets(app: tauri::AppHandle) -> Result<snippets::SnippetsListResult, String> {
     snippets::list_snippets(&app)
+}
+
+#[tauri::command]
+async fn homai_list_models(
+    app: tauri::AppHandle,
+    provider: termifai_core::model::homai::HomaiProvider,
+    available: Option<bool>,
+    refresh: Option<bool>,
+    for_model: Option<String>,
+) -> Result<Vec<homai_models::Model>, String> {
+    homai::list_models(
+        app,
+        provider,
+        available.unwrap_or(false),
+        refresh.unwrap_or(false),
+        for_model,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn homai_api_chat(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    request: homai::ChatRequest,
+) -> Result<String, String> {
+    homai::run_api_chat(app, window.label().to_string(), request).await
+}
+
+#[tauri::command]
+async fn homai_author_snippet(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    request: homai::SnippetAuthorRequest,
+) -> Result<homai::SnippetAuthorResponse, String> {
+    homai::run_snippet_author(app, window.label().to_string(), request).await
+}
+
+#[tauri::command]
+fn homai_resolve_approval(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    action_id: String,
+    approved: bool,
+) -> Result<(), String> {
+    homai_approval::resolve(&app, window.label(), action_id, approved)
+}
+
+#[tauri::command]
+async fn homai_terminal_input_revision(
+    app: tauri::AppHandle,
+    session_id: String,
+) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || {
+        app.state::<AppState>()
+            .pty_manager
+            .lock()
+            .map_err(|e| e.to_string())?
+            .input_revision(&session_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_reset_terminal_state(
+    app: tauri::AppHandle,
+    session_id: String,
+) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || {
+        app.state::<AppState>()
+            .pty_manager
+            .lock()
+            .map_err(|e| e.to_string())?
+            .reset_homai_uncertain(&session_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_terminal_buffer_stats(
+    app: tauri::AppHandle,
+    session_id: String,
+) -> Result<termifai_core::homai_terminal_buffer::TerminalBufferStats, String> {
+    homai::terminal_buffer_stats(app, session_id).await
+}
+
+#[tauri::command]
+fn homai_cancel_request(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    request_id: String,
+) -> Result<(), String> {
+    homai::cancel_request(&app, window.label(), &request_id)
+}
+
+#[tauri::command]
+async fn homai_get_api_config(
+    app: tauri::AppHandle,
+) -> Result<termifai_core::model::homai::CompatibleApiConfig, String> {
+    tokio::task::spawn_blocking(move || homai::api_config(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_save_api_config(
+    app: tauri::AppHandle,
+    config: termifai_core::model::homai::CompatibleApiConfig,
+    api_key: Option<String>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || homai::save_api_config(&app, config, api_key))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_has_api_key(app: tauri::AppHandle) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        homai::api_key(&homai::api_config(&app)?).map(|key| key.is_some())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_discover_clis(
+    app: tauri::AppHandle,
+    force: Option<bool>,
+) -> Result<Vec<homai::CliDiagnostic>, String> {
+    Ok(homai::discover_clis_cached(&app, force.unwrap_or(false)).await)
+}
+
+#[tauri::command]
+async fn homai_list_memories(
+    app: tauri::AppHandle,
+) -> Result<Vec<termifai_core::model::homai::HomaiMemory>, String> {
+    tokio::task::spawn_blocking(move || homai::list_memories(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_save_memory(
+    app: tauri::AppHandle,
+    request: homai::SaveMemoryRequest,
+) -> Result<termifai_core::model::homai::HomaiMemory, String> {
+    tokio::task::spawn_blocking(move || homai::save_memory(&app, request))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_remove_memory(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || homai::remove_memory(&app, id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_history_status(
+    app: tauri::AppHandle,
+) -> Result<homai_chats::HomaiHistoryStatus, String> {
+    tokio::task::spawn_blocking(move || homai_chats::history_status(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_set_history_enabled(
+    app: tauri::AppHandle,
+    enabled: bool,
+) -> Result<homai_chats::HomaiHistoryStatus, String> {
+    tokio::task::spawn_blocking(move || homai_chats::set_history_enabled(&app, enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_list_chats(
+    app: tauri::AppHandle,
+    request: homai_chats::ListChatsRequest,
+) -> Result<Vec<termifai_core::model::homai::HomaiChatSummary>, String> {
+    tokio::task::spawn_blocking(move || homai_chats::list_chats(&app, request))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_get_chat(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<Option<termifai_core::model::homai::HomaiChatDetail>, String> {
+    tokio::task::spawn_blocking(move || homai_chats::get_chat(&app, id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_save_chat(
+    app: tauri::AppHandle,
+    request: homai_chats::SaveChatRequest,
+) -> Result<termifai_core::model::homai::HomaiChatSummary, String> {
+    tokio::task::spawn_blocking(move || homai_chats::save_chat(&app, request))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_rename_chat(
+    app: tauri::AppHandle,
+    id: String,
+    title: String,
+    expected_updated_at: String,
+) -> Result<termifai_core::model::homai::HomaiChatSummary, String> {
+    tokio::task::spawn_blocking(move || {
+        homai_chats::rename_chat(&app, id, title, expected_updated_at)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_remove_chat(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || homai_chats::remove_chat(&app, id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn homai_clear_chats(app: tauri::AppHandle) -> Result<usize, String> {
+    tokio::task::spawn_blocking(move || homai_chats::clear_chats(&app))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -624,44 +1025,74 @@ async fn run_snippet_script(
 
     let script = snippet_exec::normalize_script(&script);
 
-    // All PTY/SFTP work is blocking I/O (network for SSH sessions) — keep it
-    // off the main thread so the UI never freezes while a connection is made.
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        let host_id = {
-            let manager = state.pty_manager.lock().unwrap();
-            manager.get_host_id(&session_id)?
-        };
-
-        match host_id {
-            Some(h_id) => run_script_over_ssh(&app, &session_id, &h_id, &script, run_as_sudo),
-            None => run_script_locally(&app, &session_id, &script, run_as_sudo),
-        }
-    })
-    .await
-    .map_err(|e| format!("Script task failed: {}", e))?
+    let result = execute_snippet_script(&app, &session_id, &script, run_as_sudo).await;
+    if let Err(ref err) = result {
+        let err_msg = format!("\x1b[38;2;255;99;99m✗ Script execution failed: {err}\x1b[0m\r\n");
+        let _ = app.emit(&event_name, err_msg);
+    }
+    result
 }
 
-/// SSH session: upload via SFTP and execute; fall back to a heredoc over the
-/// PTY when SFTP is unavailable (subsystem disabled, auth not stored, etc.).
-fn run_script_over_ssh(
+enum SnippetExecRoute {
+    Done,
+    StagedPty,
+    SftpFallback(String),
+}
+
+async fn execute_snippet_script(
     app: &tauri::AppHandle,
     session_id: &str,
-    host_id: &str,
     script: &str,
     run_as_sudo: bool,
 ) -> Result<(), String> {
-    match upload_script_via_sftp(app, session_id, host_id, script) {
-        Ok(remote_path) => {
-            let state = app.state::<AppState>();
-            let payload = snippet_exec::remote_exec_payload(&remote_path, run_as_sudo);
-            let manager = state.pty_manager.lock().unwrap();
-            manager.write_to_session(session_id, &payload)
+    let app_bg = app.clone();
+    let sid_bg = session_id.to_string();
+    let script_bg = script.to_string();
+
+    // All blocking PTY/SFTP/vault work runs on spawn_blocking so the UI thread
+    // stays free and no MutexGuard crosses an `.await` point.
+    let route =
+        tauri::async_runtime::spawn_blocking(move || -> Result<SnippetExecRoute, String> {
+            let state = app_bg.state::<AppState>();
+            let host_id = {
+                let manager = state.pty_manager.lock().unwrap();
+                manager.get_host_id(&sid_bg)?
+            };
+
+            let Some(h_id) = host_id else {
+                run_script_locally(&app_bg, &sid_bg, &script_bg, run_as_sudo)?;
+                return Ok(SnippetExecRoute::Done);
+            };
+
+            let is_bastion = hosts::list_hosts(&app_bg)?
+                .hosts
+                .iter()
+                .find(|h| h.id == h_id)
+                .is_some_and(|h| h.bastion.is_some());
+
+            if is_bastion {
+                return Ok(SnippetExecRoute::StagedPty);
+            }
+
+            match upload_script_via_sftp(&app_bg, &sid_bg, &h_id, &script_bg) {
+                Ok(remote_path) => {
+                    let payload = snippet_exec::remote_exec_payload(&remote_path, run_as_sudo);
+                    let manager = state.pty_manager.lock().unwrap();
+                    manager.write_to_session(&sid_bg, &payload)?;
+                    Ok(SnippetExecRoute::Done)
+                }
+                Err(sftp_err) => Ok(SnippetExecRoute::SftpFallback(sftp_err)),
+            }
+        })
+        .await
+        .map_err(|e| format!("Script task failed: {}", e))??;
+
+    match route {
+        SnippetExecRoute::Done => Ok(()),
+        SnippetExecRoute::StagedPty => {
+            run_script_via_staged_pty(app, session_id, script, run_as_sudo).await
         }
-        Err(sftp_err) => {
-            // Surface the fallback reason: in the terminal (the heredoc path
-            // is visibly noisier, so the user deserves to know why) and on
-            // stderr for diagnostics.
+        SnippetExecRoute::SftpFallback(sftp_err) => {
             eprintln!(
                 "run_snippet_script: SFTP upload failed for session {}: {}",
                 session_id, sftp_err
@@ -671,12 +1102,14 @@ fn run_script_over_ssh(
                 sftp_err
             );
             let _ = app.emit(&format!("term:{}:output", session_id), warn);
-            run_script_via_heredoc(app, session_id, script, run_as_sudo).map_err(|heredoc_err| {
-                format!(
-                    "SFTP upload failed ({}); heredoc fallback failed: {}",
-                    sftp_err, heredoc_err
-                )
-            })
+            run_script_via_staged_pty(app, session_id, script, run_as_sudo)
+                .await
+                .map_err(|pty_err| {
+                    format!(
+                        "SFTP upload failed ({}); inline PTY staging failed: {}",
+                        sftp_err, pty_err
+                    )
+                })
         }
     }
 }
@@ -699,10 +1132,10 @@ fn upload_script_via_sftp(
 
     if !has_sftp {
         let request = build_sftp_request_from_host(app, session_id, host_id)?;
-        let mut sftp_mgr = state.sftp_manager.lock().unwrap();
-        sftp_mgr
-            .connect(request, |_, _| {})
+        let (entry, _) = sftp::open_sftp_entry(request, |_, _| {}, None)
             .map_err(|e| format!("SFTP connect failed: {}", e))?;
+        let mut sftp_mgr = state.sftp_manager.lock().unwrap();
+        sftp_mgr.insert_entry(session_id.to_string(), entry);
     }
 
     let sftp_entry_arc = {
@@ -710,10 +1143,7 @@ fn upload_script_via_sftp(
         sftp_mgr.get_session(session_id)?
     };
     let sftp_entry = sftp_entry_arc.lock().unwrap();
-    let sftp = sftp_entry
-        .session
-        .sftp()
-        .map_err(|e| format!("SFTP subsystem: {}", e))?;
+    let sftp = sftp_entry.open_sftp()?;
 
     let remote_path = format!("/tmp/termifai_run_{}.sh", snippet_exec::short_id());
 
@@ -738,18 +1168,164 @@ fn upload_script_via_sftp(
     Ok(remote_path)
 }
 
-/// Write the script into the PTY as a non-echoed heredoc — works on any host
-/// the PTY is already connected to, with no SFTP or second connection needed.
-fn run_script_via_heredoc(
+struct SnippetDisplayGuard {
+    app: tauri::AppHandle,
+    session_id: String,
+    disarmed: bool,
+}
+
+impl SnippetDisplayGuard {
+    fn new(app: tauri::AppHandle, session_id: String) -> Self {
+        Self {
+            app,
+            session_id,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for SnippetDisplayGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let state = self.app.state::<AppState>();
+            if let Ok(manager) = state.pty_manager.lock() {
+                let _ = manager.set_snippet_display(&self.session_id, None);
+            };
+        }
+    }
+}
+
+fn write_pty_sync(app: &tauri::AppHandle, session_id: &str, data: &str) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let manager = state.pty_manager.lock().unwrap();
+    manager.write_to_session(session_id, data)
+}
+
+async fn wait_for_staged_marker(
+    output_rx: &mut tokio::sync::broadcast::Receiver<Option<String>>,
+    buf: &mut String,
+    expected: &str,
+    fail_marker: &str,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(idx) = buf.find(expected) {
+            buf.drain(..idx + expected.len());
+            return Ok(());
+        }
+        if buf.contains(fail_marker) {
+            return Err("Remote shell failed to stage script".to_string());
+        }
+        if buf.len() > 32_768 {
+            let keep = expected.len().max(fail_marker.len());
+            let mut drop_to = buf.len().saturating_sub(keep);
+            while drop_to < buf.len() && !buf.is_char_boundary(drop_to) {
+                drop_to += 1;
+            }
+            buf.drain(..drop_to);
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "Timed out waiting for remote shell marker ({expected})"
+            ));
+        }
+        let remaining = deadline - now;
+        match tokio::time::timeout(remaining, output_rx.recv()).await {
+            Ok(Ok(Some(chunk))) => buf.push_str(&chunk),
+            Ok(Ok(None)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                return Err("Terminal disconnected while executing script".to_string());
+            }
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                return Err("Terminal output buffer lagged while staging script".to_string());
+            }
+            Err(_) => {
+                return Err(format!(
+                    "Timed out waiting for remote shell marker ({expected})"
+                ));
+            }
+        }
+    }
+}
+
+/// Flow-controlled base64 transfer over the active PTY — works over bastion/PAM
+/// gateways (e.g. JumpServer KoKo) without opening a second SSH/SFTP channel.
+async fn run_script_via_staged_pty(
     app: &tauri::AppHandle,
     session_id: &str,
     script: &str,
     run_as_sudo: bool,
 ) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let payload = snippet_exec::heredoc_payload(script, &snippet_exec::short_id(), run_as_sudo);
-    let manager = state.pty_manager.lock().unwrap();
-    manager.write_to_session(session_id, &payload)
+    let transfer =
+        snippet_exec::staged_pty_transfer(script, &snippet_exec::short_id(), run_as_sudo);
+    let marker_timeout = std::time::Duration::from_secs(8);
+
+    let mut output_rx = {
+        let state = app.state::<AppState>();
+        let manager = state.pty_manager.lock().unwrap();
+        let rx = manager.subscribe_output(session_id)?;
+        manager.set_snippet_display(
+            session_id,
+            Some(snippet_exec::SnippetOutputFilter::new(
+                transfer.run_marker.clone(),
+                transfer.fail_marker.clone(),
+            )),
+        )?;
+        rx
+    };
+    let mut guard = SnippetDisplayGuard::new(app.clone(), session_id.to_string());
+
+    write_pty_sync(app, session_id, &transfer.start_command)?;
+
+    let mut buf = String::new();
+    wait_for_staged_marker(
+        &mut output_rx,
+        &mut buf,
+        &transfer.ready_marker,
+        &transfer.fail_marker,
+        marker_timeout,
+    )
+    .await?;
+
+    let result: Result<(), String> = async {
+        for chunk in &transfer.chunks {
+            write_pty_sync(app, session_id, chunk)?;
+            wait_for_staged_marker(
+                &mut output_rx,
+                &mut buf,
+                &transfer.ack_marker,
+                &transfer.fail_marker,
+                marker_timeout,
+            )
+            .await?;
+        }
+
+        write_pty_sync(app, session_id, &transfer.end_line)?;
+        wait_for_staged_marker(
+            &mut output_rx,
+            &mut buf,
+            &transfer.run_marker,
+            &transfer.fail_marker,
+            marker_timeout,
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+
+    if result.is_err() {
+        let _ = write_pty_sync(app, session_id, "\x03");
+        return result;
+    }
+
+    guard.disarm();
+    Ok(())
 }
 
 /// Local session: write the script to a local temp file and execute via bash.
@@ -802,6 +1378,25 @@ fn build_sftp_request_from_host(
         .find(|h| h.id == host_id)
         .ok_or_else(|| format!("Host '{}' not found", host_id))?;
 
+    if let Some((resolved, provider_name)) = bastion::resolve_host_connection(
+        app,
+        &host,
+        termifai_core::bastion::ConnectionProtocol::Sftp,
+    )? {
+        return Ok(SftpConnectRequest {
+            session_id: session_id.to_string(),
+            host_id: Some(host_id.to_string()),
+            hostname: resolved.hostname,
+            port: resolved.port,
+            username: resolved.username,
+            password: resolved.password,
+            private_key_path: resolved.private_key_path,
+            default_remote_path: resolved.default_remote_path.or(host.default_sftp_path),
+            provider_kind: Some(resolved.provider_kind),
+            provider_name: Some(provider_name),
+        });
+    }
+
     let private_key_path = if let Some(key_id) = &host.ssh_key_id {
         let keys = ssh_keys::list_ssh_keys(app)?;
         keys.into_iter()
@@ -813,13 +1408,121 @@ fn build_sftp_request_from_host(
 
     Ok(SftpConnectRequest {
         session_id: session_id.to_string(),
+        host_id: Some(host_id.to_string()),
         hostname: host.hostname.clone(),
         port: host.port,
         username: host.user.clone(),
         password: hosts::decrypt_host_password(&host),
         private_key_path,
         default_remote_path: host.default_sftp_path.clone(),
+        provider_kind: None,
+        provider_name: None,
     })
+}
+
+fn make_sftp_otp_prompt(
+    app: tauri::AppHandle,
+    session_id: String,
+    provider_kind: Option<termifai_core::model::bastion::BastionProviderKind>,
+    provider_name: Option<String>,
+) -> impl Fn(&str, &str, bool) -> Result<String, String> + Send + Sync {
+    let state = app.state::<AppState>();
+    let otp_broker = Arc::clone(&state.otp_broker);
+    let req_provider_kind =
+        provider_kind.unwrap_or(termifai_core::model::bastion::BastionProviderKind::SshJumpHost);
+    let req_provider_name = provider_name.unwrap_or_else(|| "SSH Server".to_string());
+    let prompt_counter = std::sync::atomic::AtomicU32::new(0);
+    move |instructions: &str, prompt_text: &str, echo: bool| -> Result<String, String> {
+        let seq = prompt_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let prompt_clean = if prompt_text.trim().is_empty() {
+            "Enter verification code".to_string()
+        } else {
+            prompt_text.trim().to_string()
+        };
+        let hint = if instructions.trim().is_empty() {
+            None
+        } else {
+            Some(instructions.trim().to_string())
+        };
+        let challenge = termifai_core::bastion::InteractiveChallenge {
+            challenge_id: format!(
+                "sftp-otp-{}-{}-{}",
+                session_id,
+                seq,
+                uuid::Uuid::new_v4().simple()
+            ),
+            provider_kind: req_provider_kind,
+            provider_name: req_provider_name.clone(),
+            title: format!("{} Verification", req_provider_name),
+            prompt: prompt_clean,
+            hint,
+            echo,
+            kind: termifai_core::bastion::InteractiveChallengeKind::Otp,
+            session_id: Some(session_id.clone()),
+        };
+        otp_broker
+            .request_challenge(&app, challenge, std::time::Duration::from_secs(120))
+            .map_err(String::from)
+    }
+}
+
+fn reconnect_sftp_entry_with_otp(
+    app: &tauri::AppHandle,
+    entry: &Arc<Mutex<sftp::SftpEntry>>,
+    session_id: &str,
+) -> Result<(), String> {
+    let creds = {
+        let guard = entry.lock().unwrap();
+        guard.reconnect.clone()
+    };
+
+    let refreshed = match (creds.host_id.as_deref(), creds.provider_kind) {
+        (Some(hid), Some(_)) => {
+            let req = build_sftp_request_from_host(app, session_id, hid)?;
+            Some(sftp::SftpReconnectCreds {
+                host_id: req.host_id,
+                hostname: req.hostname,
+                port: req.port,
+                username: req.username,
+                password: req.password,
+                private_key_path: req.private_key_path,
+                default_remote_path: req.default_remote_path,
+                provider_kind: req.provider_kind,
+                provider_name: req.provider_name,
+            })
+        }
+        (Some(hid), None) => build_sftp_request_from_host(app, session_id, hid)
+            .ok()
+            .map(|req| sftp::SftpReconnectCreds {
+                host_id: req.host_id,
+                hostname: req.hostname,
+                port: req.port,
+                username: req.username,
+                password: req.password,
+                private_key_path: req.private_key_path,
+                default_remote_path: req.default_remote_path,
+                provider_kind: req.provider_kind,
+                provider_name: req.provider_name,
+            }),
+        (None, _) => None,
+    };
+
+    let effective_kind = refreshed
+        .as_ref()
+        .and_then(|r| r.provider_kind)
+        .or(creds.provider_kind);
+    let effective_name = refreshed
+        .as_ref()
+        .and_then(|r| r.provider_name.clone())
+        .or(creds.provider_name);
+
+    let prompt_cb = make_sftp_otp_prompt(
+        app.clone(),
+        session_id.to_string(),
+        effective_kind,
+        effective_name,
+    );
+    sftp::reconnect_entry_with_prompt(entry, session_id, refreshed, Some(&prompt_cb))
 }
 
 #[tauri::command]
@@ -827,9 +1530,11 @@ async fn sftp_connect_from_host(
     app: tauri::AppHandle,
     host_id: String,
     session_id: String,
+    cwd_request: Option<sftp::TerminalCwdRequest>,
 ) -> Result<(), String> {
-    // Resolve credentials synchronously (fast local file reads) before spawning
-    let request = build_sftp_request_from_host(&app, &session_id, &host_id)?;
+    app.state::<AppState>()
+        .otp_broker
+        .cancel_for_session(&app, &session_id);
 
     // Spawn blocking work in background — command returns immediately so the
     // loading screen appears before any network round-trips begin.
@@ -850,9 +1555,27 @@ async fn sftp_connect_from_host(
                     },
                 );
             };
+            log("authenticating", "Preparing connection...");
+            let request = build_sftp_request_from_host(&app_inner, &sid, &host_id)?;
             let state = app_inner.state::<AppState>();
+            let prompt_cb = make_sftp_otp_prompt(
+                app_inner.clone(),
+                sid.clone(),
+                request.provider_kind,
+                request.provider_name.clone(),
+            );
+
+            let (entry, mut info) = sftp::open_sftp_entry(request, log, Some(&prompt_cb))?;
+            if let Some(ref cwd_req) = cwd_request {
+                if let Ok(resolved) = entry
+                    .resolve_target_dir(cwd_req, entry.reconnect.default_remote_path.as_deref())
+                {
+                    info.remote_path = resolved;
+                }
+            }
             let mut manager = state.sftp_manager.lock().unwrap();
-            manager.connect(request, log)
+            manager.insert_entry(sid, entry);
+            Ok::<_, String>(info)
         })
         .await;
 
@@ -877,6 +1600,21 @@ async fn sftp_connect_from_host(
     });
 
     Ok(())
+}
+
+#[tauri::command]
+async fn sftp_resolve_terminal_cwd(
+    app: tauri::AppHandle,
+    session_id: String,
+    cwd_request: sftp::TerminalCwdRequest,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        sftp_op_with_retry(&app, &session_id, |entry| {
+            entry.resolve_target_dir(&cwd_request, entry.reconnect.default_remote_path.as_deref())
+        })
+    })
+    .await
+    .map_err(|e| format!("Thread panic: {}", e))?
 }
 
 #[tauri::command]
@@ -935,7 +1673,7 @@ fn sftp_op_with_retry<T>(
         return Err(first_err);
     }
     // Reconnect and retry once
-    sftp::reconnect_entry(&entry, session_id)?;
+    reconnect_sftp_entry_with_otp(app, &entry, session_id)?;
     let guard = entry.lock().unwrap();
     op(&guard)
 }
@@ -1085,7 +1823,7 @@ fn try_reconnect_with_backoff(
             let manager = state.sftp_manager.lock().unwrap();
             manager.take_entry(session_id)?
         };
-        let reconnect_result = sftp::reconnect_entry(&entry, session_id);
+        let reconnect_result = reconnect_sftp_entry_with_otp(app, &entry, session_id);
         match reconnect_result {
             Ok(()) => {
                 emit_sftp_transfer_status(
@@ -1097,7 +1835,7 @@ fn try_reconnect_with_backoff(
                 );
                 return Ok(());
             }
-            Err(e) if attempt == MAX_RECONNECT_ATTEMPTS => {
+            Err(e) if !is_retryable_network_error(&e) || attempt == MAX_RECONNECT_ATTEMPTS => {
                 return Err(e);
             }
             Err(_) => continue,
@@ -1199,6 +1937,9 @@ fn spawn_sftp_transfer(
                             Ok(()) => continue,
                             Err(re) if re == "Cancelled" || cancel.load(Ordering::Relaxed) => {
                                 return Err("Cancelled".to_string());
+                            }
+                            Err(re) if !is_retryable_network_error(&re) => {
+                                return Err(re);
                             }
                             Err(_) => {
                                 // ۵ بار شکست — صبر برای Resume دستی
@@ -1364,7 +2105,12 @@ async fn sftp_mkdir_remote(
 }
 
 #[tauri::command]
-fn sftp_disconnect(state: State<AppState>, session_id: String) -> Result<(), String> {
+fn sftp_disconnect(
+    app: tauri::AppHandle,
+    state: State<AppState>,
+    session_id: String,
+) -> Result<(), String> {
+    state.otp_broker.cancel_for_session(&app, &session_id);
     let mut manager = state.sftp_manager.lock().unwrap();
     manager.disconnect(&session_id)
 }
@@ -1534,6 +2280,10 @@ fn windows_quote_param(s: &str) -> String {
     format!("\"{}\"", s.replace('"', ""))
 }
 
+pub(crate) fn open_external_url(url: &str) -> Result<(), String> {
+    sftp_open_local(url.to_string())
+}
+
 #[tauri::command]
 fn sftp_open_local(path: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
@@ -1580,7 +2330,7 @@ struct SftpFileChangedEvent {
 
 #[tauri::command]
 async fn sftp_open_remote(
-    _app: tauri::AppHandle,
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     remote_path: String,
@@ -1614,7 +2364,7 @@ async fn sftp_open_remote(
         if !is_retryable_network_error(&first_err) {
             return Err(first_err);
         }
-        sftp::reconnect_entry(&entry, &session_id)?;
+        reconnect_sftp_entry_with_otp(&app, &entry, &session_id)?;
         let guard = entry.lock().unwrap();
         guard.open_remote(&session_id, &remote_path)?
     };
@@ -1769,6 +2519,7 @@ async fn dashboard_connect(
         let actor = dashboard::spawn_host_actor(
             app.clone(),
             host.id.clone(),
+            host.bastion.is_some(),
             host.hostname.clone(),
             host.port,
             host.user.clone(),
@@ -1837,6 +2588,21 @@ fn dashboard_disconnect(
     let mut dm = state.dashboard_manager.lock().unwrap();
     for id in &host_ids {
         dm.disconnect(id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn dashboard_reconnect(
+    state: tauri::State<'_, AppState>,
+    host_ids: Vec<String>,
+) -> Result<(), String> {
+    let senders: Vec<_> = {
+        let dm = state.dashboard_manager.lock().unwrap();
+        host_ids.iter().filter_map(|id| dm.sender(id)).collect()
+    };
+    for tx in senders {
+        let _ = tx.try_send(dashboard::ActorCmd::Reconnect);
     }
     Ok(())
 }
@@ -2368,6 +3134,24 @@ fn set_autostart_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), Str
     }
 }
 
+pub(crate) fn prepare_for_update_exit(app: &tauri::AppHandle) {
+    if PREPARING_UPDATE_EXIT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    SHOULD_EXIT.store(true, Ordering::SeqCst);
+    global_hotkey::clean_quit(app);
+    global_hotkey::kill_daemon();
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(pty) = state.pty_manager.lock() {
+            pty.kill_all();
+        }
+        if let Ok(mut tunnels) = state.tunnel_manager.lock() {
+            tunnels.stop_all();
+        }
+    }
+    vault::on_app_exit(app);
+}
+
 #[tauri::command]
 fn force_quit_app(app: tauri::AppHandle) {
     // Without this flag the ExitRequested handler treats the exit as a
@@ -2378,6 +3162,9 @@ fn force_quit_app(app: tauri::AppHandle) {
     // a --background instance (which would in turn respawn the daemon).
     global_hotkey::clean_quit(&app);
     global_hotkey::kill_daemon();
+    if let Ok(pty) = app.state::<AppState>().pty_manager.lock() {
+        pty.kill_all();
+    }
     app.exit(0);
 }
 
@@ -2401,7 +3188,7 @@ fn quit_to_background(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
 
     if let Ok(pty) = state.pty_manager.lock() {
-        pty.kill_all();
+        pty.kill_by_owner(pty_manager::SessionOwner::Main);
     }
     if let Ok(mut tunnels) = state.tunnel_manager.lock() {
         tunnels.stop_all();
@@ -2422,6 +3209,9 @@ fn quit_to_background(app: &tauri::AppHandle) {
     if let Ok(mut dash) = state.dashboard_manager.lock() {
         dash.disconnect_all();
     }
+    state.otp_broker.cancel_all();
+    state.bastion_session_cache.clear_all();
+    state.bastion_launch_secrets.clear();
 
     // Vault: exactly what a relaunch does. on_app_exit covers the OnAppClose
     // policy (forget keychain cache + lock). For every other policy a real
@@ -2432,7 +3222,9 @@ fn quit_to_background(app: &tauri::AppHandle) {
     vault::on_app_exit(app);
 
     for window in app.webview_windows().values() {
-        let _ = window.hide();
+        if window.label() != quick_terminal::WINDOW_LABEL {
+            let _ = window.hide();
+        }
     }
     global_hotkey::set_dock_visible(app, false);
 
@@ -2442,7 +3234,9 @@ fn quit_to_background(app: &tauri::AppHandle) {
     // Native reload instead of eval("location.reload()"): eval is silently
     // dropped by a dead WebKit content process, reload() revives it.
     for window in app.webview_windows().values() {
-        let _ = window.reload();
+        if window.label() != quick_terminal::WINDOW_LABEL {
+            let _ = window.reload();
+        }
     }
 }
 
@@ -2561,6 +3355,14 @@ pub fn run() {
                         if all_finished {
                             launch_activity::end();
                         }
+                        // A window made key before its page finished loading
+                        // ends up focused-but-unfocused: the finished load
+                        // resets WKWebView's focus state. Re-assert the
+                        // webview as first responder shortly after the load
+                        // (only if the window is key — never steals focus).
+                        if let Some(window) = app.get_webview_window(webview.label()) {
+                            quick_terminal::resync_window_webview_focus(app, window);
+                        }
                     }
                 }
             }
@@ -2644,10 +3446,12 @@ pub fn run() {
         // Clipboard reads must go through the native pasteboard API: WebKit's
         // navigator.clipboard.readText() pops macOS's per-read "Paste" balloon.
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             take_pending_open_folders,
             create_session,
             write_to_session,
+            silent_cd_session,
             resize_session,
             close_session,
             new_window,
@@ -2660,6 +3464,7 @@ pub fn run() {
             remove_known_host,
             list_hosts,
             save_host,
+            duplicate_host,
             remove_hosts,
             get_host_password,
             save_host_group,
@@ -2682,6 +3487,14 @@ pub fn run() {
             vault_init_from_sync,
             sync_import_foreign,
             test_host_connection,
+            bastion_list_provider_descriptors,
+            bastion_list_providers,
+            bastion_save_provider,
+            bastion_remove_provider,
+            bastion_test_provider_connection,
+            bastion_sync_provider,
+            bastion_prepare_ssh_launch,
+            bastion_submit_otp,
             list_port_forwards,
             save_port_forward,
             remove_port_forwards,
@@ -2689,6 +3502,29 @@ pub fn run() {
             stop_tunnel,
             get_tunnel_statuses,
             list_snippets,
+            homai_api_chat,
+            homai_author_snippet,
+            homai_list_models,
+            homai_cancel_request,
+            homai_terminal_input_revision,
+            homai_reset_terminal_state,
+            homai_terminal_buffer_stats,
+            homai_resolve_approval,
+            homai_get_api_config,
+            homai_save_api_config,
+            homai_has_api_key,
+            homai_discover_clis,
+            homai_list_memories,
+            homai_save_memory,
+            homai_remove_memory,
+            homai_history_status,
+            homai_set_history_enabled,
+            homai_list_chats,
+            homai_get_chat,
+            homai_save_chat,
+            homai_rename_chat,
+            homai_remove_chat,
+            homai_clear_chats,
             save_snippet,
             remove_snippets,
             reorder_snippets,
@@ -2697,6 +3533,7 @@ pub fn run() {
             remove_snippet_group,
             run_snippet_script,
             sftp_connect_from_host,
+            sftp_resolve_terminal_cwd,
             sftp_disconnect,
             sftp_cancel_transfer,
             sftp_resume_transfer,
@@ -2726,6 +3563,7 @@ pub fn run() {
             dashboard_connect,
             dashboard_poll,
             dashboard_disconnect,
+            dashboard_reconnect,
             dashboard_watch_containers,
             quit_app,
             get_general_settings,
@@ -2744,6 +3582,14 @@ pub fn run() {
             set_quick_terminal_enabled,
             set_quick_terminal_opacity,
             quick_terminal_frontend_ready,
+            updater::updater_get_status,
+            updater::updater_get_settings,
+            updater::updater_set_settings,
+            updater::updater_check,
+            updater::updater_download,
+            updater::updater_install_and_restart,
+            updater::updater_skip_version,
+            updater::updater_open_release_page,
         ])
         .on_window_event(|window, event| {
             // Closing the main/extra windows hides them rather than exiting the
@@ -2761,10 +3607,14 @@ pub fn run() {
                     api.prevent_close();
                     return;
                 }
-                if label == "main"
-                    || label.starts_with("window-")
-                    || label == quick_terminal::WINDOW_LABEL
-                {
+                if label == quick_terminal::WINDOW_LABEL {
+                    // Quick Terminal is a transient panel, not an app-close request.
+                    // Never let closing it terminate the main process or its windows.
+                    quick_terminal::hide_quick_terminal(window.app_handle().clone());
+                    api.prevent_close();
+                    return;
+                }
+                if label == "main" || label.starts_with("window-") {
                     let app = window.app_handle();
                     let settings = load_general_settings(app);
                     if settings.run_in_background {
@@ -2796,10 +3646,17 @@ pub fn run() {
             // leaves the app registered as a regular (Dock-visible) app.
             let launch_args: Vec<String> = std::env::args().collect();
             log::info!("setup: begin, args={launch_args:?}");
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("Failed to resolve app data dir: {}", e))?;
+            let force_show_after_update = updater::consume_relaunch_show_marker(&app_data_dir);
+
             let is_background_flag = launch_args.iter().any(|arg| arg == "--background");
             let hotkey_action = global_hotkey::hotkey_arg(&launch_args);
             let is_hotkey_launch = hotkey_action.is_some();
-            let background_launch = is_background_flag || is_hotkey_launch;
+            let background_launch =
+                !force_show_after_update && (is_background_flag || is_hotkey_launch);
 
             #[cfg(target_os = "macos")]
             if background_launch {
@@ -2811,11 +3668,6 @@ pub fn run() {
                 // on_page_load sees every startup webview finish.
                 launch_activity::begin();
             }
-
-            let app_data_dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|e| format!("Failed to resolve app data dir: {}", e))?;
 
             // One-time, idempotent move of pre-multi-vault top-level files into
             // vaults/default/. Every store below reads from vault_dir, never
@@ -2837,12 +3689,29 @@ pub fn run() {
                 transfer_resume_tx: Mutex::new(std::collections::HashMap::new()),
                 dashboard_manager: Mutex::new(DashboardManager::new()),
                 hosts_store: store::JsonStore::new(vault_dir.join("hosts.json")),
+                bastion_providers_store: store::JsonStore::new(
+                    vault_dir.join("bastion_providers.json"),
+                ),
+                bastion_session_cache: Arc::new(termifai_core::bastion::BastionSessionCache::new()),
+                bastion_launch_secrets: Arc::new(bastion::PendingLaunchSecrets::new()),
+                otp_broker: Arc::new(bastion::otp::OtpBroker::new()),
                 port_forward_store: store::JsonStore::new(vault_dir.join("port_forwards.json")),
                 snippets_store: store::JsonStore::new(vault_dir.join("snippets.json")),
+                homai_approvals: Default::default(),
+                homai_requests: Default::default(),
+                homai_cache: Default::default(),
+                homai_api_store: store::JsonStore::new(vault_dir.join("homai-api.json")),
+                homai_memory_store: store::JsonStore::new(vault_dir.join("homai-memory.json")),
+                homai_chats_store: store::JsonStore::new(vault_dir.join("homai-chats.json")),
+                homai_mutations: Default::default(),
                 vault_settings_store: store::JsonStore::new(vault_dir.join("vault_settings.json")),
                 vault_crypto_store: store::JsonStore::new(vault_dir.join("vault.json")),
                 tombstones_store: store::JsonStore::new(vault_dir.join("tombstones.json")),
                 sync_state_store: store::JsonStore::new(vault_dir.join("sync_state.json")),
+                updater_settings_store: store::JsonStore::new(
+                    app_data_dir.join("updater_settings.json"),
+                ),
+                updater: Arc::new(updater::UpdaterManager::new()),
             });
             // One-time move of legacy inline snippet scripts into .sh files.
             // Non-fatal: a failure keeps scripts inline (still readable).
@@ -2987,7 +3856,37 @@ pub fn run() {
                         .build(),
                 );
             }
-            qt_builder.visible(false).build()?;
+            let quick_terminal_window = qt_builder.visible(false).build()?;
+            let quick_terminal_handle = app.handle().clone();
+            quick_terminal_window.on_window_event(move |event| {
+                #[cfg(target_os = "macos")]
+                if let tauri::WindowEvent::Focused(focused) = event {
+                    quick_terminal::focus_debug(
+                        &quick_terminal_handle,
+                        &format!("panel Focused({focused})"),
+                    );
+                }
+                if !matches!(event, tauri::WindowEvent::Focused(false)) {
+                    return;
+                }
+
+                // Showing the panel focuses it asynchronously on macOS. Recheck after
+                // that handoff so a transient focus event cannot hide a newly opened panel.
+                let app = quick_terminal_handle.clone();
+                let window = app.get_webview_window(quick_terminal::WINDOW_LABEL);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+                    if quick_terminal::is_shown()
+                        && window.as_ref().is_some_and(|window| {
+                            window.is_visible().unwrap_or(false)
+                                && !window.is_focused().unwrap_or(false)
+                                && !window.is_always_on_top().unwrap_or(true)
+                        })
+                    {
+                        quick_terminal::hide_quick_terminal(app);
+                    }
+                });
+            });
 
             let app_handle = app.handle().clone();
             if let Some(main_win) = app.get_webview_window("main") {
@@ -3024,6 +3923,9 @@ pub fn run() {
                 let settings = MenuItemBuilder::with_id("open-settings", "Settings...")
                     .accelerator("CmdOrCtrl+,")
                     .build(app)?;
+                let check_updates =
+                    MenuItemBuilder::with_id("check-for-updates", "Check for Updates...")
+                        .build(app)?;
                 let lock_vault = MenuItemBuilder::with_id("lock-vault", "Lock Vault")
                     .accelerator("CmdOrCtrl+Shift+L")
                     .build(app)?;
@@ -3037,6 +3939,7 @@ pub fn run() {
                 let file_menu = SubmenuBuilder::new(app, "File")
                     .item(&new_terminal)
                     .item(&settings)
+                    .item(&check_updates)
                     .separator()
                     .item(&lock_vault)
                     .separator()
@@ -3079,6 +3982,9 @@ pub fn run() {
                     "open-settings" => {
                         let _ = open_settings_window_inner(&handle);
                     }
+                    "check-for-updates" => {
+                        trigger_check_for_updates(&handle);
+                    }
                     "lock-vault" => {
                         vault::op_lock();
                         let _ = handle.emit("vault-locked", ());
@@ -3115,11 +4021,15 @@ pub fn run() {
             // auto-unlocks (the default OnRestart policy) would never get migrated.
             if let Ok(true) = vault::op_try_cached_unlock(app.handle()) {
                 let _ = hosts::migrate_plaintext_passwords(app.handle());
+                homai_chats::emit_changed(app.handle(), "vault", None);
                 sync_auto::request_sync_after_unlock();
             }
 
             // Background sync: debounce after dirty + periodic pull.
             sync_auto::start(app.handle().clone());
+
+            // Background update checks (respects updater_settings.json).
+            updater::start(app.handle().clone());
 
             // Start background screen-lock monitor (macOS only).
             #[cfg(target_os = "macos")]
@@ -3130,10 +4040,20 @@ pub fn run() {
             // way to show the window or quit.
             let show_item =
                 MenuItem::with_id(app, "tray-show", "Show Termifai", true, None::<&str>)?;
+            let check_updates_item = MenuItem::with_id(
+                app,
+                "tray-check-updates",
+                "Check for Updates...",
+                true,
+                None::<&str>,
+            )?;
             let quit_item = MenuItem::with_id(app, "tray-quit", "Quit", true, None::<&str>)?;
             let force_quit_item =
                 MenuItem::with_id(app, "tray-force-quit", "Force Quit", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item, &force_quit_item])?;
+            let tray_menu = Menu::with_items(
+                app,
+                &[&show_item, &check_updates_item, &quit_item, &force_quit_item],
+            )?;
             TrayIconBuilder::new()
                 .icon(
                     app.default_window_icon()
@@ -3150,6 +4070,9 @@ pub fn run() {
                             let _ = window.show();
                             let _ = window.set_focus();
                         }
+                    }
+                    "tray-check-updates" => {
+                        trigger_check_for_updates(app);
                     }
                     "tray-quit" => {
                         if load_general_settings(app).run_in_background {
@@ -3207,10 +4130,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| match event {
-            tauri::RunEvent::ExitRequested { api, .. } => {
+            tauri::RunEvent::ExitRequested { api, code, .. } => {
                 let run_in_background = load_general_settings(app_handle).run_in_background;
+                let is_restart = code == Some(tauri::RESTART_EXIT_CODE);
                 log::info!(
-                    "exit requested (run_in_background={run_in_background}, should_exit={})",
+                    "exit requested (run_in_background={run_in_background}, is_restart={is_restart}, should_exit={})",
                     SHOULD_EXIT.load(std::sync::atomic::Ordering::SeqCst)
                 );
                 if !run_in_background {
@@ -3218,7 +4142,7 @@ pub fn run() {
                     // daemon from resurrecting the app — see force_quit_app.
                     global_hotkey::clean_quit(app_handle);
                     global_hotkey::kill_daemon();
-                } else if !SHOULD_EXIT.load(std::sync::atomic::Ordering::SeqCst) {
+                } else if !is_restart && !SHOULD_EXIT.load(std::sync::atomic::Ordering::SeqCst) {
                     api.prevent_exit();
                     for window in app_handle.webview_windows().values() {
                         let _ = window.hide();
@@ -3239,6 +4163,17 @@ pub fn run() {
                 has_visible_windows: false,
                 ..
             } => {
+                // During a cold Quick Terminal launch the panel cannot mark
+                // itself shown until its hidden webview reports ready. macOS
+                // may deliver Reopen in that gap; never use it to surface
+                // the main window while the quick-terminal request is pending.
+                let quick_terminal_pending = app_handle
+                    .state::<quick_terminal::PendingToggle>()
+                    .0
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if quick_terminal::is_shown() || quick_terminal_pending {
+                    return;
+                }
                 if let Some(window) = app_handle.get_webview_window("main") {
                     revive_webview_if_stuck(&window);
                     global_hotkey::set_dock_visible(app_handle, true);
@@ -3248,6 +4183,30 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+/// Shows the main window, opens the update dialog, and kicks off an interactive update check.
+fn trigger_check_for_updates(app: &tauri::AppHandle) {
+    match app.get_webview_window("main") {
+        Some(window) => {
+            revive_webview_if_stuck(&window);
+            global_hotkey::set_dock_visible(app, true);
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        None => {
+            if let Err(e) = build_main_window(app, true) {
+                log::error!("failed to rebuild main window for update check: {e}");
+            } else {
+                global_hotkey::set_dock_visible(app, true);
+            }
+        }
+    }
+    let _ = app.emit_to("main", "updater:open-dialog", ());
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = updater::check_for_updates(handle, true).await;
+    });
 }
 
 /// Shared logic for opening the settings window (used by both command and menu event).

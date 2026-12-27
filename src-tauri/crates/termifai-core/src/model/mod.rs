@@ -1,4 +1,6 @@
+pub mod bastion;
 pub mod forwards;
+pub mod homai;
 pub mod hosts;
 pub mod snippets;
 pub mod ssh_keys;

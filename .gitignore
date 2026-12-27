@@ -16,7 +16,9 @@ src-tauri/binaries/
 .kiro/
 .amazonq/
 .claude/
-docs/
+docs/*
+!docs/homai/
+!docs/homai/*.md
 AGENTS.md
 
 # OS

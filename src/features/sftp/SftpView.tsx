@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { sftpCall, sftpTransfer } from "@/lib/api/sftp";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { sftpCall, sftpTransfer, type TerminalCwdRequestPayload } from "@/lib/api/sftp";
+import { listHosts } from "@/lib/api/hosts";
 import { subscribe, subscribeOsDragDrop } from "@/lib/api/transport";
 import {
   ChevronRight,
@@ -9,8 +11,11 @@ import {
   GripVertical,
   HardDrive,
   MoreVertical,
+  RefreshCw,
   Search,
   Server,
+  Shield,
+  TerminalSquare,
   Upload,
   X,
 } from "lucide-react";
@@ -23,9 +28,50 @@ import { SftpRenameDialog } from "@/components/app/SftpRenameDialog";
 import { SftpPermissionsDialog } from "@/components/app/SftpPermissionsDialog";
 import { SftpEmptyContextMenu } from "@/components/app/SftpEmptyContextMenu";
 import { SftpNewFolderDialog } from "@/components/app/SftpNewFolderDialog";
+import { FloatingBottomPanel } from "@/components/app/FloatingBottomPanel";
+import { XTerminal } from "@/components/app/XTerminal";
+import {
+  isShortcutMatch,
+  loadShortcuts,
+  shortcutsChangedEvent,
+  shortcutsStorageKey,
+  type ShortcutMap,
+} from "@/lib/shortcuts";
+import { prepareSshTerminalLaunch } from "@/lib/ssh-launch";
+import { joinRemotePath } from "@/lib/terminal-cwd";
+
+export interface SftpViewProps {
+  tab: AppTab;
+  isActive?: boolean;
+  isVisible?: boolean;
+  owner?: "main" | "quick-terminal";
+  remoteOnly?: boolean;
+  initialCwdRequest?: TerminalCwdRequestPayload | null;
+  syncCwdRequest?: { request: TerminalCwdRequestPayload; seq: number } | null;
+  uploadTriggerSeq?: number;
+  onRemotePathChange?: (path: string) => void;
+}
+
+interface FloatingTerminalState {
+  instanceKey: string;
+  isOpen: boolean;
+  kind: "local" | "remote";
+  hostId?: string;
+  title: string;
+  currentPath: string;
+  cwd?: string;
+  initialCommand?: string;
+  readyMarker?: string;
+  connectionLabel?: string;
+  connectionTitle?: string;
+  isBastion?: boolean;
+  initialPostConnectCd?: string;
+  navigateRequest?: { path: string; seq: number; silentIfBusy?: boolean };
+  focusRequest: number;
+}
 
 function SftpConnectingOverlay({
-  message, hostTitle, hostLabel, failed, error, onRetry, onChangeHost,
+  message, hostTitle, hostLabel, failed, error, onRetry, onChangeHost, hideChangeHost,
 }: {
   message: string;
   hostTitle: string;
@@ -34,6 +80,7 @@ function SftpConnectingOverlay({
   error: string | null;
   onRetry: () => void;
   onChangeHost: () => void;
+  hideChangeHost?: boolean;
 }) {
   const accent = failed ? "oklch(0.55 0.18 25)" : "oklch(0.55 0.14 145)";
   return (
@@ -85,12 +132,14 @@ function SftpConnectingOverlay({
             >
               Retry
             </button>
-            <button
-              className="flex-1 rounded-lg border border-border bg-[var(--color-surface-2)] py-2 text-xs font-semibold text-muted-foreground hover:bg-white/5"
-              onClick={onChangeHost}
-            >
-              Change host
-            </button>
+            {!hideChangeHost && (
+              <button
+                className="flex-1 rounded-lg border border-border bg-[var(--color-surface-2)] py-2 text-xs font-semibold text-muted-foreground hover:bg-white/5"
+                onClick={onChangeHost}
+              >
+                Change host
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -279,7 +328,34 @@ function getLocalParentPath(path: string): string {
   return joinLocalPath(path, getLocalPathParts(path).slice(0, -1));
 }
 
-export function SftpView({ tab }: { tab: AppTab }) {
+export function SftpView({
+  tab,
+  isActive = true,
+  isVisible = true,
+  owner = "main",
+  remoteOnly = false,
+  initialCwdRequest = null,
+  syncCwdRequest = null,
+  uploadTriggerSeq = 0,
+  onRemotePathChange,
+}: SftpViewProps) {
+  const [shortcuts, setShortcuts] = useState<ShortcutMap>(() => loadShortcuts());
+  const shortcutsRef = useRef<ShortcutMap>(shortcuts);
+  shortcutsRef.current = shortcuts;
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const isVisibleRef = useRef(isVisible);
+  isVisibleRef.current = isVisible;
+  const [activePane, setActivePane] = useState<"local" | "remote">(tab.sftpHostId || remoteOnly ? "remote" : "local");
+  const [floatingTerminal, setFloatingTerminal] = useState<FloatingTerminalState | null>(null);
+  const floatingTerminalRef = useRef<FloatingTerminalState | null>(null);
+  floatingTerminalRef.current = floatingTerminal;
+  const floatingTerminalCwdRef = useRef<string | null>(null);
+  const navSeqRef = useRef(0);
+  const lastSyncCwdSeqRef = useRef<number>(syncCwdRequest?.seq ?? 0);
+  const lastUploadTriggerSeqRef = useRef<number>(uploadTriggerSeq);
+  const onRemotePathChangeRef = useRef(onRemotePathChange);
+  onRemotePathChangeRef.current = onRemotePathChange;
   const [localPath, setLocalPath] = useState("/");
   const [localFiles, setLocalFiles] = useState<LocalFileEntry[]>([]);
   const [localLoading, setLocalLoading] = useState(false);
@@ -309,6 +385,8 @@ export function SftpView({ tab }: { tab: AppTab }) {
   const [connectHostTitle, setConnectHostTitle] = useState(tab.sftpHostId ? (tab.title || "SFTP") : "");
   const [connectHostLabel, setConnectHostLabel] = useState("");
   const [remotePath, setRemotePath] = useState("/");
+  const remotePathRef = useRef(remotePath);
+  remotePathRef.current = remotePath;
   const [remoteFiles, setRemoteFiles] = useState<RemoteFileEntry[]>([]);
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [remoteError, setRemoteError] = useState<string | null>(null);
@@ -500,6 +578,17 @@ export function SftpView({ tab }: { tab: AppTab }) {
   // Which pane (if any) contains the given CLIENT (CSS px) coordinates.
   // Hidden panes (inactive tab, display:none) report a zero-size rect.
   const hitTestPane = (x: number, y: number): "local" | "remote" | null => {
+    if (document.elementFromPoint(x, y)?.closest('[data-floating-panel="terminal"]')) {
+      return null;
+    }
+    if (remoteOnly) {
+      const el = remotePaneRef.current;
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+        ? "remote"
+        : null;
+    }
     if (paneRectsRef.current) {
       const { local, remote } = paneRectsRef.current;
       if (x >= local.left && x <= local.right && y >= local.top && y <= local.bottom) {
@@ -531,6 +620,7 @@ export function SftpView({ tab }: { tab: AppTab }) {
   // event and hit-test the remote pane to decide whether to upload.
   useEffect(() => {
     const unlisten = subscribeOsDragDrop((ev) => {
+      if (!isVisibleRef.current) return;
       if (ev.type === "enter" || ev.type === "over") {
         const p = osDragToClient(ev.position);
         setRemoteDragOver(isConnectedRef.current && hitTestPaneRef.current(p.x, p.y) === "remote");
@@ -554,7 +644,7 @@ export function SftpView({ tab }: { tab: AppTab }) {
   // Pointer-based drag between panes: armed on row mousedown, becomes an active
   // drag after ~8px of movement, transfers on mouseup over the opposite pane.
   const beginPaneDrag = (source: "local" | "remote", path: string, e: React.MouseEvent) => {
-    if (e.button !== 0) return;
+    if (remoteOnly || e.button !== 0) return;
     const selected = source === "local" ? selectedLocal : selectedRemote;
     const paths = selected.has(path) ? [...selected] : [path];
     paneDragRef.current = { source, paths, startX: e.clientX, startY: e.clientY, active: false };
@@ -801,6 +891,16 @@ export function SftpView({ tab }: { tab: AppTab }) {
   const handleDownload = async (paths?: string[]) => {
     const targets = paths ?? [...selectedRemote];
     if (targets.length === 0 || !isConnected || transferBusyRef.current) return;
+    let targetDir = localPath;
+    if (remoteOnly) {
+      const chosen = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "Choose download destination",
+      });
+      if (typeof chosen !== "string" || !chosen) return;
+      targetDir = chosen;
+    }
     transferBusyRef.current = true;
     setTransferError(null);
     setTransferProgress(null);
@@ -815,10 +915,18 @@ export function SftpView({ tab }: { tab: AppTab }) {
         await sftpTransfer(sftpSessionId, "sftp_download", {
           sessionId: sftpSessionId,
           remotePath: rp,
-          localPath: joinLocalPath(localPath, [...getLocalPathParts(localPath), fileName]),
+          localPath: joinLocalPath(targetDir, [...getLocalPathParts(targetDir), fileName]),
         });
       }
-      await loadLocalDir(localPath);
+      if (remoteOnly) {
+        toast.success(
+          targets.length === 1
+            ? `Downloaded ${pathBaseName(targets[0])}`
+            : `Downloaded ${targets.length} items`,
+        );
+      } else {
+        await loadLocalDir(localPath);
+      }
     } catch (e) {
       if (!String(e).includes("Cancelled")) {
         setTransferError(String(e));
@@ -852,7 +960,7 @@ export function SftpView({ tab }: { tab: AppTab }) {
         await sftpTransfer(sftpSessionId, "sftp_upload", {
           sessionId: sftpSessionId,
           localPath: lp,
-          remotePath: `${remotePath}/${fileName}`,
+          remotePath: joinRemotePath(remotePath, fileName),
         });
       }
       await loadRemoteDir(remotePath);
@@ -927,9 +1035,21 @@ export function SftpView({ tab }: { tab: AppTab }) {
   };
 
   const connectCleanupRef = useRef<(() => void) | null>(null);
+  const mountedRef = useRef(true);
+  const connectAttemptRef = useRef(0);
+  const connectingRef = useRef(false);
+  const backendSessionStartedRef = useRef(false);
 
   const performDisconnect = () => {
-    void sftpCall("sftp_disconnect", { sessionId: sftpSessionId }).catch(() => {});
+    connectAttemptRef.current += 1;
+    connectingRef.current = false;
+    connectCleanupRef.current?.();
+    connectCleanupRef.current = null;
+    if (backendSessionStartedRef.current) {
+      backendSessionStartedRef.current = false;
+      void sftpCall("sftp_disconnect", { sessionId: sftpSessionId }).catch(() => {});
+    }
+    setIsConnecting(false);
     setIsConnected(false);
     setPickedHostId(undefined);
     setConnectError(null);
@@ -942,12 +1062,24 @@ export function SftpView({ tab }: { tab: AppTab }) {
 
   const handleConnect = async (hostId?: string, hostObj?: Host) => {
     const targetHostId = hostId ?? pickedHostId;
-    if (!targetHostId) return;
+    if (!targetHostId || connectingRef.current) return;
+    connectingRef.current = true;
+    const attemptId = ++connectAttemptRef.current;
+
+    connectCleanupRef.current?.();
+    connectCleanupRef.current = null;
+
     if (hostId) setPickedHostId(hostId);
 
     const resolvedHost = hostObj ?? allHosts.find((h) => h.id === targetHostId);
     setConnectHostTitle(resolvedHost?.name || resolvedHost?.hostname || "SFTP");
-    setConnectHostLabel(resolvedHost ? `${resolvedHost.user}@${resolvedHost.hostname}:${resolvedHost.port}` : "");
+    setConnectHostLabel(
+      resolvedHost
+        ? resolvedHost.bastion
+          ? `${resolvedHost.user}@${resolvedHost.hostname} via ${resolvedHost.bastion.providerKind}`
+          : `${resolvedHost.user}@${resolvedHost.hostname}:${resolvedHost.port}`
+        : "",
+    );
 
     setIsConnecting(true);
     setConnectError(null);
@@ -957,33 +1089,53 @@ export function SftpView({ tab }: { tab: AppTab }) {
     // Subscribe to progress + done events before firing the command
     const [unlistenProgress, unlistenDone] = await Promise.all([
       subscribe<{ stage: string; message: string }>(`sftp:${sftpSessionId}:connect`, (ev) => {
+        if (!mountedRef.current || connectAttemptRef.current !== attemptId) return;
         setConnectMessage(ev.payload.message);
       }),
       subscribe<{ ok: boolean; remote_path?: string; error?: string }>(`sftp:${sftpSessionId}:done`, async (ev) => {
+        if (!mountedRef.current || connectAttemptRef.current !== attemptId) return;
         connectCleanupRef.current?.();
         connectCleanupRef.current = null;
+        connectingRef.current = false;
         if (ev.payload.ok && ev.payload.remote_path) {
           // تا لیست ریموت کامل نشه isConnected نزن — وگرنه overlay و پنل با هم دو تکه می‌شن
           setConnectMessage("Loading directory...");
           await loadRemoteDir(ev.payload.remote_path);
+          if (!mountedRef.current || connectAttemptRef.current !== attemptId) return;
+          setActivePane("remote");
           setIsConnected(true);
         } else {
+          backendSessionStartedRef.current = false;
           setConnectError(ev.payload.error ?? "Connection failed");
         }
         setIsConnecting(false);
       }),
     ]);
 
+    if (!mountedRef.current || connectAttemptRef.current !== attemptId) {
+      unlistenProgress();
+      unlistenDone();
+      return;
+    }
+
     const cleanup = () => { unlistenProgress(); unlistenDone(); };
     connectCleanupRef.current = cleanup;
+    backendSessionStartedRef.current = true;
 
     // Command returns immediately — actual connection runs in Rust background thread
     try {
-      await sftpCall("sftp_connect_from_host", { hostId: targetHostId, sessionId: sftpSessionId });
+      await sftpCall("sftp_connect_from_host", {
+        hostId: targetHostId,
+        sessionId: sftpSessionId,
+        cwdRequest: initialCwdRequest ?? undefined,
+      });
     } catch (e) {
       // Only fires if credential resolution fails (before background spawn)
+      if (!mountedRef.current || connectAttemptRef.current !== attemptId) return;
       cleanup();
       connectCleanupRef.current = null;
+      connectingRef.current = false;
+      backendSessionStartedRef.current = false;
       setConnectError(String(e));
       setIsConnecting(false);
     }
@@ -999,6 +1151,9 @@ export function SftpView({ tab }: { tab: AppTab }) {
       });
       setRemoteFiles(files);
       setRemotePath(path);
+      setSelectedRemote(new Set());
+      setLastRemoteClick(null);
+      onRemotePathChangeRef.current?.(path);
     } catch (e) {
       setRemoteError(String(e));
     } finally {
@@ -1006,16 +1161,216 @@ export function SftpView({ tab }: { tab: AppTab }) {
     }
   };
 
+  const handlePickUploadFiles = useCallback(async () => {
+    if (!isConnectedRef.current) return;
+    const selected = await openDialog({
+      multiple: true,
+      title: "Select files to upload",
+    });
+    if (!selected) return;
+    const paths = Array.isArray(selected) ? selected : [selected];
+    if (paths.length > 0) {
+      transferRef.current.upload(paths);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!remoteOnly || !isConnected) return;
+    if (uploadTriggerSeq === lastUploadTriggerSeqRef.current) return;
+    lastUploadTriggerSeqRef.current = uploadTriggerSeq;
+    void handlePickUploadFiles();
+  }, [uploadTriggerSeq, remoteOnly, isConnected, handlePickUploadFiles]);
+
+  useEffect(() => {
+    if (!syncCwdRequest || !isConnected) return;
+    if (syncCwdRequest.seq === lastSyncCwdSeqRef.current) return;
+    lastSyncCwdSeqRef.current = syncCwdRequest.seq;
+    let cancelled = false;
+    void sftpCall<string>("sftp_resolve_terminal_cwd", {
+      sessionId: sftpSessionId,
+      cwdRequest: syncCwdRequest.request,
+    })
+      .then((resolved) => {
+        if (!cancelled && resolved !== remotePathRef.current) return loadRemoteDir(resolved);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [syncCwdRequest, isConnected, sftpSessionId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (remoteOnly) return;
+    const applyShortcuts = (next: ShortcutMap) => {
+      shortcutsRef.current = next;
+      setShortcuts(next);
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === shortcutsStorageKey) applyShortcuts(loadShortcuts());
+    };
+    const onCustom = (event: Event) => {
+      applyShortcuts((event as CustomEvent<ShortcutMap>).detail);
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(shortcutsChangedEvent, onCustom);
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void subscribe<ShortcutMap>(shortcutsChangedEvent, (event) => {
+      applyShortcuts(event.payload);
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(shortcutsChangedEvent, onCustom);
+      unlisten?.();
+    };
+  }, [remoteOnly]);
+
+  const openFloatingTerminal = useCallback(
+    async (
+      target: { kind: "local" | "remote"; path: string },
+      options?: { silentIfBusy?: boolean },
+    ) => {
+      if (remoteOnly) return;
+      const targetHostId = target.kind === "remote" ? pickedHostId : undefined;
+      if (target.kind === "remote" && !targetHostId) {
+        toast.error("No connected remote host");
+        return;
+      }
+
+      const existing = floatingTerminalRef.current;
+      if (
+        existing &&
+        existing.kind === target.kind &&
+        existing.hostId === targetHostId
+      ) {
+        const currentKnownPath = floatingTerminalCwdRef.current ?? existing.currentPath;
+        const shouldNavigate = currentKnownPath !== target.path;
+        const nextNavSeq = shouldNavigate ? ++navSeqRef.current : existing.navigateRequest?.seq;
+        setFloatingTerminal({
+          ...existing,
+          isOpen: true,
+          currentPath: existing.currentPath,
+          focusRequest: existing.focusRequest + 1,
+          navigateRequest:
+            shouldNavigate && nextNavSeq !== undefined
+              ? { path: target.path, seq: nextNavSeq, silentIfBusy: options?.silentIfBusy }
+              : existing.navigateRequest,
+        });
+        return;
+      }
+
+      if (target.kind === "local") {
+        floatingTerminalCwdRef.current = target.path;
+        setFloatingTerminal({
+          instanceKey: `ft-local-${Date.now()}`,
+          isOpen: true,
+          kind: "local",
+          title: "Local Terminal",
+          currentPath: target.path,
+          cwd: target.path,
+          focusRequest: 1,
+        });
+        return;
+      }
+
+      try {
+        let host = allHosts.find((h) => h.id === targetHostId);
+        if (!host) {
+          const { hosts } = await listHosts();
+          host = hosts.find((h) => h.id === targetHostId);
+        }
+        if (!host) {
+          toast.error("Host not found", { description: "This host is no longer in your vault." });
+          return;
+        }
+        const launch = await prepareSshTerminalLaunch(host, {
+          tabId: `ft-${tab.id}-${Date.now()}`,
+          workingDirectoryOverride: target.path,
+          disableTmux: true,
+        });
+        floatingTerminalCwdRef.current = target.path;
+        setFloatingTerminal({
+          instanceKey: `ft-ssh-${host.id}-${Date.now()}`,
+          isOpen: true,
+          kind: "remote",
+          hostId: host.id,
+          title: launch.connectionTitle,
+          currentPath: target.path,
+          initialCommand: launch.command,
+          readyMarker: launch.readyMarker,
+          connectionLabel: launch.connectionLabel,
+          connectionTitle: launch.connectionTitle,
+          isBastion: launch.isBastion,
+          initialPostConnectCd: launch.initialPostConnectCd,
+          focusRequest: 1,
+        });
+      } catch (err) {
+        toast.error("Failed to open terminal", { description: String(err) });
+      }
+    },
+    [allHosts, pickedHostId, remoteOnly, tab.id],
+  );
+
+  useEffect(() => {
+    if (remoteOnly) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!isActiveRef.current || event.repeat) return;
+      const target = event.target as HTMLElement | null;
+      const isEditable =
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.isContentEditable;
+      const isXtermInput = Boolean(target?.closest(".xterm"));
+      if (isEditable && !isXtermInput) return;
+
+      if (!isShortcutMatch(event, shortcutsRef.current["toggle-floating-panel"])) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      if (floatingTerminalRef.current?.isOpen) {
+        setFloatingTerminal((prev) => (prev ? { ...prev, isOpen: false } : null));
+        return;
+      }
+
+      if (activePane === "remote") {
+        if (isConnectedRef.current && pickedHostId) {
+          void openFloatingTerminal({ kind: "remote", path: remotePath }, { silentIfBusy: true });
+        } else if (isConnecting) {
+          toast.info("Wait for SFTP connection to finish");
+        } else {
+          void openFloatingTerminal({ kind: "local", path: localPath }, { silentIfBusy: true });
+        }
+      } else {
+        void openFloatingTerminal({ kind: "local", path: localPath }, { silentIfBusy: true });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [activePane, isConnecting, localPath, openFloatingTerminal, pickedHostId, remoteOnly, remotePath]);
+
   // Auto-connect on mount if hostId is pre-set
   useEffect(() => {
+    mountedRef.current = true;
     if (tab.sftpHostId && !isConnectedRef.current) {
       void handleConnect();
     }
     return () => {
       // Disconnect when component unmounts. Disconnecting removes the keepalive and session.
+      mountedRef.current = false;
+      connectingRef.current = false;
+      connectAttemptRef.current += 1;
       connectCleanupRef.current?.();
       connectCleanupRef.current = null;
-      void sftpCall("sftp_disconnect", { sessionId: sftpSessionId }).catch(() => {});
+      if (backendSessionStartedRef.current) {
+        backendSessionStartedRef.current = false;
+        void sftpCall("sftp_disconnect", { sessionId: sftpSessionId }).catch(() => {});
+      }
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -1026,6 +1381,8 @@ export function SftpView({ tab }: { tab: AppTab }) {
       const files = await sftpCall<LocalFileEntry[]>("sftp_list_local", { path });
       setLocalFiles(files);
       setLocalPath(path);
+      setSelectedLocal(new Set());
+      setLastLocalClick(null);
     } catch (e) {
       setLocalError(String(e));
     } finally {
@@ -1034,10 +1391,11 @@ export function SftpView({ tab }: { tab: AppTab }) {
   };
 
   useEffect(() => {
+    if (remoteOnly) return;
     sftpCall<string>("get_home_dir")
       .then((home) => loadLocalDir(home))
       .catch(() => loadLocalDir(localPath));
-  }, []); // load on mount
+  }, [remoteOnly]); // load on mount
 
   const localParent = getLocalParentPath(localPath);
   const localPathParts = getLocalPathParts(localPath);
@@ -1089,10 +1447,21 @@ export function SftpView({ tab }: { tab: AppTab }) {
       onClick={() => void handleConnect(h.id, h)}
     >
       <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-[var(--color-surface-2)]">
-        <Server className="h-3.5 w-3.5 text-muted-foreground" />
+        {h.bastion ? (
+          <Shield className="h-3.5 w-3.5 text-[var(--color-brand-cyan)]" />
+        ) : (
+          <Server className="h-3.5 w-3.5 text-muted-foreground" />
+        )}
       </div>
-      <div className="min-w-0">
-        <div className="truncate text-sm font-medium text-foreground">{h.name || h.hostname}</div>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5 truncate text-sm font-medium text-foreground">
+          <span className="truncate">{h.name || h.hostname}</span>
+          {h.bastion && (
+            <span className="shrink-0 rounded border border-[var(--color-brand-cyan)]/35 bg-[var(--color-brand-cyan)]/10 px-1.5 py-0.2 text-[10px] font-medium text-[var(--color-brand-cyan)]">
+              {h.bastion.providerKind}
+            </span>
+          )}
+        </div>
         <div className="truncate text-xs text-muted-foreground">{h.user}@{h.hostname}:{h.port}</div>
       </div>
     </button>
@@ -1147,7 +1516,7 @@ export function SftpView({ tab }: { tab: AppTab }) {
 
   return (
     <div
-      className="flex h-full min-h-0 flex-1 flex-col transition-colors"
+      className="relative flex h-full min-h-0 flex-1 flex-col overflow-hidden transition-colors"
     >
       {/* Drag ghost for pointer-based pane-to-pane drags */}
       <div
@@ -1159,9 +1528,9 @@ export function SftpView({ tab }: { tab: AppTab }) {
           willChange: "transform",
         }}
       />
-      {/* Transfer progress — fixed bottom sheet, does not affect layout */}
+      {/* Transfer progress — scoped bottom sheet, does not affect layout */}
       {(transferOverall || transferError || transferStatus) && (
-        <div className="fixed bottom-0 left-0 right-0 z-40 flex h-12 items-center gap-3 border-t border-border bg-[var(--color-surface-2)] px-4 text-xs shadow-[0_-4px_24px_rgba(0,0,0,0.3)]">
+        <div className="absolute bottom-0 left-0 right-0 z-40 flex h-12 items-center gap-3 border-t border-border bg-[var(--color-surface-2)] px-4 text-xs shadow-[0_-4px_24px_rgba(0,0,0,0.3)]">
           {transferStatus?.status === "paused" ? (
             <>
               <span className="min-w-0 flex-1 truncate text-red-400">
@@ -1253,8 +1622,12 @@ export function SftpView({ tab }: { tab: AppTab }) {
       )}
       <div ref={paneContainerRef} className="flex min-h-0 flex-1">
       {/* Local pane */}
+      {!remoteOnly && (
+      <>
       <div
         ref={localPaneRef}
+        onPointerDownCapture={() => setActivePane("local")}
+        onContextMenuCapture={() => setActivePane("local")}
         className="relative flex flex-col border-r border-border overflow-hidden transition-colors"
         style={{ width: `${localWidthPct}%` }}
       >
@@ -1323,6 +1696,8 @@ export function SftpView({ tab }: { tab: AppTab }) {
             </div>
           </div>
           <SftpEmptyContextMenu
+            onOpenTerminal={() => void openFloatingTerminal({ kind: "local", path: localPath })}
+            openTerminalShortcut={shortcuts["toggle-floating-panel"]}
             onNewFolder={() => setNewFolderTarget("local")}
             onRefresh={() => void loadLocalDir(localPath)}
           >
@@ -1356,6 +1731,8 @@ export function SftpView({ tab }: { tab: AppTab }) {
                     hasClipboard={localClipboard.length > 0}
                     onOpen={() => handleOpenLocal(f.path)}
                     onOpenWith={() => setOpenWithTarget({ path: f.path, isLocal: true })}
+                    onOpenTerminal={f.is_dir ? () => void openFloatingTerminal({ kind: "local", path: f.path }) : undefined}
+                    openTerminalShortcut={shortcuts["toggle-floating-panel"]}
                     onDownload={() => {}}
                     onUpload={() => void handleUpload(selectedLocal.has(f.path) ? [...selectedLocal] : [f.path])}
                     onCopy={() => handleCopyLocal(selectedLocal.size > 0 ? [...selectedLocal] : [f.path])}
@@ -1419,12 +1796,16 @@ export function SftpView({ tab }: { tab: AppTab }) {
       >
         <GripVertical className="h-3.5 w-3.5 text-muted-foreground" />
       </div>
+      </>
+      )}
 
       {/* Remote pane */}
       <div
         ref={remotePaneRef}
-        className={`relative flex flex-col overflow-hidden transition-colors ${remoteDropTarget ? "bg-[oklch(0.45_0.12_145)]/5" : ""}`}
-        style={{ width: `calc(100% - ${localWidthPct}% - 24px)` }}
+        onPointerDownCapture={() => setActivePane("remote")}
+        onContextMenuCapture={() => setActivePane("remote")}
+        className={`relative flex flex-col overflow-hidden transition-colors ${remoteOnly ? "w-full flex-1" : ""} ${remoteDropTarget ? "bg-[oklch(0.45_0.12_145)]/5" : ""}`}
+        style={remoteOnly ? undefined : { width: `calc(100% - ${localWidthPct}% - 24px)` }}
       >
         {remoteDragOver && (
           <div className="pointer-events-none absolute inset-0 z-30">
@@ -1433,6 +1814,7 @@ export function SftpView({ tab }: { tab: AppTab }) {
         )}
         <SftpDropOverlay label="Drop to upload here" accent="oklch(0.45 0.12 145)" icon={Upload} domRef={remoteDropOverlayRef} />
         <SftpCancelOverlay domRef={remoteCancelOverlayRef} />
+        {!remoteOnly && (
         <div className="flex h-11 items-center justify-between border-b border-border bg-[var(--color-surface)] px-4">
           <div className="flex items-center gap-2 text-sm font-medium">
             <span className="flex h-5 w-5 items-center justify-center rounded bg-[oklch(0.45_0.12_145)]">
@@ -1479,6 +1861,7 @@ export function SftpView({ tab }: { tab: AppTab }) {
             </div>
           </div>
         </div>
+        )}
 
         {/* Not connected — host picker (no host selected yet) */}
         {!isConnected && !isConnecting && !pickedHostId && (
@@ -1523,7 +1906,8 @@ export function SftpView({ tab }: { tab: AppTab }) {
             failed={!isConnecting && !!connectError}
             error={connectError}
             onRetry={() => void handleConnect()}
-            onChangeHost={() => { setPickedHostId(undefined); setConnectError(null); setConnectLogs([]); }}
+            onChangeHost={() => { connectingRef.current = false; setPickedHostId(undefined); setConnectError(null); setConnectLogs([]); }}
+            hideChangeHost={remoteOnly}
           />
         )}
 
@@ -1534,28 +1918,71 @@ export function SftpView({ tab }: { tab: AppTab }) {
                 mirrored from the rows ScrollArea (see the sync effect above) so they visually
                 track its horizontal position without needing a scrollbar of their own. */}
             <div className="flex min-h-0 flex-1 flex-col">
-              <div ref={remoteHeaderRef} className="overflow-hidden">
-                <div className="flex min-w-[500px] items-center gap-1 border-b border-border px-4 py-2 text-xs text-muted-foreground">
-                  <button className="hover:text-foreground" onClick={() => void loadRemoteDir("/")}>
-                    <HardDrive className="h-3.5 w-3.5" />
-                  </button>
-                  {remotePath.split("/").filter(Boolean).map((part, i, arr) => {
-                    const partPath = "/" + arr.slice(0, i + 1).join("/");
-                    return (
-                      <span key={partPath} className="flex items-center gap-1">
-                        <span className="opacity-40">›</span>
-                        <button className="hover:text-foreground" onClick={() => void loadRemoteDir(partPath)}>
-                          {part}
-                        </button>
-                      </span>
-                    );
-                  })}
+              <div className="relative">
+                <div ref={remoteHeaderRef} className="overflow-hidden">
+                  <div className={`flex min-w-[500px] items-center gap-1 border-b border-border px-4 py-2 text-xs text-muted-foreground ${remoteOnly ? "pr-20" : ""}`}>
+                    <button className="hover:text-foreground" onClick={() => void loadRemoteDir("/")}>
+                      <HardDrive className="h-3.5 w-3.5" />
+                    </button>
+                    {remotePath.split("/").filter(Boolean).map((part, i, arr) => {
+                      const partPath = "/" + arr.slice(0, i + 1).join("/");
+                      return (
+                        <span key={partPath} className="flex items-center gap-1">
+                          <span className="opacity-40">›</span>
+                          <button className="hover:text-foreground" onClick={() => void loadRemoteDir(partPath)}>
+                            {part}
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                  <div className="grid min-w-[500px] grid-cols-[1fr_160px_90px_70px] border-b border-border px-4 py-2 text-[11px] uppercase tracking-wider text-muted-foreground">
+                    <span>Name</span><span>Date Modified</span><span>Size</span><span>Kind</span>
+                  </div>
                 </div>
-                <div className="grid min-w-[500px] grid-cols-[1fr_160px_90px_70px] border-b border-border px-4 py-2 text-[11px] uppercase tracking-wider text-muted-foreground">
-                  <span>Name</span><span>Date Modified</span><span>Size</span><span>Kind</span>
-                </div>
+                {remoteOnly && (
+                  <div className="absolute right-2 top-1 flex items-center gap-0.5 bg-background/90 pl-2 backdrop-blur-sm">
+                    <button
+                      type="button"
+                      className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:bg-[var(--color-surface-2)] hover:text-foreground"
+                      title="Refresh"
+                      aria-label="Refresh"
+                      onClick={() => remotePath && void loadRemoteDir(remotePath)}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    </button>
+                    <div className="relative">
+                      <button
+                        type="button"
+                        className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:bg-[var(--color-surface-2)] hover:text-foreground"
+                        title="View options"
+                        aria-label="View options"
+                        onClick={() => setRemoteMenuOpen((v) => !v)}
+                      >
+                        <MoreVertical className="h-3.5 w-3.5" />
+                      </button>
+                      {remoteMenuOpen && (
+                        <>
+                          <div className="fixed inset-0 z-10" onClick={() => setRemoteMenuOpen(false)} />
+                          <div className="absolute right-0 top-full z-20 mt-1 w-44 overflow-hidden rounded-lg border border-border bg-popover shadow-lg">
+                            <button
+                              className="flex w-full items-center justify-between px-3 py-2 text-xs text-foreground hover:bg-[var(--color-surface)]"
+                              onClick={() => { setShowHiddenRemote((v) => !v); setRemoteMenuOpen(false); }}
+                            >
+                              Show hidden files
+                              <span className={`h-3.5 w-3.5 rounded border ${showHiddenRemote ? "border-[var(--color-brand-cyan)] bg-[var(--color-brand-cyan)]" : "border-border"}`} />
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
               <SftpEmptyContextMenu
+                onOpenTerminal={!remoteOnly ? () => void openFloatingTerminal({ kind: "remote", path: remotePath }) : undefined}
+                openTerminalShortcut={shortcuts["toggle-floating-panel"]}
+                onUploadFiles={remoteOnly ? () => void handlePickUploadFiles() : undefined}
                 onNewFolder={() => setNewFolderTarget("remote")}
                 onRefresh={() => remotePath && void loadRemoteDir(remotePath)}
               >
@@ -1592,6 +2019,8 @@ export function SftpView({ tab }: { tab: AppTab }) {
                         hasClipboard={remoteClipboard.length > 0}
                         onOpen={() => void handleOpenRemote(f.path).catch((e: unknown) => toast.error(String(e)))}
                         onOpenWith={() => setOpenWithTarget({ path: f.path, isLocal: false })}
+                        onOpenTerminal={!remoteOnly && f.is_dir ? () => void openFloatingTerminal({ kind: "remote", path: f.path }) : undefined}
+                        openTerminalShortcut={shortcuts["toggle-floating-panel"]}
                         onDownload={() => void handleDownload(selectedRemote.has(f.path) ? [...selectedRemote] : [f.path])}
                         onUpload={() => {}}
                         onCopy={() => handleCopyRemote(selectedRemote.size > 0 ? [...selectedRemote] : [f.path])}
@@ -1774,7 +2203,7 @@ export function SftpView({ tab }: { tab: AppTab }) {
               .then(() => loadLocalDir(localPath))
               .catch((e: unknown) => toast.error(String(e)));
           } else if (newFolderTarget === "remote" && remotePath) {
-            void sftpCall("sftp_mkdir_remote", { sessionId: sftpSessionId, path: `${remotePath}/${name}` })
+            void sftpCall("sftp_mkdir_remote", { sessionId: sftpSessionId, path: joinRemotePath(remotePath, name) })
               .then(() => loadRemoteDir(remotePath))
               .catch((e: unknown) => toast.error(String(e)));
           }
@@ -1918,6 +2347,60 @@ export function SftpView({ tab }: { tab: AppTab }) {
           </AlertDialog.Content>
         </AlertDialog.Portal>
       </AlertDialog.Root>
+
+      {/* Bottom-to-top floating terminal panel */}
+      {!remoteOnly && floatingTerminal && (
+        <FloatingBottomPanel
+          panelKind="terminal"
+          isOpen={floatingTerminal.isOpen}
+          storageKey="termifai:float-terminal-height"
+          title={floatingTerminal.title}
+          subtitle={floatingTerminal.currentPath}
+          icon={
+            <TerminalSquare
+              className={`h-3.5 w-3.5 ${
+                floatingTerminal.kind === "remote"
+                  ? "text-[oklch(0.65_0.12_145)]"
+                  : "text-[oklch(0.7_0.13_230)]"
+              }`}
+            />
+          }
+          shortcut={shortcuts["toggle-floating-panel"]}
+          onHide={() => setFloatingTerminal((prev) => (prev ? { ...prev, isOpen: false } : null))}
+          onClose={() => {
+            floatingTerminalCwdRef.current = null;
+            setFloatingTerminal(null);
+          }}
+        >
+          <XTerminal
+            key={floatingTerminal.instanceKey}
+            cwd={floatingTerminal.cwd}
+            hostId={floatingTerminal.hostId}
+            initialCommand={floatingTerminal.initialCommand}
+            readyMarker={floatingTerminal.readyMarker}
+            connectionLabel={floatingTerminal.connectionLabel}
+            connectionTitle={floatingTerminal.connectionTitle}
+            isBastion={floatingTerminal.isBastion}
+            initialPostConnectCd={floatingTerminal.initialPostConnectCd}
+            navigateRequest={floatingTerminal.navigateRequest}
+            focusRequest={floatingTerminal.focusRequest}
+            isActive={isActive && floatingTerminal.isOpen}
+            isVisible={isVisible && floatingTerminal.isOpen}
+            onCwdHintChange={(hint) => {
+              if (!hint.authoritative) return;
+              floatingTerminalCwdRef.current = hint.path;
+              setFloatingTerminal((prev) =>
+                prev && prev.currentPath !== hint.path ? { ...prev, currentPath: hint.path } : prev,
+              );
+            }}
+            onClose={() => {
+              floatingTerminalCwdRef.current = null;
+              setFloatingTerminal(null);
+            }}
+            owner={owner}
+          />
+        </FloatingBottomPanel>
+      )}
     </div>
   );
 }

@@ -206,6 +206,14 @@ pub fn classify_transfer_error(msg: &str) -> TransferErrorClass {
         "is a directory",
         "not a directory",
         "already exists",
+        "blocked by jumpserver",
+        "acl policy",
+        "not permitted",
+        "not allowed",
+        "forbidden",
+        "subsystem denied",
+        "otp",
+        "mfa",
     ];
     for needle in PERMANENT {
         if lower.contains(needle) {
@@ -463,6 +471,24 @@ mod tests {
         assert!(!is_retryable_network_error("stat '/x': No such file"));
         assert!(!is_retryable_network_error("Host key mismatch"));
         assert!(!is_retryable_network_error("Key auth failed: bad key"));
+    }
+
+    #[test]
+    fn jumpserver_acl_and_otp_errors_are_permanent() {
+        assert_eq!(
+            classify_transfer_error(
+                "SFTP session was blocked by JumpServer ACL policy or disabled for this asset."
+            ),
+            TransferErrorClass::Permanent
+        );
+        assert_eq!(
+            classify_transfer_error("OTP verification timed out"),
+            TransferErrorClass::Permanent
+        );
+        assert_eq!(
+            classify_transfer_error("MFA verification required"),
+            TransferErrorClass::Permanent
+        );
     }
 
     #[test]

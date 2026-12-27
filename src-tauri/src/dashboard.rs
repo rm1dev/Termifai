@@ -807,6 +807,8 @@ pub enum ActorCmd {
     /// Internal wake-up from the events watcher thread: do an out-of-band container poll
     /// and emit it directly, no reply channel — nothing is synchronously waiting on it.
     PokeContainers,
+    /// User-requested reconnect: resets retry backoff and allows an interactive OTP prompt.
+    Reconnect,
     Disconnect,
 }
 
@@ -862,6 +864,7 @@ fn ssh_connect(
         username: user,
         password,
         key_path,
+        interactive_prompt: None,
     };
     crate::ssh::connect(&cfg, |_stage, _msg| {}).map_err(String::from)
 }
@@ -887,13 +890,72 @@ struct ActorState {
     prev_total_ticks_for_proc: u64,     // aggregate CPU ticks at last process sample
 }
 
-struct ActorConfig {
-    host_id: String,
+#[derive(Clone)]
+struct DirectTarget {
     hostname: String,
     port: u16,
     user: String,
     password: Option<String>,
     key_path: Option<std::path::PathBuf>,
+}
+
+fn ensure_bastion_session_before_gate(
+    app: &AppHandle,
+    host_id: &str,
+    allow_interactive_otp: bool,
+) -> Result<(), String> {
+    let vault = crate::hosts::list_hosts(app)?;
+    let host = vault
+        .hosts
+        .into_iter()
+        .find(|h| h.id == host_id)
+        .ok_or_else(|| format!("Host '{}' not found", host_id))?;
+    crate::bastion::ensure_provider_session(app, &host, allow_interactive_otp)
+}
+
+fn resolve_actor_target(
+    app: &AppHandle,
+    host_id: &str,
+    fallback: &DirectTarget,
+    is_bastion: bool,
+    allow_interactive_otp: bool,
+) -> Result<DirectTarget, String> {
+    if !is_bastion {
+        return Ok(fallback.clone());
+    }
+    let vault = crate::hosts::list_hosts(app)?;
+    let host = vault
+        .hosts
+        .into_iter()
+        .find(|h| h.id == host_id)
+        .ok_or_else(|| format!("Host '{}' not found", host_id))?;
+    match crate::bastion::resolve_host_connection_with_options(
+        app,
+        &host,
+        termifai_core::bastion::ConnectionProtocol::Ssh,
+        crate::bastion::ResolveOptions {
+            allow_interactive_otp,
+            allow_direct_fallback: false,
+        },
+    )? {
+        Some((resolved, _)) => Ok(DirectTarget {
+            hostname: resolved.hostname,
+            port: resolved.port,
+            user: resolved.username,
+            password: resolved.password,
+            key_path: resolved
+                .private_key_path
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from),
+        }),
+        None => Ok(fallback.clone()),
+    }
+}
+
+struct ActorConfig {
+    host_id: String,
+    is_bastion: bool,
+    fallback: DirectTarget,
     gate: std::sync::Arc<ConnectGate>,
     /// Clone of this actor's own command sender, handed to the events-watcher thread so it
     /// can loop `PokeContainers` back into the main actor loop.
@@ -904,24 +966,47 @@ struct ActorConfig {
 /// succeeds or a `Disconnect` arrives. `Poll` commands received while waiting are
 /// answered with the current error so callers don't hang. Returns `None` if the actor
 /// should terminate.
-#[allow(clippy::too_many_arguments)]
 fn connect_with_backoff(
     app: &AppHandle,
     host_id: &str,
-    hostname: &str,
-    port: u16,
-    user: &str,
-    password: Option<&str>,
-    key_path: Option<&std::path::Path>,
+    is_bastion: bool,
+    fallback: &DirectTarget,
+    initial_allow_otp: bool,
     gate: &ConnectGate,
     rx: &std::sync::mpsc::Receiver<ActorCmd>,
 ) -> Option<Session> {
     const BACKOFF_SECS: [u64; 3] = [5, 15, 60];
     let mut attempt = 0usize;
+    let mut allow_otp = initial_allow_otp;
     loop {
-        gate.acquire();
-        let result = ssh_connect(hostname, port, user, password, key_path);
-        gate.release();
+        let result = if is_bastion {
+            ensure_bastion_session_before_gate(app, host_id, allow_otp).and_then(|()| {
+                gate.acquire();
+                let res =
+                    resolve_actor_target(app, host_id, fallback, true, false).and_then(|target| {
+                        ssh_connect(
+                            &target.hostname,
+                            target.port,
+                            &target.user,
+                            target.password.as_deref(),
+                            target.key_path.as_deref(),
+                        )
+                    });
+                gate.release();
+                res
+            })
+        } else {
+            gate.acquire();
+            let res = ssh_connect(
+                &fallback.hostname,
+                fallback.port,
+                &fallback.user,
+                fallback.password.as_deref(),
+                fallback.key_path.as_deref(),
+            );
+            gate.release();
+            res
+        };
 
         match result {
             Ok(s) => {
@@ -932,9 +1017,14 @@ fn connect_with_backoff(
                 emit_status(app, host_id, "offline", Some(e.clone()));
                 let wait = Duration::from_secs(BACKOFF_SECS[attempt.min(BACKOFF_SECS.len() - 1)]);
                 attempt += 1;
+                allow_otp = false;
                 match rx.recv_timeout(wait) {
                     Ok(ActorCmd::Disconnect)
                     | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                    Ok(ActorCmd::Reconnect) => {
+                        attempt = 0;
+                        allow_otp = true;
+                    }
                     Ok(ActorCmd::Poll { reply, .. }) => {
                         let _ = reply.send(HostPollResult {
                             host_id: host_id.to_string(),
@@ -961,11 +1051,8 @@ fn connect_with_backoff(
 fn run_actor(app: AppHandle, cfg: ActorConfig, rx: std::sync::mpsc::Receiver<ActorCmd>) {
     let ActorConfig {
         host_id,
-        hostname,
-        port,
-        user,
-        password,
-        key_path,
+        is_bastion,
+        fallback,
         gate,
         self_tx,
     } = cfg;
@@ -975,20 +1062,11 @@ fn run_actor(app: AppHandle, cfg: ActorConfig, rx: std::sync::mpsc::Receiver<Act
 
     emit_status(&app, &host_id, "connecting", None);
 
-    let session = match connect_with_backoff(
-        &app,
-        &host_id,
-        &hostname,
-        port,
-        &user,
-        password.as_deref(),
-        key_path.as_deref(),
-        &gate,
-        &rx,
-    ) {
-        Some(s) => s,
-        None => return, // Disconnect received while retrying the initial connection
-    };
+    let session =
+        match connect_with_backoff(&app, &host_id, is_bastion, &fallback, true, &gate, &rx) {
+            Some(s) => s,
+            None => return, // Disconnect received while retrying the initial connection
+        };
 
     let mut state = ActorState {
         session,
@@ -1015,6 +1093,10 @@ fn run_actor(app: AppHandle, cfg: ActorConfig, rx: std::sync::mpsc::Receiver<Act
                 break;
             }
 
+            Ok(ActorCmd::Reconnect) => {
+                continue;
+            }
+
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 // keepalive — no poll
                 state.session.keepalive_send().ok();
@@ -1027,11 +1109,10 @@ fn run_actor(app: AppHandle, cfg: ActorConfig, rx: std::sync::mpsc::Receiver<Act
                         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                         watcher_stop = Some(stop.clone());
                         let watcher_cfg = EventsWatcherConfig {
-                            hostname: hostname.clone(),
-                            port,
-                            user: user.clone(),
-                            password: password.clone(),
-                            key_path: key_path.clone(),
+                            app: app.clone(),
+                            host_id: host_id.clone(),
+                            is_bastion,
+                            fallback: fallback.clone(),
                             self_tx: self_tx.clone(),
                             stop,
                         };
@@ -1084,15 +1165,7 @@ fn run_actor(app: AppHandle, cfg: ActorConfig, rx: std::sync::mpsc::Receiver<Act
                 let result = if result.is_err() {
                     emit_status(&app, &host_id, "reconnecting", None);
                     match connect_with_backoff(
-                        &app,
-                        &host_id,
-                        &hostname,
-                        port,
-                        &user,
-                        password.as_deref(),
-                        key_path.as_deref(),
-                        &gate,
-                        &rx,
+                        &app, &host_id, is_bastion, &fallback, false, &gate, &rx,
                     ) {
                         Some(new_session) => {
                             state.session = new_session;
@@ -1141,11 +1214,10 @@ fn run_actor(app: AppHandle, cfg: ActorConfig, rx: std::sync::mpsc::Receiver<Act
 }
 
 struct EventsWatcherConfig {
-    hostname: String,
-    port: u16,
-    user: String,
-    password: Option<String>,
-    key_path: Option<std::path::PathBuf>,
+    app: AppHandle,
+    host_id: String,
+    is_bastion: bool,
+    fallback: DirectTarget,
     self_tx: std::sync::mpsc::SyncSender<ActorCmd>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1161,22 +1233,26 @@ struct EventsWatcherConfig {
 /// regular detail poll keeps running regardless.
 fn run_events_watcher(cfg: EventsWatcherConfig) {
     let EventsWatcherConfig {
-        hostname,
-        port,
-        user,
-        password,
-        key_path,
+        app,
+        host_id,
+        is_bastion,
+        fallback,
         self_tx,
         stop,
     } = cfg;
 
-    let session = match ssh_connect(
-        &hostname,
-        port,
-        &user,
-        password.as_deref(),
-        key_path.as_deref(),
-    ) {
+    let connect_fresh = || -> Result<Session, String> {
+        let target = resolve_actor_target(&app, &host_id, &fallback, is_bastion, false)?;
+        ssh_connect(
+            &target.hostname,
+            target.port,
+            &target.user,
+            target.password.as_deref(),
+            target.key_path.as_deref(),
+        )
+    };
+
+    let mut session = match connect_fresh() {
         Ok(s) => s,
         Err(_) => return, // best-effort — container state still refreshes via the 5s poll
     };
@@ -1184,6 +1260,7 @@ fn run_events_watcher(cfg: EventsWatcherConfig) {
     let mut last_poke = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
+    let mut consecutive_errors = 0u32;
 
     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
         let raw = exec_cmd(
@@ -1191,19 +1268,58 @@ fn run_events_watcher(cfg: EventsWatcherConfig) {
             "timeout 2 docker events --filter type=container --format '{{.Status}}' 2>/dev/null",
         );
         match raw {
-            Ok(out)
-                if !out.trim().is_empty() && last_poke.elapsed() >= Duration::from_millis(500) =>
-            {
-                last_poke = Instant::now();
-                let _ = self_tx.try_send(ActorCmd::PokeContainers);
+            Ok(out) => {
+                consecutive_errors = 0;
+                if !out.trim().is_empty() && last_poke.elapsed() >= Duration::from_millis(500) {
+                    last_poke = Instant::now();
+                    let _ = self_tx.try_send(ActorCmd::PokeContainers);
+                }
             }
-            Ok(_) => {}
             Err(_) => {
                 // Host briefly unreachable or `timeout`/docker missing — back off instead of
                 // spinning; the stop flag is still checked every iteration.
+                consecutive_errors += 1;
                 std::thread::sleep(Duration::from_secs(3));
+                if consecutive_errors >= 2 && !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match connect_fresh() {
+                        Ok(new_session) => {
+                            session = new_session;
+                            consecutive_errors = 0;
+                        }
+                        Err(_) => return,
+                    }
+                }
             }
         }
+    }
+}
+
+fn parse_sys_poll_sections(raw: &str) -> Result<(&str, &str, &str, &str), String> {
+    let Some((proc_part, rest)) = raw.split_once("===DF===\n") else {
+        return Err(unexpected_poll_output_error(raw));
+    };
+    let Some((df_part, rest2)) = rest.split_once("===IP===\n") else {
+        return Err(unexpected_poll_output_error(raw));
+    };
+    let Some((ip_part, docker_summary_part)) = rest2.split_once("===DOCKER===\n") else {
+        return Err(unexpected_poll_output_error(raw));
+    };
+    Ok((proc_part, df_part, ip_part, docker_summary_part))
+}
+
+fn unexpected_poll_output_error(raw: &str) -> String {
+    let snippet: String = raw
+        .chars()
+        .map(|c| if c.is_control() && c != ' ' { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let snippet: String = snippet.chars().take(240).collect();
+    if snippet.is_empty() {
+        "Remote host did not return dashboard metrics (empty response)".to_string()
+    } else {
+        format!("Remote host did not return dashboard metrics: {snippet}")
     }
 }
 
@@ -1228,9 +1344,8 @@ fn do_poll(
     )?;
     let latency_ms = (t0.elapsed().as_secs_f64() * 1000.0) as f32;
 
-    let (proc_part, rest) = sys_raw.split_once("===DF===\n").unwrap_or((&sys_raw, ""));
-    let (df_part, rest2) = rest.split_once("===IP===\n").unwrap_or((rest, ""));
-    let (ip_part, docker_summary_part) = rest2.split_once("===DOCKER===\n").unwrap_or((rest2, ""));
+    let normalized = sys_raw.replace("\r\n", "\n");
+    let (proc_part, df_part, ip_part, docker_summary_part) = parse_sys_poll_sections(&normalized)?;
 
     let (mut system, new_cpu, new_net, new_cpu_cores, new_disk) = parse_proc_output(
         proc_part,
@@ -1329,7 +1444,10 @@ if [ -n "$ids" ]; then
 fi"#,
     )?;
 
-    let (ps_raw, stats_raw) = raw.split_once("===STATS===\n").unwrap_or((&raw, ""));
+    let normalized = raw.replace("\r\n", "\n");
+    let (ps_raw, stats_raw) = normalized
+        .split_once("===STATS===\n")
+        .unwrap_or((&normalized, ""));
 
     if ps_raw.trim_start().starts_with("__nodock__") {
         state.has_docker = Some(false);
@@ -1421,7 +1539,10 @@ fn collect_processes(state: &mut ActorState, num_cores: u32) -> Result<Vec<Proce
         "cat /proc/[0-9]*/stat 2>/dev/null; echo '===CPU==='; head -1 /proc/stat; echo '===USER==='; ps -eo pid=,user= --no-headers 2>/dev/null",
     )?;
 
-    let (proc_raw, rest) = raw.split_once("===CPU===\n").unwrap_or((&raw, ""));
+    let normalized = raw.replace("\r\n", "\n");
+    let (proc_raw, rest) = normalized
+        .split_once("===CPU===\n")
+        .unwrap_or((&normalized, ""));
     let (cpu_raw, user_raw) = rest.split_once("===USER===\n").unwrap_or((rest, ""));
 
     // Aggregate CPU ticks for delta normalization
@@ -1588,6 +1709,7 @@ impl DashboardManager {
 pub fn spawn_host_actor(
     app: AppHandle,
     host_id: String,
+    is_bastion: bool,
     hostname: String,
     port: u16,
     user: String,
@@ -1606,11 +1728,14 @@ pub fn spawn_host_actor(
                 app,
                 ActorConfig {
                     host_id,
-                    hostname,
-                    port,
-                    user,
-                    password,
-                    key_path,
+                    is_bastion,
+                    fallback: DirectTarget {
+                        hostname,
+                        port,
+                        user,
+                        password,
+                        key_path,
+                    },
                     gate,
                     self_tx,
                 },
@@ -1830,6 +1955,24 @@ eth0: 5100000 0 0 0 0 0 0 0 2100000 0
     #[test]
     fn test_parse_container_io_bytes_empty() {
         assert_eq!(parse_container_io_bytes(""), (0, 0));
+    }
+
+    #[test]
+    fn test_parse_sys_poll_sections_normalizes_crlf_and_rejects_missing_markers() {
+        let valid = "cpu  1 2 3\r\n===DF===\r\n/dev/sda1 100 50\r\n===IP===\r\n10.0.0.5\r\n===DOCKER===\r\n__nodocker__\r\n";
+        let normalized = valid.replace("\r\n", "\n");
+        let (proc_part, df_part, ip_part, docker_part) =
+            parse_sys_poll_sections(&normalized).unwrap();
+        assert!(proc_part.contains("cpu  1 2 3"));
+        assert_eq!(df_part.trim(), "/dev/sda1 100 50");
+        assert_eq!(ip_part.trim(), "10.0.0.5");
+        assert_eq!(docker_part.trim(), "__nodocker__");
+
+        let err = parse_sys_poll_sections("Must be unique asset for 10.0.0.5\r\n").unwrap_err();
+        assert!(err.contains("Must be unique asset for 10.0.0.5"));
+
+        let empty_err = parse_sys_poll_sections("").unwrap_err();
+        assert!(empty_err.contains("empty response"));
     }
 }
 

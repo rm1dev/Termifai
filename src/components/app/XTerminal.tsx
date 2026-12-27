@@ -14,6 +14,7 @@ import {
   removeKnownHost,
   resizeSession,
   runSnippetScript,
+  silentCdSession,
   writeToSession,
 } from "@/lib/api/terminal";
 import { subscribe, type UnlistenFn } from "@/lib/api/transport";
@@ -22,14 +23,28 @@ import { writeOnlyOsc52ClipboardProvider } from "@/lib/osc52-clipboard";
 import { open as openExternalUrl } from "@tauri-apps/plugin-shell";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { quotePathForShell } from "@/lib/shell-quote";
+import {
+  extractRemotePathFromPromptLines,
+  extractRemotePathFromTitle,
+  isTerminalIdleAtPrompt,
+  parseOsc7Path,
+  type TerminalCwdHint,
+} from "@/lib/terminal-cwd";
+import { toast } from "sonner";
 import { listSnippets } from "@/lib/api/snippets";
 import { listHosts } from "@/lib/api/hosts";
+import { listSshKeys } from "@/lib/api/ssh-keys";
+import { prepareBastionSshLaunch } from "@/lib/api/bastion";
 import { onSnippetsChanged } from "@/lib/snippets-events";
 import { matchesOsTarget } from "@/features/snippets/osTargets";
+import { HostVariablePicker } from "@/features/snippets/HostVariablePicker";
+import { buildInitialVariableValues, resolveSnippetVariables } from "@/features/snippets/variables";
 import {
   ensureTerminalFontLoaded,
   getTerminalFontStack,
+  isTerminalFontReady,
   loadTerminalAppearance,
+  remeasureTerminalFont,
   terminalAppearanceChangedEvent,
   terminalAppearanceStorageKey,
   type TerminalAppearance,
@@ -41,7 +56,7 @@ import {
   type AppTheme,
 } from "@/lib/app-theme";
 import {
-  formatShortcut,
+  formatShortcutLabel,
   isShortcutMatch,
   loadShortcuts,
   shortcutsChangedEvent,
@@ -84,7 +99,7 @@ import {
 } from "@/lib/terminal-find";
 import { TerminalFindBar } from "@/components/app/TerminalFindBar";
 import * as ContextMenu from "@radix-ui/react-context-menu";
-import type { OsKind, Snippet, SnippetGroup } from "@/components/app/types";
+import type { Host, HostGroup, OsKind, Snippet, SnippetGroup, SshKey } from "@/components/app/types";
 import { Search, Copy, Check, AlertTriangle, RefreshCw } from "lucide-react";
 
 interface Props {
@@ -95,8 +110,14 @@ interface Props {
   readyMarker?: string;
   connectionLabel?: string;
   connectionTitle?: string;
+  isBastion?: boolean;
   isActive?: boolean;
+  /** Whether the terminal pane is currently visible on screen (may be true for multiple split panes). Defaults to `isActive`. */
+  isVisible?: boolean;
   onClose?: () => void;
+  onAskHomai?: (text: string) => void;
+  focusRequest?: number;
+  suppressAutoFocus?: boolean;
   onSessionCreated?: (sessionId: string) => void;
   /**
    * Quick Terminal glass mode: xterm paints its own opaque background canvas,
@@ -104,6 +125,12 @@ interface Props {
    * transparent one so the panel's (blurred) backdrop shows through.
    */
   transparentBackground?: boolean;
+  owner: "main" | "quick-terminal";
+  navigateRequest?: { path: string; seq: number; silentIfBusy?: boolean };
+  initialPostConnectCd?: string;
+  onCwdHintChange?: (hint: TerminalCwdHint) => void;
+  cwdReaderRef?: React.MutableRefObject<(() => TerminalCwdHint | null) | null>;
+  onOpenSftpHere?: (hint: TerminalCwdHint | null) => void;
 }
 
 type ConnectionStage = "connecting" | "handshaking" | "authenticating" | "shell";
@@ -138,6 +165,8 @@ interface ReconnectState {
   phase: "waiting" | "connecting" | "failed";
   attempt: number;
   countdown: number;
+  statusMessage?: string;
+  failureReason?: string;
 }
 
 // Once the user has successfully opened a link with the modifier once, they
@@ -145,12 +174,15 @@ interface ReconnectState {
 // noise from then on. Persisted so it stays dismissed across restarts.
 const linkHintDismissedKey = "termifai:link-hint-dismissed";
 
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const SHELL_PROMPT_TAIL_RE = /[#$%>❯➜λ]\s*$/;
+
 const menuItemCls =
   "flex cursor-pointer select-none items-center gap-2 rounded px-2.5 py-1.5 text-xs text-foreground outline-none data-[highlighted]:bg-[var(--color-surface-2)] data-[disabled]:pointer-events-none data-[disabled]:opacity-40";
 
 function MenuShortcut({ binding }: { binding?: ShortcutBinding }) {
   if (!binding) return null;
-  return <span className="text-[10px] text-muted-foreground">{formatShortcut(binding)}</span>;
+  return <span className="text-[10px] text-muted-foreground">{formatShortcutLabel(binding)}</span>;
 }
 
 function EnumDropdown({
@@ -236,7 +268,8 @@ function EnumDropdown({
   );
 }
 
-export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker, connectionLabel, connectionTitle, isActive, onClose, onSessionCreated, transparentBackground }: Props) {
+export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker, connectionLabel, connectionTitle, isBastion, isActive, isVisible, onClose, onSessionCreated, onAskHomai, focusRequest, suppressAutoFocus, transparentBackground, owner, navigateRequest, initialPostConnectCd, onCwdHintChange, cwdReaderRef, onOpenSftpHere }: Props) {
+  const effectiveVisible = isVisible ?? isActive;
   const ref = useRef<HTMLDivElement>(null);
   const [isConnecting, setIsConnecting] = useState(Boolean(readyMarker && !sessionId));
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatusPayload>(initialConnectionStatus);
@@ -258,6 +291,12 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   const [snippetQuery, setSnippetQuery] = useState("");
   const [snippetIndex, setSnippetIndex] = useState(0);
   const [variablePrompt, setVariablePrompt] = useState<{ snippet: Snippet; values: Record<string, string>; currentIdx: number } | null>(null);
+  const [pickerHosts, setPickerHosts] = useState<Host[]>([]);
+  const [pickerHostGroups, setPickerHostGroups] = useState<HostGroup[]>([]);
+  const [pickerSshKeys, setPickerSshKeys] = useState<SshKey[]>([]);
+  const pickerHostsRef = useRef<Host[]>([]);
+  const pickerSshKeysRef = useRef<SshKey[]>([]);
+  const variablePromptLoadIdRef = useRef(0);
   // Find bar — tokenized query + options, similar to Mac terminal
   const [findOpen, setFindOpen] = useState(false);
   const [findParts, setFindParts] = useState<FindPart[]>([]);
@@ -285,6 +324,15 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   };
   const shortcutsRefLocal = useRef<ShortcutMap>(loadShortcuts());
   const termRef = useRef<Terminal | null>(null);
+  useEffect(() => {
+    const focus = (event: Event) => {
+      const target = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
+      if (target === sessionId && isActive) termRef.current?.focus();
+    };
+    window.addEventListener("homai:focus-terminal", focus);
+    return () => window.removeEventListener("homai:focus-terminal", focus);
+  }, [sessionId, isActive]);
+
   const sessionRef = useRef<string | null>(sessionId ?? null);
   const unlistenOutputRef = useRef<UnlistenFn | null>(null);
   const unlistenExitRef = useRef<UnlistenFn | null>(null);
@@ -303,9 +351,37 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   const appThemeRef = useRef<AppTheme>(loadAppTheme());
   // Cmd+K / Clear menu — created inside effect because it needs term and highlighter
   const clearTerminalRef = useRef<(() => void) | null>(null);
+  const contextMenuFocusRef = useRef<"terminal" | "homai" | "sftp">("terminal");
+  const cwdHintRef = useRef<TerminalCwdHint | null>(null);
+  const onCwdHintChangeRef = useRef(onCwdHintChange);
+  onCwdHintChangeRef.current = onCwdHintChange;
+  const initialPostConnectCdRef = useRef(initialPostConnectCd);
+  initialPostConnectCdRef.current = initialPostConnectCd;
+  const postConnectCdSentRef = useRef(false);
+  const postConnectTailRef = useRef("");
+  const postConnectCdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const postConnectDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const postConnectAwaitingCleanOutputRef = useRef(false);
+  const clearPostConnectTimers = useCallback(() => {
+    if (postConnectCdTimerRef.current) {
+      clearTimeout(postConnectCdTimerRef.current);
+      postConnectCdTimerRef.current = null;
+    }
+    if (postConnectDismissTimerRef.current) {
+      clearTimeout(postConnectDismissTimerRef.current);
+      postConnectDismissTimerRef.current = null;
+    }
+    postConnectAwaitingCleanOutputRef.current = false;
+  }, []);
+  const lastNavSeqRef = useRef<number>(navigateRequest?.seq ?? 0);
+  const lastOutputAtRef = useRef<number>(0);
+  const osc7ActiveRef = useRef(false);
+  const awaitingOsc7CommandDoneRef = useRef(false);
+  const sawInterruptSinceEnterRef = useRef(false);
   const isInitializedRef = useRef(false);
   const mountCountRef = useRef(0);
   const notifiedSessionRef = useRef<string | null>(sessionId ?? null);
+  const confirmedSessionRef = useRef<string | null>(null);
   const appearanceRequestRef = useRef(0);
   const reconnectAttemptRef = useRef(0);
   const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -313,13 +389,33 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   // phase رو تو ref نگه می‌داریم تا handleDisconnect از mount-effect بدون
   // stale closure ببینه الان وسط reconnectیم یا نه.
   const reconnectPhaseRef = useRef<ReconnectState["phase"] | null>(null);
+  const isBastionRef = useRef(Boolean(isBastion));
+  const currentCommandRef = useRef<string | null>(initialCommand ?? null);
+  const currentReadyMarkerRef = useRef<string | null>(readyMarker ?? null);
+  const initialConnectDoneRef = useRef(!Boolean(readyMarker && !sessionId));
+  const unlistenReconnectStatusRef = useRef<UnlistenFn | null>(null);
+  const reconnectSessionIdRef = useRef<string | null>(null);
+  const reconnectGenerationRef = useRef(0);
+  const connectingDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [hostKeyResetDone, setHostKeyResetDone] = useState(false);
   // The drag-drop event fires at the webview level, not per-DOM-element, and
   // every tab's XTerminal (including hidden ones) mounts this listener — so
   // handlers read isActive from a ref to ignore drops over background tabs.
   const isActiveRef = useRef(isActive);
+  const isVisibleRef = useRef(effectiveVisible);
+  const suppressAutoFocusRef = useRef(suppressAutoFocus);
+  suppressAutoFocusRef.current = suppressAutoFocus;
+  const onSessionCreatedRef = useRef(onSessionCreated);
+  onSessionCreatedRef.current = onSessionCreated;
+  const focusTerminalIfAllowed = useCallback(() => {
+    if (isActiveRef.current && !suppressAutoFocusRef.current) termRef.current?.focus();
+  }, []);
   useEffect(() => {
     isActiveRef.current = isActive;
   }, [isActive]);
+  useEffect(() => {
+    isVisibleRef.current = effectiveVisible;
+  }, [effectiveVisible]);
 
   const clearReconnectTimers = useCallback(() => {
     if (reconnectTimeoutRef.current) {
@@ -347,17 +443,23 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       return;
     }
     termRef.current?.write("\r\n\x1b[38;2;255;99;99m[Connection to host lost.]\x1b[0m\r\n");
+    sessionRef.current = null;
     reconnectAttemptRef.current = 0;
     scheduleReconnectAttempt();
   };
 
-  const scheduleReconnectAttempt = () => {
+  const scheduleReconnectAttempt = (lastFailureReason?: string) => {
     const attempt = reconnectAttemptRef.current + 1;
     reconnectAttemptRef.current = attempt;
     if (attempt > MAX_RECONNECT_ATTEMPTS) {
       clearReconnectTimers();
       reconnectPhaseRef.current = "failed";
-      setReconnectState({ phase: "failed", attempt: MAX_RECONNECT_ATTEMPTS, countdown: 0 });
+      setReconnectState({
+        phase: "failed",
+        attempt: MAX_RECONNECT_ATTEMPTS,
+        countdown: 0,
+        failureReason: lastFailureReason,
+      });
       return;
     }
 
@@ -377,57 +479,88 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   };
 
   const performReconnect = async (attempt: number) => {
+    const gen = ++reconnectGenerationRef.current;
     clearReconnectTimers();
+    unlistenReconnectStatusRef.current?.();
+    unlistenReconnectStatusRef.current = null;
+    if (reconnectSessionIdRef.current) {
+      closeSession(reconnectSessionIdRef.current).catch(() => {});
+      reconnectSessionIdRef.current = null;
+    }
     // termRef is nulled on unmount — a reconnect completing after that would
     // create an ownerless ssh session that (via tmux attach -D on the same
     // named session) kicks the client of whichever terminal replaced us.
-    if (!termRef.current) return;
+    if (!termRef.current || !hostId) return;
     reconnectPhaseRef.current = "connecting";
     setReconnectState({ phase: "connecting", attempt, countdown: 0 });
     const staleSid = sessionRef.current;
-    try {
-      const term = termRef.current;
-      const newSid = crypto.randomUUID();
+    const newSid = crypto.randomUUID();
+    const attemptReadyMarker = `__TERMIFAI_RECONNECT_${Date.now()}_${gen}__`;
+    let settled = false;
+    let attemptFailed = false;
+    let localUnlistenOutput: UnlistenFn | null = null;
+    let localUnlistenExit: UnlistenFn | null = null;
+    let localUnlistenStatus: UnlistenFn | null = null;
 
-      // Register listeners against the new id before creating the session,
-      // same ordering as the initial connect — otherwise output emitted
-      // right after reconnect can be dropped before anything is listening.
-      unlistenOutputRef.current?.();
-      unlistenExitRef.current?.();
-      unlistenOutputRef.current = await onSessionOutput(newSid, (chunk) => {
-        termRef.current?.write(chunk);
-      });
-      unlistenExitRef.current = await onSessionExited(newSid, () => {
-        handleDisconnect();
-      });
-
-      const info = await createSession({
-        sessionId: newSid,
-        cwd: cwd ?? "",
-        initialCommand: initialCommand ?? null,
-        hostId: hostId ?? null,
-        readyMarker: readyMarker ?? null,
-        cols: term?.cols || undefined,
-        rows: term?.rows || undefined,
-      });
-      if (!termRef.current) {
-        closeSession(info.id).catch(() => {});
-        return;
+    const disposeAttemptListeners = () => {
+      localUnlistenStatus?.();
+      localUnlistenStatus = null;
+      if (unlistenReconnectStatusRef.current) {
+        unlistenReconnectStatusRef.current = null;
       }
-      sessionRef.current = info.id;
+      if (attemptFailed) {
+        localUnlistenOutput?.();
+        localUnlistenExit?.();
+        if (unlistenOutputRef.current === localUnlistenOutput) unlistenOutputRef.current = null;
+        if (unlistenExitRef.current === localUnlistenExit) unlistenExitRef.current = null;
+      }
+    };
+
+    const failAttempt = (reason: string, stopAutoRetry: boolean) => {
+      if (settled || gen !== reconnectGenerationRef.current || !termRef.current) return;
+      settled = true;
+      attemptFailed = true;
+      disposeAttemptListeners();
+      closeSession(newSid).catch(() => {});
+      if (reconnectSessionIdRef.current === newSid) {
+        reconnectSessionIdRef.current = null;
+      }
+      if (stopAutoRetry) {
+        clearReconnectTimers();
+        reconnectPhaseRef.current = "failed";
+        setReconnectState({
+          phase: "failed",
+          attempt,
+          countdown: 0,
+          failureReason: reason,
+        });
+      } else {
+        scheduleReconnectAttempt(reason);
+      }
+    };
+
+    const succeedAttempt = () => {
+      if (settled || gen !== reconnectGenerationRef.current || !termRef.current) return;
+      settled = true;
+      localUnlistenStatus?.();
+      localUnlistenStatus = null;
+      unlistenReconnectStatusRef.current = null;
+
+      const term = termRef.current;
+      reconnectSessionIdRef.current = null;
+      sessionRef.current = newSid;
+      confirmedSessionRef.current = newSid;
+      notifiedSessionRef.current = newSid;
       lineTrackerRef.current = emptyLineTracker();
+      osc7ActiveRef.current = false;
+      awaitingOsc7CommandDoneRef.current = false;
+      sawInterruptSinceEnterRef.current = false;
+      onSessionCreatedRef.current?.(newSid);
 
       if (term?.cols && term?.rows) {
-        await resizeSession(info.id, term.cols, term.rows);
+        resizeSession(newSid, term.cols, term.rows).catch(() => {});
       }
-
-      // Keep the tab's persisted session id (AppShell state) in sync with the
-      // live session — otherwise it stays pinned to the pre-reconnect id and
-      // any later resync of sessionRef.current from that stale prop makes
-      // every keystroke write into a dead/nonexistent session.
-      notifiedSessionRef.current = info.id;
-      onSessionCreated?.(info.id);
-      if (staleSid && staleSid !== info.id) {
+      if (staleSid && staleSid !== newSid) {
         closeSession(staleSid).catch(() => {});
       }
 
@@ -435,18 +568,285 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       reconnectPhaseRef.current = null;
       setReconnectState(null);
       term?.write("\r\n\x1b[38;2;120;220;140m[Reconnected.]\x1b[0m\r\n");
-    } catch {
-      scheduleReconnectAttempt();
+      focusTerminalIfAllowed();
+    };
+
+    try {
+      const term = termRef.current;
+      let launchCommand: string | null = null;
+      if (isBastionRef.current) {
+        const prepared = await prepareBastionSshLaunch(hostId, attemptReadyMarker);
+        if (gen !== reconnectGenerationRef.current || !termRef.current) return;
+        launchCommand = prepared.command;
+        currentCommandRef.current = prepared.command;
+      } else {
+        const baseCmd = currentCommandRef.current;
+        const baseMarker = currentReadyMarkerRef.current;
+        if (baseCmd && baseMarker && baseCmd.includes(baseMarker)) {
+          launchCommand = baseCmd.split(baseMarker).join(attemptReadyMarker);
+          currentCommandRef.current = launchCommand;
+          currentReadyMarkerRef.current = attemptReadyMarker;
+        } else {
+          launchCommand = baseCmd;
+        }
+      }
+
+      const effectiveMarker = launchCommand ? attemptReadyMarker : null;
+
+      // Register listeners against the new id before creating the session,
+      // same ordering as the initial connect — otherwise output emitted
+      // right after reconnect can be dropped before anything is listening.
+      unlistenOutputRef.current?.();
+      unlistenExitRef.current?.();
+      unlistenOutputRef.current = null;
+      unlistenExitRef.current = null;
+
+      if (effectiveMarker) {
+        localUnlistenStatus = await onConnectionStatus<ConnectionStatusPayload>(
+          effectiveMarker,
+          (payload) => {
+            if (gen !== reconnectGenerationRef.current || settled) return;
+            if (payload.status === "done") {
+              succeedAttempt();
+            } else if (payload.status === "failed") {
+              const lower = (payload.message || "").toLowerCase();
+              const stopAutoRetry =
+                lower.includes("otp") ||
+                lower.includes("cancel") ||
+                lower.includes("host key") ||
+                lower.includes("disabled") ||
+                lower.includes("authentication failed");
+              failAttempt(payload.message || "Reconnect failed", stopAutoRetry);
+            } else if (payload.status === "active") {
+              setReconnectState((s) =>
+                s && s.phase === "connecting" ? { ...s, statusMessage: payload.message } : s
+              );
+            }
+          }
+        );
+        if (gen !== reconnectGenerationRef.current || !termRef.current) {
+          localUnlistenStatus();
+          return;
+        }
+        unlistenReconnectStatusRef.current = localUnlistenStatus;
+      }
+
+      localUnlistenOutput = await onSessionOutput(newSid, (chunk) => {
+        if (gen !== reconnectGenerationRef.current) return;
+        if (chunk.length > 0) lastOutputAtRef.current = Date.now();
+        termRef.current?.write(chunk);
+      });
+      localUnlistenExit = await onSessionExited(newSid, () => {
+        if (gen !== reconnectGenerationRef.current) return;
+        if (!settled) {
+          failAttempt("Connection closed before shell became ready.", false);
+        } else {
+          handleDisconnect();
+        }
+      });
+
+      if (gen !== reconnectGenerationRef.current || !termRef.current) {
+        localUnlistenStatus?.();
+        unlistenReconnectStatusRef.current = null;
+        localUnlistenOutput();
+        localUnlistenExit();
+        return;
+      }
+      unlistenOutputRef.current = localUnlistenOutput;
+      unlistenExitRef.current = localUnlistenExit;
+
+      const info = await createSession({
+        sessionId: newSid,
+        cwd: cwd ?? "",
+        initialCommand: launchCommand,
+        hostId,
+        readyMarker: effectiveMarker,
+        owner,
+        cols: term?.cols || undefined,
+        rows: term?.rows || undefined,
+      });
+
+      if (gen !== reconnectGenerationRef.current || !termRef.current || attemptFailed) {
+        closeSession(info.id).catch(() => {});
+        return;
+      }
+
+      if (!settled) {
+        reconnectSessionIdRef.current = info.id;
+      }
+
+      if (!effectiveMarker) {
+        succeedAttempt();
+      }
+    } catch (err) {
+      const msg = String(err);
+      const lower = msg.toLowerCase();
+      const stopAutoRetry =
+        lower.includes("disabled") ||
+        lower.includes("not found") ||
+        lower.includes("acl") ||
+        lower.includes("cancel");
+      failAttempt(msg, stopAutoRetry);
     }
   };
 
   // Manual reconnect from the "failed" screen, or a manual retry at any point.
   const manualReconnect = useCallback(() => {
     clearReconnectTimers();
-    reconnectAttemptRef.current = 0;
+    reconnectAttemptRef.current = 1;
     reconnectPhaseRef.current = null;
     void performReconnect(1).catch(() => {});
   }, []);
+
+  const retryInitialConnect = useCallback(async () => {
+    const term = termRef.current;
+    if (!term || !hostId) return;
+    const gen = ++reconnectGenerationRef.current;
+
+    if (connectingDismissTimerRef.current) {
+      clearTimeout(connectingDismissTimerRef.current);
+      connectingDismissTimerRef.current = null;
+    }
+    clearPostConnectTimers();
+    postConnectTailRef.current = "";
+    if (sessionRef.current) {
+      closeSession(sessionRef.current).catch(() => {});
+      sessionRef.current = null;
+    }
+    unlistenConnectionRef.current?.();
+    unlistenConnectionRef.current = null;
+    unlistenOutputRef.current?.();
+    unlistenOutputRef.current = null;
+    unlistenExitRef.current?.();
+    unlistenExitRef.current = null;
+
+    initialConnectDoneRef.current = false;
+    setHostKeyResetDone(false);
+    setShowConnectionLogs(false);
+    setConnectionLogs([]);
+    setConnectionStatus(initialConnectionStatus);
+    setIsConnecting(true);
+
+    const nextMarker = `__TERMIFAI_CONNECTED_${Date.now()}_${gen}__`;
+    const newSid = crypto.randomUUID();
+
+    try {
+      let nextCommand: string | null = null;
+      if (isBastionRef.current) {
+        const prepared = await prepareBastionSshLaunch(hostId, nextMarker);
+        if (gen !== reconnectGenerationRef.current || !termRef.current) return;
+        nextCommand = prepared.command;
+      } else {
+        const baseCmd = currentCommandRef.current;
+        const baseMarker = currentReadyMarkerRef.current;
+        if (baseCmd && baseMarker && baseCmd.includes(baseMarker)) {
+          nextCommand = baseCmd.split(baseMarker).join(nextMarker);
+        } else {
+          nextCommand = baseCmd;
+        }
+      }
+      currentCommandRef.current = nextCommand;
+      currentReadyMarkerRef.current = nextMarker;
+
+      const unlistenStatus = await onConnectionStatus<ConnectionStatusPayload>(
+        nextMarker,
+        (payload) => {
+          if (gen !== reconnectGenerationRef.current) return;
+          if (payload.log) {
+            setConnectionLogs((logs) => [...logs.slice(-80), payload.log as string]);
+          }
+          setConnectionStatus({
+            stage: payload.stage,
+            status: payload.status,
+            message: payload.message,
+          });
+          if (payload.status === "done") {
+            initialConnectDoneRef.current = true;
+            unlistenConnectionRef.current?.();
+            unlistenConnectionRef.current = null;
+            connectingDismissTimerRef.current = setTimeout(() => {
+              connectingDismissTimerRef.current = null;
+              setIsConnecting(false);
+            }, 350);
+          } else if (payload.status === "failed") {
+            setIsConnecting(true);
+            setShowConnectionLogs(true);
+          }
+        }
+      );
+      if (gen !== reconnectGenerationRef.current || !termRef.current) {
+        unlistenStatus();
+        return;
+      }
+      unlistenConnectionRef.current = unlistenStatus;
+
+      const unlistenOutput = await onSessionOutput(newSid, (chunk) => {
+        if (gen !== reconnectGenerationRef.current) return;
+        if (chunk.length > 0) lastOutputAtRef.current = Date.now();
+        termRef.current?.write(chunk);
+      });
+      const unlistenExit = await onSessionExited(newSid, () => {
+        if (gen !== reconnectGenerationRef.current) return;
+        if (!initialConnectDoneRef.current) return;
+        handleDisconnect();
+      });
+      if (gen !== reconnectGenerationRef.current || !termRef.current) {
+        unlistenOutput();
+        unlistenExit();
+        return;
+      }
+      unlistenOutputRef.current = unlistenOutput;
+      unlistenExitRef.current = unlistenExit;
+
+      const info = await createSession({
+        sessionId: newSid,
+        cwd: cwd ?? "",
+        initialCommand: nextCommand,
+        hostId,
+        readyMarker: nextMarker,
+        owner,
+        cols: term.cols || undefined,
+        rows: term.rows || undefined,
+      });
+      if (gen !== reconnectGenerationRef.current || !termRef.current) {
+        closeSession(info.id).catch(() => {});
+        return;
+      }
+      sessionRef.current = info.id;
+      confirmedSessionRef.current = info.id;
+      notifiedSessionRef.current = info.id;
+      lineTrackerRef.current = emptyLineTracker();
+      osc7ActiveRef.current = false;
+      awaitingOsc7CommandDoneRef.current = false;
+      sawInterruptSinceEnterRef.current = false;
+      onSessionCreatedRef.current?.(info.id);
+      if (term.cols && term.rows) {
+        await resizeSession(info.id, term.cols, term.rows);
+      }
+    } catch (err) {
+      if (gen !== reconnectGenerationRef.current) return;
+      setConnectionStatus({
+        stage: "connecting",
+        status: "failed",
+        message: String(err),
+      });
+      setShowConnectionLogs(true);
+      setIsConnecting(true);
+    }
+  }, [cwd, hostId, owner]);
+
+  // Retry once before authentication. Never replay a password or OTP challenge.
+  const handshakeRetriedRef = useRef(false);
+  useEffect(() => {
+    if (!hostId || handshakeRetriedRef.current || initialConnectDoneRef.current ||
+        connectionStatus.status !== "failed" || connectionStatus.stage !== "handshaking" ||
+        connectionStatus.message !== "SSH handshake timed out before authentication.") return;
+    const timer = setTimeout(() => {
+      handshakeRetriedRef.current = true;
+      void retryInitialConnect();
+    }, 2000);
+    return () => clearTimeout(timer);
+  }, [connectionStatus, hostId, retryInitialConnect]);
 
   const [isResettingHostKey, setIsResettingHostKey] = useState(false);
 
@@ -491,10 +891,11 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       await removeKnownHost(target);
       setShowConnectionLogs(false);
       setIsResettingHostKey(false);
+      setHostKeyResetDone(true);
       setConnectionStatus({
         stage: "connecting",
         status: "active",
-        message: "Host key reset. Please connect again.",
+        message: "Host key reset. Click Reconnect to try again.",
       });
     } catch (err) {
       console.error("Failed to reset host key:", err);
@@ -527,9 +928,82 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       .catch(() => {});
   }, []);
 
+  useEffect(() => {
+    if (!focusRequest || !isActive) return;
+    focusTerminalIfAllowed();
+  }, [focusRequest, isActive, focusTerminalIfAllowed]);
+
   const refocusTerminal = useCallback(() => {
     setTimeout(() => termRef.current?.focus(), 50);
   }, []);
+
+  useEffect(() => {
+    if (!cwdReaderRef) return;
+    cwdReaderRef.current = () => {
+      if (cwdHintRef.current) return cwdHintRef.current;
+      const term = termRef.current;
+      if (!term || term.buffer.active.type === "alternate") return null;
+      const buf = term.buffer.active;
+      const endLine = buf.baseY + buf.cursorY;
+      const startLine = Math.max(0, endLine - 11);
+      const lines: string[] = [];
+      for (let y = startLine; y <= endLine; y += 1) {
+        const line = buf.getLine(y)?.translateToString(true);
+        if (line) lines.push(line);
+      }
+      const promptPath = extractRemotePathFromPromptLines(lines);
+      return promptPath ? { path: promptPath, authoritative: false } : null;
+    };
+    return () => {
+      cwdReaderRef.current = null;
+    };
+  }, [cwdReaderRef]);
+
+  useEffect(() => {
+    if (!navigateRequest || navigateRequest.seq === lastNavSeqRef.current) return;
+    lastNavSeqRef.current = navigateRequest.seq;
+    if (!initialConnectDoneRef.current) {
+      if (!postConnectCdSentRef.current) {
+        initialPostConnectCdRef.current = navigateRequest.path;
+      }
+      return;
+    }
+    const term = termRef.current;
+    const sid = sessionRef.current;
+    if (!term || !sid) return;
+    const buf = term.buffer.active;
+    const cursorLine = buf.getLine(buf.baseY + buf.cursorY);
+    const lineBeforeCursor = cursorLine ? cursorLine.translateToString(false, 0, buf.cursorX) : "";
+    const lineAfterCursor = cursorLine ? cursorLine.translateToString(true, buf.cursorX) : "";
+    const isIdle = isTerminalIdleAtPrompt({
+      isAlternateBuffer: buf.type === "alternate",
+      isLineTrackerAtStart: isAtLineStart(lineTrackerRef.current),
+      cursorX: buf.cursorX,
+      lineBeforeCursor,
+      lineAfterCursor,
+      awaitingOsc7AfterCommand:
+        osc7ActiveRef.current &&
+        awaitingOsc7CommandDoneRef.current &&
+        !sawInterruptSinceEnterRef.current,
+      msSinceLastOutput: lastOutputAtRef.current > 0 ? Date.now() - lastOutputAtRef.current : undefined,
+    });
+    if (!isIdle) {
+      if (!navigateRequest.silentIfBusy) {
+        toast.info("Terminal is busy — return to an empty shell prompt before switching folders.");
+      }
+      refocusTerminal();
+      return;
+    }
+    const targetPath = navigateRequest.path;
+    silentCdSession(sid, targetPath, false)
+      .then(() => {
+        lineTrackerRef.current = emptyLineTracker();
+        cwdHintRef.current = { path: targetPath, authoritative: true };
+        onCwdHintChangeRef.current?.(cwdHintRef.current);
+      })
+      .catch((err) => toast.info(String(err)));
+    refocusTerminal();
+  }, [navigateRequest, refocusTerminal]);
 
   useEffect(() => {
     findOptionsRef.current = findOptions;
@@ -738,10 +1212,25 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
     let cancelled = false;
     getCurrentWebview()
       .onDragDropEvent((event) => {
-        if (!isActiveRef.current || event.payload.type !== "drop") return;
-        const { paths } = event.payload;
+        if (!isVisibleRef.current || event.payload.type !== "drop") return;
+        const { paths, position } = event.payload;
         const sid = sessionRef.current;
         if (!sid || !paths.length) return;
+        // When multiple split terminals are visible simultaneously, route the
+        // drop only to the pane under the cursor. Tauri reports logical pixels
+        // on macOS/Linux and physical pixels on Windows.
+        const el = ref.current;
+        if (el && position) {
+          const isWindows = navigator.userAgent.includes("Windows");
+          const scale = isWindows ? window.devicePixelRatio || 1 : 1;
+          const x = position.x / scale;
+          const y = position.y / scale;
+          if (document.elementFromPoint(x, y)?.closest('[data-floating-panel="sftp"]')) return;
+          const rect = el.getBoundingClientRect();
+          if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return;
+        } else if (!isActiveRef.current) {
+          return;
+        }
         const text = paths.map(quotePathForShell).join(" ");
         noteInjectedInput(text);
         writeToSession(sid, text).catch(() => {});
@@ -789,6 +1278,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       .then(({ hosts }) => {
         if (cancelled) return;
         const host = hosts.find((h) => h.id === hostId);
+        isBastionRef.current = Boolean(host?.bastion ?? isBastion);
         osContextRef.current = { isLocal: false, hostOs: host?.os };
         void loadSnippets();
       })
@@ -903,7 +1393,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
     });
     term.open(ref.current);
     termRef.current = term;
-    requestAnimationFrame(() => term.focus());
+    requestAnimationFrame(focusTerminalIfAllowed);
 
     // Semantic highlighting (URLs, IPs, paths, emails, ids, timestamps, log
     // keywords), colored from the active theme's own xterm palette so each
@@ -962,6 +1452,14 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
     // Intercept terminal shortcuts before xterm processes them
     term.attachCustomKeyEventHandler((event) => {
       const shortcuts = shortcutsRefLocal.current;
+
+      if (shortcuts["duplicate-tab"] && isShortcutMatch(event, shortcuts["duplicate-tab"])) {
+        return false;
+      }
+
+      if (shortcuts["toggle-floating-panel"] && isShortcutMatch(event, shortcuts["toggle-floating-panel"])) {
+        return false;
+      }
 
       if (shortcuts["open-snippets"] && isShortcutMatch(event, shortcuts["open-snippets"])) {
         if (event.type === "keydown") {
@@ -1069,11 +1567,25 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
     // transient, too-small intermediate size rather than the final one.
     const waitForLayoutAndFit = (): Promise<void> =>
       new Promise((resolve) => {
+        let completed = false;
+        let frame = 0;
+        const finish = () => {
+          if (completed) return;
+          completed = true;
+          clearTimeout(deadline);
+          cancelAnimationFrame(frame);
+          safeFit();
+          resolve();
+        };
+        // Background WKWebViews can suspend animation frames. Startup still
+        // needs a bounded path; normal foreground sessions use settled frames.
+        const deadline = setTimeout(finish, 1200);
         let attempts = 0;
         let lastW = -1;
         let lastH = -1;
         let stableFrames = 0;
         const tick = () => {
+          if (completed) return;
           const el = ref.current;
           const w = el?.clientWidth ?? 0;
           const h = el?.clientHeight ?? 0;
@@ -1087,22 +1599,22 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
               } catch {
                 /* element not visible yet */
               }
-              resolve();
+              finish();
               return;
             }
           }
           if (++attempts < 60) {
-            requestAnimationFrame(tick);
+            frame = requestAnimationFrame(tick);
           } else {
             try {
               fit.fit();
             } catch {
               /* element not visible yet */
             }
-            resolve();
+            finish();
           }
         };
-        requestAnimationFrame(tick);
+        frame = requestAnimationFrame(tick);
       });
 
     const ro = new ResizeObserver(safeFit);
@@ -1116,6 +1628,10 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
         term.options.fontFamily = getTerminalFontStack(nextAppearance.fontFamily);
         term.options.fontSize = nextAppearance.fontSize;
         term.options.lineHeight = nextAppearance.lineHeight;
+        // If the family string didn't actually change (same font, different
+        // size/lineHeight — or a font that only *now* finished loading),
+        // xterm keeps its cached char metrics and stale letter-spacing.
+        remeasureTerminalFont(term);
         safeFit();
         rtlOverlay.refresh();
       });
@@ -1162,13 +1678,79 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
         shortcutsRefLocal.current = loadShortcuts();
       }
     };
+    const onShortcutsChanged = (event: Event) => {
+      shortcutsRefLocal.current = (event as CustomEvent<ShortcutMap>).detail;
+    };
     window.addEventListener("storage", onShortcutStorageChanged);
+    window.addEventListener(shortcutsChangedEvent, onShortcutsChanged);
+    let unlistenShortcuts: UnlistenFn | null = null;
+    void subscribe<ShortcutMap>(shortcutsChangedEvent, (event) => {
+      shortcutsRefLocal.current = event.payload;
+    })
+      .then((unlisten) => {
+        if (destroyed) { unlisten(); return; }
+        unlistenShortcuts = unlisten;
+      })
+      .catch(() => {});
+
+    // Track remote shell CWD via OSC 7 (authoritative) and OSC 0/2 title changes (fallback).
+    const osc7Disp = term.parser.registerOscHandler(7, (data) => {
+      const parsed = parseOsc7Path(data);
+      if (parsed) {
+        osc7ActiveRef.current = true;
+        awaitingOsc7CommandDoneRef.current = false;
+        sawInterruptSinceEnterRef.current = false;
+        const hint: TerminalCwdHint = { path: parsed, authoritative: true };
+        cwdHintRef.current = hint;
+        onCwdHintChangeRef.current?.(hint);
+      }
+      return true;
+    });
+    const titleDisp = term.onTitleChange((title) => {
+      if (term.buffer.active.type === "alternate") return;
+      if (cwdHintRef.current?.authoritative) return;
+      const parsed = extractRemotePathFromTitle(title);
+      if (parsed) {
+        const hint: TerminalCwdHint = { path: parsed, authoritative: false };
+        cwdHintRef.current = hint;
+        onCwdHintChangeRef.current?.(hint);
+      }
+    });
+    // The terminal is constructed with the desired font, but on a cold start
+    // the webfont usually isn't available yet, so xterm's first character
+    // measurement happens against `ui-monospace`. Those metrics are cached and
+    // never recomputed on their own (OptionsService ignores setting an option
+    // to the value it already has), leaving the DOM renderer with a
+    // letter-spacing computed for the *wrong* font — the per-instance "text
+    // indent" drift. Closing and reopening the tab hid it only because by then
+    // the font was already in the document's font cache.
     void ensureTerminalFontLoaded(appearance).then(() => {
+      if (destroyed) return;
       term.options.fontFamily = getTerminalFontStack(appearance.fontFamily);
       term.options.fontSize = appearance.fontSize;
       term.options.lineHeight = appearance.lineHeight;
+      remeasureTerminalFont(term);
       safeFit();
+      rtlOverlay.refresh();
     });
+    // Belt and braces: `document.fonts.ready` can resolve before a face that
+    // was requested by *another* terminal instance in the same frame has
+    // swapped in. Watch the font set until this terminal's font really is
+    // usable, then force one more measurement pass.
+    if (!isTerminalFontReady(appearance)) {
+      let fontAttempts = 0;
+      const verifyFont = () => {
+        if (destroyed) return;
+        if (isTerminalFontReady(appearance)) {
+          remeasureTerminalFont(term);
+          safeFit();
+          rtlOverlay.refresh();
+          return;
+        }
+        if (++fontAttempts < 40) setTimeout(verifyFont, 50);
+      };
+      setTimeout(verifyFont, 50);
+    }
     void subscribe<TerminalAppearance>(terminalAppearanceChangedEvent, (event) => {
       applyAppearance(event.payload);
     })
@@ -1209,7 +1791,13 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
           // silently no-op otherwise. Trigger the same recovery path as an
           // unexpected disconnect instead of leaving the user stuck typing
           // into a dead session.
-          if (sid === sessionRef.current && String(err).toLowerCase().includes("not found")) {
+          const lowerErr = String(err).toLowerCase();
+          if (
+            sid === sessionRef.current &&
+            (lowerErr.includes("not found") ||
+              lowerErr.includes("no longer exists") ||
+              lowerErr.includes("disconnected"))
+          ) {
             handleDisconnect();
           }
         });
@@ -1225,6 +1813,22 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
         return;
       }
 
+      if (data.includes("\x03")) {
+        sawInterruptSinceEnterRef.current = true;
+      }
+      if (data.includes("\r") || data.includes("\n")) {
+        const beforeBreak = data.split(/[\r\n]/)[0] ?? "";
+        const submitted = (lineTrackerRef.current.text + beforeBreak).trim();
+        if (submitted.length > 0) {
+          if (/^(?:exec\s+|sudo\s+(?:-[A-Za-z]+\s+)*)?(?:su|bash|zsh|sh|dash|ash|ksh|fish|csh|tcsh|ssh)\b/.test(submitted)) {
+            osc7ActiveRef.current = false;
+            awaitingOsc7CommandDoneRef.current = false;
+          } else if (osc7ActiveRef.current) {
+            awaitingOsc7CommandDoneRef.current = true;
+            sawInterruptSinceEnterRef.current = false;
+          }
+        }
+      }
       lineTrackerRef.current = applyRawInputToLineTracker(lineTrackerRef.current, data);
       send(data);
 
@@ -1273,11 +1877,42 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
 
     // Create PTY session and subscribe to output
     const setup = async () => {
+      const triggerInitialPostConnectCd = () => {
+        if (destroyed) return;
+        const postCd = initialPostConnectCdRef.current;
+        const readySid = sessionRef.current;
+        if (!postCd || !readySid || postConnectCdSentRef.current || !initialConnectDoneRef.current) {
+          return;
+        }
+        postConnectCdSentRef.current = true;
+        if (postConnectCdTimerRef.current) {
+          clearTimeout(postConnectCdTimerRef.current);
+          postConnectCdTimerRef.current = null;
+        }
+        cwdHintRef.current = { path: postCd, authoritative: true };
+        onCwdHintChangeRef.current?.(cwdHintRef.current);
+        postConnectAwaitingCleanOutputRef.current = true;
+        postConnectDismissTimerRef.current = setTimeout(() => {
+          postConnectDismissTimerRef.current = null;
+          postConnectAwaitingCleanOutputRef.current = false;
+          setIsConnecting(false);
+        }, 1200);
+        silentCdSession(readySid, postCd, true).catch(() => {
+          if (postConnectDismissTimerRef.current) {
+            clearTimeout(postConnectDismissTimerRef.current);
+            postConnectDismissTimerRef.current = null;
+          }
+          postConnectAwaitingCleanOutputRef.current = false;
+          setIsConnecting(false);
+        });
+      };
+
       try {
         if (readyMarker) {
-          unlistenConnectionRef.current = await onConnectionStatus<ConnectionStatusPayload>(
+          const unlistenStatus = await onConnectionStatus<ConnectionStatusPayload>(
             readyMarker,
             (payload) => {
+              if (destroyed) return;
               if (payload.log) {
                 setConnectionLogs((logs) => [...logs.slice(-80), payload.log as string]);
               }
@@ -1287,13 +1922,35 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
                 message: payload.message,
               });
               if (payload.status === "done") {
-                setTimeout(() => setIsConnecting(false), 350);
+                initialConnectDoneRef.current = true;
+                unlistenConnectionRef.current?.();
+                unlistenConnectionRef.current = null;
+                if (initialPostConnectCdRef.current && !postConnectCdSentRef.current) {
+                  if (SHELL_PROMPT_TAIL_RE.test(postConnectTailRef.current)) {
+                    triggerInitialPostConnectCd();
+                  } else {
+                    postConnectCdTimerRef.current = setTimeout(() => {
+                      postConnectCdTimerRef.current = null;
+                      triggerInitialPostConnectCd();
+                    }, 900);
+                  }
+                } else {
+                  connectingDismissTimerRef.current = setTimeout(() => {
+                    connectingDismissTimerRef.current = null;
+                    setIsConnecting(false);
+                  }, 350);
+                }
               } else if (payload.status === "failed") {
                 setIsConnecting(true);
                 setShowConnectionLogs(true);
               }
             }
           );
+          if (destroyed) {
+            unlistenStatus();
+            return;
+          }
+          unlistenConnectionRef.current = unlistenStatus;
         }
 
         // Registers listeners for a brand-new session id *before* calling
@@ -1325,10 +1982,30 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
 
           const unlistenOutput = await onSessionOutput(newSid, (chunk) => {
             if (!readyMarker) setIsConnecting(false);
+            if (chunk.length > 0) lastOutputAtRef.current = Date.now();
             term.write(chunk);
+            if (initialPostConnectCdRef.current && !postConnectCdSentRef.current) {
+              postConnectTailRef.current = (
+                postConnectTailRef.current + chunk.replace(ANSI_ESCAPE_RE, "")
+              ).slice(-512);
+              if (initialConnectDoneRef.current && SHELL_PROMPT_TAIL_RE.test(postConnectTailRef.current)) {
+                triggerInitialPostConnectCd();
+              }
+            } else if (
+              postConnectAwaitingCleanOutputRef.current &&
+              chunk.includes("\x1b[3J\x1b[2J\x1b[H")
+            ) {
+              if (postConnectDismissTimerRef.current) {
+                clearTimeout(postConnectDismissTimerRef.current);
+                postConnectDismissTimerRef.current = null;
+              }
+              postConnectAwaitingCleanOutputRef.current = false;
+              setIsConnecting(false);
+            }
           });
           const unlistenExit = await onSessionExited(newSid, () => {
             if (!readyMarker) setIsConnecting(false);
+            if (readyMarker && !initialConnectDoneRef.current) return;
             handleDisconnect();
           });
 
@@ -1354,7 +2031,13 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
           // Character-cell measurements (and therefore fit()'s cols/rows)
           // depend on the terminal font actually being loaded — fitting
           // against a fallback font can under/over-count columns.
-          await ensureTerminalFontLoaded(appearance).catch(() => {});
+          await new Promise<void>(resolve => {
+            const deadline = setTimeout(resolve, 1500);
+            void ensureTerminalFontLoaded(appearance).catch(() => {}).finally(() => {
+              clearTimeout(deadline);
+              resolve();
+            });
+          });
           await waitForLayoutAndFit();
 
           if (destroyed) return abort();
@@ -1365,6 +2048,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
             initialCommand: initialCommand ?? null,
             hostId: hostId ?? null,
             readyMarker: readyMarker ?? null,
+            owner,
             cols: term.cols || undefined,
             rows: term.rows || undefined,
           });
@@ -1372,9 +2056,10 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
           if (destroyed) return abort(info.id);
 
           sessionRef.current = info.id;
+          confirmedSessionRef.current = info.id;
           notifiedSessionRef.current = info.id;
           lineTrackerRef.current = emptyLineTracker();
-          onSessionCreated?.(info.id);
+          onSessionCreatedRef.current?.(info.id);
           return info.id;
         };
 
@@ -1395,6 +2080,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
             }
             const unlistenOutput = await onSessionOutput(sid, (chunk) => {
               if (!readyMarker) setIsConnecting(false);
+              if (chunk.length > 0) lastOutputAtRef.current = Date.now();
               term.write(chunk);
             });
             const unlistenExit = await onSessionExited(sid, () => {
@@ -1441,6 +2127,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       if (mountId !== mountCountRef.current) {
         // Strict Mode double-invoke: this mount is old, just clean up
         destroyed = true;
+        clearPostConnectTimers();
         clearTerminalRef.current = null;
         searchAddonRef.current = null;
         highlighterRef.current = null;
@@ -1452,16 +2139,32 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
         resultsDisp.dispose();
         highlighter.dispose();
         rtlOverlay.dispose();
+        osc7Disp.dispose();
+        titleDisp.dispose();
         resizeDisp.dispose();
+        window.removeEventListener(shortcutsChangedEvent, onShortcutsChanged);
+        unlistenShortcuts?.();
         isInitializedRef.current = false;
         return;
       }
       destroyed = true;
+      reconnectGenerationRef.current += 1;
+      if (connectingDismissTimerRef.current) {
+        clearTimeout(connectingDismissTimerRef.current);
+        connectingDismissTimerRef.current = null;
+      }
+      clearPostConnectTimers();
       clearTerminalRef.current = null;
       searchAddonRef.current = null;
       highlighterRef.current = null;
       rtlOverlayRef.current = null;
       clearReconnectTimers();
+      unlistenReconnectStatusRef.current?.();
+      unlistenReconnectStatusRef.current = null;
+      if (reconnectSessionIdRef.current) {
+        closeSession(reconnectSessionIdRef.current).catch(() => {});
+        reconnectSessionIdRef.current = null;
+      }
       // تب بسته شد → session بک‌اند رو هم ببند، وگرنه PTY/SSH یتیم می‌مونه
       // (با resilient tmux حتی attach زنده‌ی بعدی رو هم با -AD می‌پره).
       const sidToClose = sessionRef.current;
@@ -1475,14 +2178,18 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
       window.removeEventListener(semanticHighlightingChangedEvent, onHighlightingChanged);
       window.removeEventListener("storage", onStorageChanged);
       window.removeEventListener("storage", onShortcutStorageChanged);
+      window.removeEventListener(shortcutsChangedEvent, onShortcutsChanged);
       unlistenAppTheme?.();
       unlistenAppearance?.();
       unlistenHighlighting?.();
+      unlistenShortcuts?.();
       ro.disconnect();
       dataDisp.dispose();
       selectionDisp.dispose();
       scrollDisp.dispose();
       resultsDisp.dispose();
+      osc7Disp.dispose();
+      titleDisp.dispose();
       highlighter.dispose();
       rtlOverlay.dispose();
       resizeDisp.dispose();
@@ -1519,12 +2226,12 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   const failedIndex = connectionStatus.status === "failed" ? safeActiveIndex : -1;
   // Notify parent when session is created
   useEffect(() => {
-    const sid = sessionRef.current;
-    if (sid && onSessionCreated && notifiedSessionRef.current !== sid) {
+    const sid = confirmedSessionRef.current;
+    if (sid && onSessionCreatedRef.current && notifiedSessionRef.current !== sid) {
       notifiedSessionRef.current = sid;
-      onSessionCreated(sid);
+      onSessionCreatedRef.current(sid);
     }
-  }, [onSessionCreated]);
+  }, [sessionId]);
 
   // A single requestAnimationFrame after a tab's container flips from
   // display:none to visible isn't reliably enough time for layout to land
@@ -1557,23 +2264,32 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   // تب غیرفعال مونده سوار — پالت/پرامپت/Find رو ببند تا کلید سراسری روی هاست مخفی شلیک نشه
   useEffect(() => {
     if (isActive) return;
+    ++variablePromptLoadIdRef.current;
     setSnippetPalette(false);
     setVariablePrompt(null);
     if (findOpenRef.current) closeFind();
   }, [isActive, closeFind]);
 
-  // Re-fit and focus when this tab becomes active
+  // Re-fit when this terminal becomes visible (including non-focused split panes)
+  useEffect(() => {
+    if (!effectiveVisible || isConnecting) return;
+    fitWhenLaidOut(() => {
+      if (isActiveRef.current) requestAnimationFrame(focusTerminalIfAllowed);
+    });
+  }, [effectiveVisible, isConnecting, fitWhenLaidOut, focusTerminalIfAllowed]);
+
+  // Focus when focus moves to this pane within an already-visible split workspace
   useEffect(() => {
     if (!isActive || isConnecting) return;
-    fitWhenLaidOut(() => requestAnimationFrame(() => termRef.current?.focus()));
-  }, [isActive, isConnecting, fitWhenLaidOut]);
+    fitWhenLaidOut(() => requestAnimationFrame(focusTerminalIfAllowed));
+  }, [isActive, isConnecting, fitWhenLaidOut, focusTerminalIfAllowed]);
 
   // Focus terminal when connection overlay is dismissed
   useEffect(() => {
     if (!isConnecting && termRef.current) {
-      fitWhenLaidOut(() => requestAnimationFrame(() => termRef.current?.focus()));
+      fitWhenLaidOut(() => requestAnimationFrame(focusTerminalIfAllowed));
     }
-  }, [isConnecting, fitWhenLaidOut]);
+  }, [isConnecting, fitWhenLaidOut, focusTerminalIfAllowed]);
 
   // ── Snippet Palette Logic ──────────────────────────────────────────────────
 
@@ -1619,17 +2335,14 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
     if (!sid) return;
     if ((snippet.kind === "command" || snippet.kind === "script") && !cursorAtLineStart()) return;
 
-    const resolveVars = (text: string) => {
-      if (!snippet.variables?.length) return text;
-      let resolved = text;
-      for (const v of snippet.variables) {
-        const val = varValues?.[v.name] ?? v.defaultValue ?? "";
-        resolved = resolved.replaceAll(`{{${v.name}}}`, val);
-        resolved = resolved.replaceAll(`\${${v.name}}`, val);
-        resolved = resolved.replaceAll(`{${v.name}}`, val);
-      }
-      return resolved;
-    };
+    const hostsById = new Map(pickerHostsRef.current.map((h) => [h.id, h]));
+    const sshKeysById = new Map(pickerSshKeysRef.current.map((k) => [k.id, k]));
+    const resolveVars = (text: string) =>
+      resolveSnippetVariables(text, snippet.variables, varValues, {
+        hostsById,
+        sshKeysById,
+        isLocal: osContextRef.current.isLocal,
+      });
 
     if (snippet.kind === "text") {
       const body = resolveVars(snippet.body ?? "");
@@ -1655,23 +2368,32 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   }, []);
 
   const selectSnippet = useCallback((snippet: Snippet) => {
-    if (snippet.variables && snippet.variables.length > 0) {
-      // Show variable prompt
-      const defaults: Record<string, string> = {};
-      for (const v of snippet.variables) {
-        defaults[v.name] = v.defaultValue ?? (v.type === "enum" ? (v.options?.[0] ?? "") : "");
-      }
-      setVariablePrompt({ snippet, values: defaults, currentIdx: 0 });
+    const loadId = ++variablePromptLoadIdRef.current;
+    const vars = snippet.variables ?? [];
+    if (vars.length > 0) {
       setSnippetPalette(false);
+      if (!vars.some((v) => v.type === "host")) {
+        const defaults = buildInitialVariableValues(vars, []);
+        setVariablePrompt({ snippet, values: defaults, currentIdx: 0 });
+        return;
+      }
+      void Promise.all([
+        listHosts().catch(() => ({ hosts: [] as Host[], groups: [] as HostGroup[] })),
+        listSshKeys().catch(() => [] as SshKey[]),
+      ]).then(([vault, keys]) => {
+        if (!isActiveRef.current || variablePromptLoadIdRef.current !== loadId) return;
+        pickerHostsRef.current = vault.hosts;
+        pickerSshKeysRef.current = keys;
+        setPickerHosts(vault.hosts);
+        setPickerHostGroups(vault.groups);
+        setPickerSshKeys(keys);
+        const defaults = buildInitialVariableValues(vars, vault.hosts);
+        setVariablePrompt({ snippet, values: defaults, currentIdx: 0 });
+      });
     } else {
       executeSnippet(snippet);
     }
   }, [executeSnippet]);
-
-  const submitVariables = useCallback(() => {
-    if (!variablePrompt) return;
-    executeSnippet(variablePrompt.snippet, variablePrompt.values);
-  }, [variablePrompt, executeSnippet]);
 
   // Palette keyboard navigation — فقط تب فعال؛ تب‌های display:none سوار می‌مونن
   useEffect(() => {
@@ -1701,8 +2423,10 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
   // Reset index when query changes
   useEffect(() => { setSnippetIndex(0); }, [snippetQuery]);
 
+  // Canvas width must not become this flex item's minimum/basis: that creates
+  // repeated fit/resize feedback when the assistant takes space beside it.
   return (
-    <div className="relative h-full w-full bg-background">
+    <div className="relative h-full w-full min-w-0 flex-1 bg-background">
       {findOpen && (
         <TerminalFindBar
           options={findOptions}
@@ -1866,13 +2590,25 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={closeConnection}
-              className="mt-6 h-9 w-full rounded-md border border-border bg-[var(--color-surface-2)] text-sm font-semibold text-foreground hover:bg-[var(--color-surface)]"
-            >
-              Close
-            </button>
+            <div className="mt-6 flex items-center gap-3">
+              {hostId && (connectionStatus.status === "failed" || hostKeyResetDone) && (
+                <button
+                  type="button"
+                  onClick={() => void retryInitialConnect()}
+                  className="flex h-9 flex-1 items-center justify-center gap-2 rounded-md bg-[var(--color-brand-orange,oklch(0.75_0.15_55))] text-sm font-semibold text-white hover:opacity-90"
+                >
+                  <RefreshCw className="h-4 w-4" />
+                  Reconnect
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={closeConnection}
+                className="h-9 flex-1 rounded-md border border-border bg-[var(--color-surface-2)] text-sm font-semibold text-foreground hover:bg-[var(--color-surface)]"
+              >
+                Close
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1884,6 +2620,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
                 <div className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-muted-foreground border-t-red-400" />
                 <span className="font-medium text-foreground">
                   Reconnecting… (attempt {reconnectState.attempt} of {MAX_RECONNECT_ATTEMPTS})
+                  {reconnectState.statusMessage ? ` — ${reconnectState.statusMessage}` : ""}
                 </span>
               </div>
             ) : (
@@ -1930,7 +2667,8 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
             </div>
             <h3 className="text-base font-bold text-foreground">Connection lost</h3>
             <p className="mt-1.5 text-sm text-muted-foreground">
-              Couldn&apos;t reconnect after {MAX_RECONNECT_ATTEMPTS} attempts. Your terminal history is preserved.
+              {reconnectState.failureReason ||
+                `Couldn't reconnect after ${MAX_RECONNECT_ATTEMPTS} attempts. Your terminal history is preserved.`}
             </p>
             <button
               type="button"
@@ -1975,9 +2713,12 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
               className="z-50 min-w-[180px] overflow-hidden rounded-lg border border-border bg-popover p-1 shadow-xl"
               onCloseAutoFocus={(e) => {
                 e.preventDefault();
-                refocusTerminal();
+                const target = contextMenuFocusRef.current;
+                contextMenuFocusRef.current = "terminal";
+                if (target === "terminal") refocusTerminal();
               }}
             >
+              {onAskHomai && <ContextMenu.Item className={menuItemCls} disabled={!hasSelection} onSelect={() => { const term = termRef.current; if (term) { contextMenuFocusRef.current = "homai"; onAskHomai(getRtlAwareSelection(term)); } }}>Ask Homai about selection</ContextMenu.Item>}
               <ContextMenu.Item className={menuItemCls} disabled={!hasSelection} onSelect={copySelection}>
                 <span className="flex-1">Copy</span>
                 <MenuShortcut binding={shortcutsRefLocal.current["terminal-copy"]} />
@@ -1998,6 +2739,21 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
                 <span className="flex-1">Clear</span>
                 <MenuShortcut binding={shortcutsRefLocal.current["clear-terminal"]} />
               </ContextMenu.Item>
+              {hostId && onOpenSftpHere && (
+                <>
+                  <ContextMenu.Separator className="my-1 h-px bg-border" />
+                  <ContextMenu.Item
+                    className={menuItemCls}
+                    onSelect={() => {
+                      contextMenuFocusRef.current = "sftp";
+                      onOpenSftpHere(cwdReaderRef?.current?.() ?? cwdHintRef.current);
+                    }}
+                  >
+                    <span className="flex-1">Open SFTP Here</span>
+                    <MenuShortcut binding={shortcutsRefLocal.current["toggle-floating-panel"]} />
+                  </ContextMenu.Item>
+                </>
+              )}
             </ContextMenu.Content>
           </ContextMenu.Portal>
         </ContextMenu.Root>
@@ -2093,11 +2849,33 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
           if (idx > 0) setVariablePrompt((prev) => prev ? { ...prev, currentIdx: idx - 1 } : null);
         };
 
+        const dismissPrompt = () => {
+          ++variablePromptLoadIdRef.current;
+          setVariablePrompt(null);
+          setTimeout(() => termRef.current?.focus(), 50);
+        };
+
+        const isCurrentVarInvalid =
+          v.type === "host" &&
+          !pickerHosts.some((h) => h.id === (variablePrompt.values[v.name] ?? ""));
+
         return (
-          <div className="absolute inset-0 z-20 flex items-start justify-center pt-12" onClick={() => { setVariablePrompt(null); setTimeout(() => termRef.current?.focus(), 50); }}>
+          <div
+            className="absolute inset-0 z-20 flex items-start justify-center pt-12"
+            onClick={dismissPrompt}
+          >
             <div
-              className="w-[400px] flex flex-col overflow-hidden rounded-lg border border-border bg-popover shadow-2xl"
+              className={[
+                "flex max-w-[92vw] flex-col overflow-hidden rounded-lg border border-border bg-popover shadow-2xl",
+                v.type === "host" ? "w-[460px]" : "w-[400px]",
+              ].join(" ")}
               onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  dismissPrompt();
+                }
+              }}
             >
               <div className="border-b border-border px-4 py-3">
                 <div className="flex items-center justify-between">
@@ -2112,8 +2890,28 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
               </div>
               <div className="px-4 py-4">
                 <label className="mb-2 block text-xs font-medium text-foreground">{v.label || v.name}</label>
-                {v.type === "enum" ? (
+                {v.type === "host" ? (
+                  <HostVariablePicker
+                    key={`${variablePrompt.snippet.id}:${idx}:${v.name}`}
+                    hosts={pickerHosts}
+                    groups={pickerHostGroups}
+                    sshKeys={pickerSshKeys}
+                    value={variablePrompt.values[v.name] ?? ""}
+                    hostField={v.hostField}
+                    isLocal={osContextRef.current.isLocal}
+                    currentHostId={hostId}
+                    onChange={(val) =>
+                      setVariablePrompt((prev) =>
+                        prev ? { ...prev, values: { ...prev.values, [v.name]: val } } : null
+                      )
+                    }
+                    onConfirm={(val) => goNext(val)}
+                    onCancel={dismissPrompt}
+                    autoFocus
+                  />
+                ) : v.type === "enum" ? (
                   <EnumDropdown
+                    key={`${variablePrompt.snippet.id}:${idx}:${v.name}`}
                     options={v.options ?? []}
                     value={variablePrompt.values[v.name] ?? ""}
                     onChange={(val) => setVariablePrompt((prev) => prev ? { ...prev, values: { ...prev.values, [v.name]: val } } : null)}
@@ -2122,6 +2920,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
                   />
                 ) : (
                   <input
+                    key={`${variablePrompt.snippet.id}:${idx}:${v.name}`}
                     autoFocus
                     value={variablePrompt.values[v.name] ?? ""}
                     onChange={(e) => setVariablePrompt((prev) => prev ? { ...prev, values: { ...prev.values, [v.name]: e.target.value } } : null)}
@@ -2135,7 +2934,7 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
               </div>
               <div className="flex items-center justify-between border-t border-border px-4 py-2.5">
                 <button
-                  onClick={() => { setVariablePrompt(null); setTimeout(() => termRef.current?.focus(), 50); }}
+                  onClick={dismissPrompt}
                   className="rounded-md px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-[var(--color-surface-2)] hover:text-foreground"
                 >
                   Cancel
@@ -2150,8 +2949,9 @@ export function XTerminal({ sessionId, initialCommand, cwd, hostId, readyMarker,
                     </button>
                   )}
                   <button
-                    onClick={() => goNext(variablePrompt.values[v.name] ?? "")}
-                    className="rounded-md bg-[var(--color-brand-orange,oklch(0.75_0.15_55))] px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90"
+                    disabled={isCurrentVarInvalid}
+                    onClick={() => !isCurrentVarInvalid && goNext(variablePrompt.values[v.name] ?? "")}
+                    className="rounded-md bg-[var(--color-brand-orange,oklch(0.75_0.15_55))] px-3 py-1.5 text-xs font-semibold text-white hover:enabled:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {isLast ? "Execute" : "Next"}
                   </button>
